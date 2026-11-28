@@ -86,6 +86,26 @@ impl ReplayTrail {
     pub fn undo_applied(&mut self, surface: &str) {
         self.0.undo_applied(surface);
     }
+
+    /// Whether R1 (#481) chooses the first selection of a conversion of
+    /// `reading` with these candidates now, as the dispatcher decides it.
+    pub fn r1_active(&self, reading: &str, candidates: &[ConversionCandidate]) -> bool {
+        usable_retype_rejections(
+            candidates,
+            reading,
+            direct_limit(candidates),
+            self.0.retype_rejections(reading),
+        )
+        .is_some()
+    }
+}
+
+/// Candidates before the first non-direct (repair) candidate.
+fn direct_limit(candidates: &[ConversionCandidate]) -> usize {
+    candidates
+        .iter()
+        .position(|candidate| candidate.origin() != CandidateOrigin::Direct)
+        .unwrap_or(candidates.len())
 }
 
 /// The first candidate the engine would select, and why.
@@ -225,10 +245,7 @@ impl ReplayLearning {
         candidates: &[ConversionCandidate],
         rejected: Option<RetypeRejections<'_>>,
     ) -> ReplayChoice {
-        let direct_limit = candidates
-            .iter()
-            .position(|candidate| candidate.origin() != CandidateOrigin::Direct)
-            .unwrap_or(candidates.len());
+        let direct_limit = direct_limit(candidates);
         let rejected = usable_retype_rejections(candidates, reading, direct_limit, rejected);
         let learned = self.service.preference(
             reading,

@@ -2841,7 +2841,12 @@ fn record_learning(
     // may still hold a credential the host failed to declare.
     let teaches = !sensitive && session.scope_classified();
     let correction = if teaches {
-        session.track_commit_correction(surface, chosen_right_id)
+        let correction = session.track_commit_correction(surface, chosen_right_id);
+        // #487: a commit that accepts the surface #481 selected, without the
+        // user changing the conversion, is the engine's choice. It may only
+        // be what the user did not notice, so it rejects nothing; the trail
+        // still remembers it for a retype that follows.
+        correction.filter(|_| !session.commits_retype_auto_selection(surface))
     } else {
         session.correction_trail_mut().clear();
         None
@@ -5399,6 +5404,10 @@ fn begin_conversion(
     let options = conversion_options(session, initial_context, learning);
     let mut chosen_selection = initial_selection;
     let mut invalid_mapping = false;
+    // Set when R1 (#481) chose the selection: `scratch` then holds the
+    // selected surface exactly as the commit path spells it (#487).
+    let mut retype_auto_selection = false;
+    scratch.clear();
     let initialized = conversion.and_then(|service| {
         match with_session_raw_conversion(
             service,
@@ -5567,6 +5576,17 @@ fn begin_conversion(
                 if selected_surface.push_str(candidate.text()).is_err() {
                     return false;
                 }
+                retype_auto_selection = rejected.is_some()
+                    && append_candidate_surface(
+                        candidate,
+                        "",
+                        SegmentTransform::None,
+                        0,
+                        &session.normalizer,
+                        session.mode,
+                        scratch,
+                    )
+                    .is_ok();
                 // A registered single-character reading is one selectable
                 // unit. Splitting e.g. まいくろりっとる into several segments
                 // hides its whole-reading tail from every focused list.
@@ -5652,7 +5672,11 @@ fn begin_conversion(
         for (index, selection) in selections.into_iter().enumerate().take(segments.len()) {
             session.set_segment_selection(index, selection);
         }
+        if retype_auto_selection {
+            session.mark_retype_auto_selection(scratch.as_str());
+        }
     }
+    scratch.clear();
     Ok(())
 }
 

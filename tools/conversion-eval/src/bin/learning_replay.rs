@@ -2,6 +2,12 @@
 //! as the engine before #305 and once with correction learning, and reports
 //! how often each puts the user's final choice first.
 //!
+//! #487 adds two more replays of correction learning that differ only in a
+//! commit accepting R1's (#481) first selection unchanged: `previous` lets it
+//! reject the erased surfaces as 2.0.35 did, and `alternative B` does not
+//! learn it at all. The shipping replay (`after`) learns it without rejecting
+//! anything (option A of #487).
+//!
 //! Inputs are the plaintext exports of `sakura_settings history export` and
 //! `sakura_settings learning export`, plus a built `system.dic`. Learning
 //! older than the first history day seeds both replays; every later commit is
@@ -15,7 +21,7 @@
 //! The report holds counts only. `--examples` adds the readings and surfaces
 //! of the differing conversions for local inspection; never publish them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use sakura_core::{ConversionOptions, Converter, Dictionary};
@@ -34,6 +40,9 @@ const DAY_MS: u64 = 86_400_000;
 /// The first engine whose history records the conversion's first candidate
 /// the way this replay reads it.
 const FIDELITY_SINCE: (u32, u32, u32) = (2, 0, 13);
+/// The first engine whose conversions R1 (#481) selected: only there is the
+/// recorded first candidate R1's choice.
+const R1_SINCE: (u32, u32, u32) = (2, 0, 34);
 /// Columns of one history row (`history_present.rs`).
 const HISTORY_COLUMNS: usize = 40;
 const RELEASE_FIDELITY_PERCENT: u64 = 80;
@@ -43,6 +52,10 @@ struct Options {
     learning: PathBuf,
     dictionary: PathBuf,
     examples: bool,
+    /// The engine of the rows before the first `engine` row. The history
+    /// records the engine only when its service starts, so a retained window
+    /// can begin long after the last such row.
+    initial_engine: Option<(u32, u32, u32)>,
 }
 
 fn main() {
@@ -55,7 +68,7 @@ fn main() {
             .map_err(|error| format!("{}: {error:?}", options.dictionary.display()))?;
         let rows = parse_history(&history)?;
         let records = parse_learning(&learning)?;
-        let replay = replay(&dictionary, &rows, &records)?;
+        let replay = replay(&dictionary, &rows, &records, options.initial_engine)?;
         print!("{}", replay.report());
         if options.examples {
             eprintln!("# examples are personal input: never publish them");
@@ -74,6 +87,7 @@ fn parse_options(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Optio
     let mut learning = None;
     let mut dictionary = None;
     let mut examples = false;
+    let mut initial_engine = None;
     let mut args = args.peekable();
     while let Some(argument) = args.next() {
         let Some(name) = argument.to_str() else {
@@ -81,7 +95,7 @@ fn parse_options(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Optio
         };
         if matches!(name, "--help" | "-h") {
             println!(
-                "Usage: learning-replay --history FILE --learning FILE --dictionary FILE [--examples]"
+                "Usage: learning-replay --history FILE --learning FILE --dictionary FILE [--initial-engine X.Y.Z] [--examples]"
             );
             std::process::exit(0);
         }
@@ -94,6 +108,14 @@ fn parse_options(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Optio
             .ok_or_else(|| format!("{name} requires a value"))?
             .into_string()
             .map_err(|_| format!("{name} value must be valid Unicode"))?;
+        if name == "--initial-engine" {
+            let version = parse_version(&value)
+                .ok_or_else(|| format!("{name} must be a version like 2.0.34"))?;
+            if initial_engine.replace(version).is_some() {
+                return Err(format!("{name} was specified more than once"));
+            }
+            continue;
+        }
         let slot = match name {
             "--history" => &mut history,
             "--learning" => &mut learning,
@@ -109,6 +131,7 @@ fn parse_options(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Optio
         learning: learning.ok_or("--learning is required")?,
         dictionary: dictionary.ok_or("--dictionary is required")?,
         examples,
+        initial_engine,
     })
 }
 
@@ -324,6 +347,10 @@ struct Conversion {
     before: Choice,
     after: Choice,
     r1: Choice,
+    /// Correction learning as 2.0.35 shipped it (#487 comparison).
+    previous: Choice,
+    /// #487 option B: an accepted auto selection is not learned at all.
+    alternative_b: Choice,
 }
 
 #[derive(Debug, Clone)]
@@ -332,6 +359,8 @@ struct PendingConversion {
     first_candidate: String,
     engine: Option<(u32, u32, u32)>,
     r1_eligible: bool,
+    /// A key changed the converted text before the commit (#487).
+    moved: bool,
 }
 
 #[derive(Debug, Default)]
@@ -354,6 +383,12 @@ struct Replay {
     commits: usize,
     same_surface_retypes: usize,
     corrections: usize,
+    /// Commits that accepted R1's first selection unchanged (#487).
+    auto_commits: usize,
+    /// Of those, commits whose correction 2.0.35 staged, and how many of
+    /// those staged records a later action applied rather than discarded.
+    auto_corrections: usize,
+    auto_corrections_applied: usize,
     fidelity_conversions: usize,
     fidelity_matches: usize,
     conversions: Vec<Conversion>,
@@ -363,6 +398,7 @@ fn replay(
     dictionary: &Dictionary<'_>,
     rows: &[HistoryRow],
     learning: &[LearningRow],
+    initial_engine: Option<(u32, u32, u32)>,
 ) -> Result<Replay, String> {
     let mut result = Replay {
         history_rows: rows.len(),
@@ -378,8 +414,11 @@ fn replay(
         .len();
     let before = ReplayLearning::new(false);
     let after = ReplayLearning::new(true);
+    let previous = ReplayLearning::new(true);
+    let alternative_b = ReplayLearning::new(true);
+    let replays = [&before, &after, &previous, &alternative_b];
     for record in learning.iter().filter(|record| record.day < first_day) {
-        for replay in [&before, &after] {
+        for replay in replays {
             replay.set_day(record.day);
             if record.rejection {
                 replay.seed_rejection(
@@ -406,10 +445,13 @@ fn replay(
 
     let mut converter = Converter::new();
     let mut sessions = BTreeMap::<u64, SessionReplay>::new();
-    let mut engine = None;
+    // Owners whose staged record is an auto commit's correction (2.0.35).
+    let mut staged_auto_corrections = BTreeSet::<u64>::new();
+    let mut engine = initial_engine;
     for row in rows {
-        before.set_day(row.day);
-        after.set_day(row.day);
+        for replay in replays {
+            replay.set_day(row.day);
+        }
         let session = sessions.entry(row.session).or_default();
         if session.scope != row.scope {
             // Another field: nothing left of the caret is known any more.
@@ -425,7 +467,21 @@ fn replay(
             }
             Event::AiText => session.trail.clear(),
             Event::Key(key) => {
-                replay_key(key, session, owner, engine, [&before, &after]);
+                let settled = replay_key(key, session, owner, engine, replays);
+                let applied = match settled {
+                    Some(StagedOutcome::AllApplied) => {
+                        std::mem::take(&mut staged_auto_corrections).len()
+                    }
+                    Some(StagedOutcome::Applied) => {
+                        usize::from(staged_auto_corrections.remove(&owner))
+                    }
+                    Some(StagedOutcome::Discarded) => {
+                        staged_auto_corrections.remove(&owner);
+                        0
+                    }
+                    None => 0,
+                };
+                result.auto_corrections_applied += applied;
             }
             Event::Commit(commit) => {
                 result.commits += 1;
@@ -444,6 +500,15 @@ fn replay(
                     .pending
                     .take()
                     .filter(|pending| pending.reading == commit.reading);
+                // #487: the commit accepted the surface R1 showed first, and no
+                // key changed the conversion before it.
+                let auto = pending.as_ref().is_some_and(|pending| {
+                    pending.r1_eligible
+                        && !pending.moved
+                        && pending.engine.is_some_and(|engine| engine >= R1_SINCE)
+                        && pending.first_candidate == commit.surface
+                        && session.trail.r1_active(&commit.reading, candidates)
+                });
                 if let (Some(pending), false) = (pending, candidates.is_empty()) {
                     let choose = |replay: &ReplayLearning| {
                         let choice = replay.first_candidate(
@@ -461,6 +526,8 @@ fn replay(
                     };
                     let (before_choice, before_exact) = choose(&before);
                     let (after_choice, _) = choose(&after);
+                    let (previous_choice, _) = choose(&previous);
+                    let (alternative_b_choice, _) = choose(&alternative_b);
                     let r1_choice = if pending.r1_eligible {
                         let choice = after.first_candidate_with_trail(
                             &commit.reading,
@@ -493,6 +560,8 @@ fn replay(
                         before: before_choice,
                         after: after_choice,
                         r1: r1_choice,
+                        previous: previous_choice,
+                        alternative_b: alternative_b_choice,
                     });
                 }
                 let replayed = ReplayCommit {
@@ -519,13 +588,42 @@ fn replay(
                     result.same_surface_retypes += 1;
                 }
                 let learnable = !session.transformed;
-                before.stage_commit(owner, replayed, learnable, retype.correction.as_ref());
-                after.stage_commit(owner, replayed, learnable, retype.correction.as_ref());
+                let correction = retype.correction.as_ref();
+                // Every commit settles the owner's previous staged record.
+                result.auto_corrections_applied +=
+                    usize::from(staged_auto_corrections.remove(&owner));
+                if auto {
+                    result.auto_commits += 1;
+                    if correction.is_some() {
+                        result.auto_corrections += 1;
+                        staged_auto_corrections.insert(owner);
+                    }
+                }
+                before.stage_commit(owner, replayed, learnable, correction);
+                previous.stage_commit(owner, replayed, learnable, correction);
+                if auto {
+                    after.stage_commit(owner, replayed, learnable, None);
+                    alternative_b.stage_commit(owner, replayed, false, None);
+                } else {
+                    after.stage_commit(owner, replayed, learnable, correction);
+                    alternative_b.stage_commit(owner, replayed, learnable, correction);
+                }
                 session.last_commit = Some(commit.surface.clone());
             }
         }
     }
     Ok(result)
+}
+
+/// What one key did to the staged learning records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagedOutcome {
+    /// A conversion learned every owner's record.
+    AllApplied,
+    /// The owner's record was learned.
+    Applied,
+    /// The owner's record was dropped.
+    Discarded,
 }
 
 /// Drives one key row the way the dispatcher settles staged learning and
@@ -535,8 +633,9 @@ fn replay_key(
     session: &mut SessionReplay,
     owner: u64,
     engine: Option<(u32, u32, u32)>,
-    replays: [&ReplayLearning; 2],
-) {
+    replays: [&ReplayLearning; 4],
+) -> Option<StagedOutcome> {
+    let mut settled = None;
     if key.action.starts_with("transform_") {
         session.transformed = true;
     }
@@ -547,12 +646,22 @@ fn replay_key(
         for replay in replays {
             replay.confirm_all_staged();
         }
+        settled = Some(StagedOutcome::AllApplied);
         session.pending = Some(PendingConversion {
             reading: key.preedit_before.clone(),
             first_candidate: key.preedit_after.clone(),
             engine,
             r1_eligible: key.action == "convert",
+            moved: false,
         });
+    } else if key.state_before == STATE_CONVERTING
+        && key.state_after == STATE_CONVERTING
+        && key.preedit_before != key.preedit_after
+    {
+        // Another candidate, segment or transform: the user changed it.
+        if let Some(pending) = &mut session.pending {
+            pending.moved = true;
+        }
     } else if key.action == "undo_commit" && key.delete_before > 0 {
         // The history does not record the host's outcome; assume applied.
         match &session.last_commit {
@@ -562,6 +671,7 @@ fn replay_key(
         for replay in replays {
             replay.discard_staged(owner);
         }
+        settled = Some(StagedOutcome::Discarded);
     } else if key.state_before == STATE_IDLE
         && key.state_after == STATE_IDLE
         && key.preedit_before.is_empty()
@@ -579,11 +689,17 @@ fn replay_key(
                 replay.confirm_staged(owner);
             }
         }
+        settled = Some(if erased {
+            StagedOutcome::Discarded
+        } else {
+            StagedOutcome::Applied
+        });
     }
     if key.state_after == STATE_IDLE {
         session.pending = None;
         session.transformed = false;
     }
+    settled
 }
 
 /// How the two replays compare on the conversions where they differ.
@@ -598,18 +714,29 @@ struct Verdict {
 }
 
 impl Replay {
+    /// Correction learning against the engine before #305.
     fn verdict(&self) -> Verdict {
+        self.compare(|c| &c.before, |c| &c.after)
+    }
+
+    /// `new` against `old` on the conversions where they differ.
+    fn compare(
+        &self,
+        old: impl Fn(&Conversion) -> &Choice,
+        new: impl Fn(&Conversion) -> &Choice,
+    ) -> Verdict {
         let mut verdict = Verdict::default();
         for conversion in &self.conversions {
-            if conversion.before.surface == conversion.after.surface {
+            let (old, new) = (old(conversion), new(conversion));
+            if old.surface == new.surface {
                 continue;
             }
             verdict.differing += 1;
-            if conversion.after.surface == conversion.final_choice {
+            if new.surface == conversion.final_choice {
                 verdict.gain += 1;
-            } else if conversion.before.surface == conversion.final_choice {
+            } else if old.surface == conversion.final_choice {
                 verdict.harm += 1;
-                if !conversion.after.learned && conversion.before.learned {
+                if !new.learned && old.learned {
                     verdict.dictionary_order_harm += 1;
                 }
             } else {
@@ -617,6 +744,22 @@ impl Replay {
             }
         }
         verdict
+    }
+
+    /// The pre-registered #487 decision (`docs/decisions/issue-487-auto-selection-learning.md`):
+    /// option A unless B gains more over 2.0.35, released only if the chosen
+    /// option loses at most one first candidate per applied auto correction.
+    fn auto_decision(&self) -> (char, Verdict, bool) {
+        let a = self.compare(|c| &c.previous, |c| &c.after);
+        let b = self.compare(|c| &c.previous, |c| &c.alternative_b);
+        let net = |verdict: &Verdict| verdict.gain as i64 - verdict.harm as i64;
+        let (option, chosen) = if net(&b) > net(&a) {
+            ('B', b)
+        } else {
+            ('A', a)
+        };
+        let holds = -net(&chosen) <= self.auto_corrections_applied as i64;
+        (option, chosen, holds)
     }
 
     fn fidelity_percent(&self) -> Option<u64> {
@@ -694,6 +837,29 @@ impl Replay {
             "dictionary-order-harm",
             verdict.dictionary_order_harm.to_string(),
         );
+        line("auto-commits", self.auto_commits.to_string());
+        line("auto-corrections", self.auto_corrections.to_string());
+        line(
+            "auto-corrections-applied",
+            self.auto_corrections_applied.to_string(),
+        );
+        for (name, verdict) in [
+            ("a", self.compare(|c| &c.previous, |c| &c.after)),
+            ("b", self.compare(|c| &c.previous, |c| &c.alternative_b)),
+        ] {
+            line(
+                &format!("{name}-vs-previous"),
+                format!(
+                    "differing {} gain {} harm {} neither {}",
+                    verdict.differing, verdict.gain, verdict.harm, verdict.neither
+                ),
+            );
+        }
+        let (option, _, holds) = self.auto_decision();
+        line(
+            "auto-gate",
+            format!("option {option} {}", if holds { "pass" } else { "fail" }),
+        );
         line(
             "fidelity",
             format!(
@@ -728,6 +894,21 @@ impl Replay {
                     conversion.final_choice,
                     conversion.before.surface,
                     conversion.after.surface
+                ));
+            }
+        }
+        output.push_str("# #487\nreading\tfinal\tprevious\tafter\talternative-b\n");
+        for conversion in &self.conversions {
+            if conversion.previous.surface != conversion.after.surface
+                || conversion.previous.surface != conversion.alternative_b.surface
+            {
+                output.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\n",
+                    conversion.reading,
+                    conversion.final_choice,
+                    conversion.previous.surface,
+                    conversion.after.surface,
+                    conversion.alternative_b.surface
                 ));
             }
         }
@@ -893,11 +1074,19 @@ mod tests {
     }
 
     fn run(history: &History, learning: &str) -> Replay {
+        run_from(history, learning, None)
+    }
+
+    fn run_from(
+        history: &History,
+        learning: &str,
+        initial_engine: Option<(u32, u32, u32)>,
+    ) -> Replay {
         let image = dictionary_image();
         let dictionary = Dictionary::parse(&image).expect("dictionary");
         let rows = parse_history(&history.text).expect("history");
         let records = parse_learning(learning).expect("learning");
-        replay(&dictionary, &rows, &records).expect("replay")
+        replay(&dictionary, &rows, &records, initial_engine).expect("replay")
     }
 
     /// 電気 then かな→仮名 in `session`, as the user typed it.
@@ -929,6 +1118,7 @@ mod tests {
         assert_eq!(replay.conversions.len(), 5);
         assert_eq!(replay.corrections, 1);
         assert_eq!(replay.same_surface_retypes, 0);
+        assert_eq!(replay.auto_commits, 0, "2.0.15 had no R1 selection");
         assert_eq!(
             replay.verdict(),
             Verdict {
@@ -1125,5 +1315,111 @@ mod tests {
         let kana_cycle = result.conversions.last().expect("kana cycle");
         assert_eq!(kana_cycle.r1, kana_cycle.after);
         assert!(result.report().contains("r1-changed\t0\n"));
+    }
+
+    /// 仮名 kept after 電気, erased whole, and the R1 selection 加奈 accepted
+    /// with Enter on 2.0.34; `between` runs before that commit.
+    fn auto_retype(history: &mut History, between: impl FnOnce(&mut History)) {
+        history.engine("2.0.34");
+        denki_then_kana(history, 1, "仮名", "仮名");
+        history.backspace(1);
+        history.backspace(1);
+        history.convert(1, "かな", "加奈");
+        between(history);
+        history.commit(1, "かな", "加奈", 0, 2);
+    }
+
+    #[test]
+    fn an_accepted_auto_selection_rejects_nothing_in_the_shipping_replay() {
+        let mut history = History::new();
+        auto_retype(&mut history, |_| {});
+        history.arrow(1);
+        // Later the user keeps 仮名 after 電気.
+        denki_then_kana(&mut history, 2, "仮名", "仮名");
+
+        let replay = run(&history, &seeded_learning());
+        assert_eq!(replay.corrections, 1);
+        assert_eq!(replay.auto_commits, 1);
+        assert_eq!(replay.auto_corrections, 1);
+        assert_eq!(replay.auto_corrections_applied, 1);
+        let later = replay.conversions.last().expect("later conversion");
+        assert_eq!(later.previous.surface, "加奈", "2.0.35 rejected 仮名");
+        assert_eq!(later.after.surface, "仮名");
+        assert_eq!(later.alternative_b.surface, "仮名");
+        let report = replay.report();
+        assert!(
+            report.contains("a-vs-previous\tdiffering 1 gain 1 harm 0 neither 0\n"),
+            "{report}"
+        );
+        assert!(report.contains("auto-gate\toption A pass\n"), "{report}");
+    }
+
+    #[test]
+    fn rows_before_the_first_engine_row_use_the_initial_engine() {
+        let mut history = History::new();
+        denki_then_kana(&mut history, 1, "仮名", "仮名");
+        history.backspace(1);
+        history.backspace(1);
+        history.convert(1, "かな", "加奈");
+        history.commit(1, "かな", "加奈", 0, 2);
+        history.arrow(1);
+
+        assert_eq!(run(&history, &seeded_learning()).auto_commits, 0);
+        let replay = run_from(&history, &seeded_learning(), Some((2, 0, 34)));
+        assert_eq!(replay.auto_commits, 1);
+        assert_eq!(
+            run_from(&history, &seeded_learning(), Some((2, 0, 33))).auto_commits,
+            0
+        );
+        let options = parse_options(
+            ["--history", "h", "--learning", "l", "--dictionary", "d"]
+                .into_iter()
+                .chain(["--initial-engine", "2.0.34"])
+                .map(std::ffi::OsString::from),
+        )
+        .expect("options");
+        assert_eq!(options.initial_engine, Some((2, 0, 34)));
+        assert!(parse_options(
+            ["--history", "h", "--learning", "l", "--dictionary", "d"]
+                .into_iter()
+                .chain(["--initial-engine", "2.0"])
+                .map(std::ffi::OsString::from),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_selection_moved_away_and_back_is_not_an_auto_commit() {
+        let mut history = History::new();
+        auto_retype(&mut history, |history| {
+            for preedit in [("加奈", "候補03"), ("候補03", "加奈")] {
+                history.key(
+                    1,
+                    40,
+                    0,
+                    (STATE_CONVERTING, STATE_CONVERTING),
+                    preedit,
+                    0,
+                    "candidate_next",
+                );
+            }
+        });
+        history.arrow(1);
+
+        let replay = run(&history, &seeded_learning());
+        assert_eq!(replay.corrections, 1);
+        assert_eq!(replay.auto_commits, 0);
+    }
+
+    #[test]
+    fn an_auto_commit_erased_at_once_applies_no_correction() {
+        let mut history = History::new();
+        auto_retype(&mut history, |_| {});
+        history.backspace(1);
+
+        let replay = run(&history, &seeded_learning());
+        assert_eq!(replay.auto_commits, 1);
+        assert_eq!(replay.auto_corrections, 1);
+        assert_eq!(replay.auto_corrections_applied, 0);
     }
 }

@@ -417,6 +417,11 @@ pub struct Session {
     /// Recent commits and erasures, to notice a commit the user erased and
     /// retyped with another spelling (#305).
     correction_trail: CorrectionTrail,
+    /// Hash and byte length of the surface #481 selected first for this
+    /// conversion, while the user has not changed the conversion since
+    /// (#487). Committing it accepts the engine's choice rather than making
+    /// one, so the commit records no correction.
+    retype_auto_selection: Option<(u64, usize)>,
     /// Which request variant is currently being dispatched (Issue #465). The
     /// dispatcher stamps it before every session-scoped request so a commit
     /// record can name the path that produced it — a commit whose origin is
@@ -496,6 +501,7 @@ impl Session {
             undo_armed: false,
             undo_pending: false,
             correction_trail: CorrectionTrail::default(),
+            retype_auto_selection: None,
             commit_origin: 0,
         }
     }
@@ -959,6 +965,7 @@ impl Session {
     /// not folded into this helper: callers that merely move a candidate must
     /// preserve an already expanded presentation.
     pub(crate) fn begin_conversion(&mut self) {
+        self.retype_auto_selection = None;
         self.converting = true;
         self.conversion_presentation = CandidatePresentation::Compact;
         self.conversion_focused = false;
@@ -990,6 +997,7 @@ impl Session {
     }
 
     pub(crate) fn clear_segments(&mut self) {
+        self.retype_auto_selection = None;
         self.segment_ends.clear();
         self.segment_selections.fill(0);
         self.segment_transforms.fill(SegmentTransform::None);
@@ -1108,6 +1116,11 @@ impl Session {
 
     pub(crate) fn set_segment_selection(&mut self, index: usize, selection: i16) {
         if let Some(stored) = self.segment_selections.get_mut(index) {
+            // Rendering writes the selection it showed back unchanged; only
+            // a different selection is a change to the conversion (#487).
+            if *stored != selection {
+                self.retype_auto_selection = None;
+            }
             *stored = selection;
         }
         if index == self.focused_segment() {
@@ -1129,6 +1142,7 @@ impl Session {
     }
 
     pub(crate) fn apply_segment_transform(&mut self, transform: SegmentTransform) {
+        self.retype_auto_selection = None;
         let index = self.focused_segment();
         let Some(stored) = self.segment_transforms.get_mut(index) else {
             return;
@@ -1145,6 +1159,7 @@ impl Session {
     }
 
     pub(crate) fn clear_segment_transform(&mut self, index: usize) {
+        self.retype_auto_selection = None;
         if let Some(stored) = self.segment_transforms.get_mut(index) {
             *stored = SegmentTransform::None;
         }
@@ -1163,6 +1178,7 @@ impl Session {
         transform: SegmentTransform,
         cycle: u8,
     ) {
+        self.retype_auto_selection = None;
         if let Some(stored) = self.segment_transforms.get_mut(index) {
             *stored = transform;
         }
@@ -1509,6 +1525,19 @@ impl Session {
             .commit(self.preedit.as_str(), surface, left_context, right_id)
     }
 
+    /// Remembers that #481 selected `surface` first for the conversion just
+    /// begun (#487). Every later change to the conversion's selection,
+    /// segments or transforms forgets it, and so does the end of the
+    /// conversion.
+    pub(crate) fn mark_retype_auto_selection(&mut self, surface: &str) {
+        self.retype_auto_selection = Some((text_hash(surface), surface.len()));
+    }
+
+    /// Whether committing `surface` now accepts #481's selection unchanged.
+    pub(crate) fn commits_retype_auto_selection(&self, surface: &str) -> bool {
+        self.retype_auto_selection == Some((text_hash(surface), surface.len()))
+    }
+
     pub(crate) fn correction_trail_mut(&mut self) -> &mut CorrectionTrail {
         &mut self.correction_trail
     }
@@ -1551,6 +1580,7 @@ impl Session {
     /// it is decided purely from whether `index` is still the last segment,
     /// re-read fresh from the live segment count on every call.
     pub(crate) fn resize_focused_segment(&mut self, grow: bool) -> bool {
+        self.retype_auto_selection = None;
         let index = self.focused_segment();
         if index + 1 >= self.segment_count() {
             return !grow && self.split_trailing_segment(index);
