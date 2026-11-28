@@ -84,6 +84,15 @@ provenance; active work should load the smaller matching topic extracts above.
   available headroom (#471 and #477).
 - Candidate order and selected candidate are separate contracts; assertions
   that cover only one do not prove committed output.
+- A selection the engine made for the user (an initial skip, a default) is
+  not a user choice: learning that treats a commit as a correction must first
+  ask whether the user changed the conversion. A "changed" mark cleared in
+  setters must ignore idempotent write-backs (rendering rewrites the shown
+  selection), and its test must drive the real key path (#487).
+- The developer history records the engine version only at service start, so
+  rows before the first `engine` row in an export have no version; a replay
+  that keys behaviour on the version must take it from `--initial-engine` and
+  say so (#487: 5 auto commits counted without it, 22 with it).
 - On this Windows host, three reparse-point tests fail with 0x800701C0 even in pre-change binaries; use the named tests and CI substitution in `docs/rules/this-machine.md` (#481).
 - Suppressing persisted learning at write time does not neutralize older stored
   learning at read/rank time. Preference invariants must close both directions.
