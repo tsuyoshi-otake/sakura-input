@@ -38,6 +38,12 @@ scope so later work does not generalize it beyond the evidence.
   that draw on the owner's history or diagnostics carry counts and patterns
   only: no typed words or dated input examples, and no local path where the
   private exports or backups are kept (#313 review caught both).
+- A developer-history audit covers every day of the requested period before
+  it reports a count. Run one detector per pattern over all days first (final
+  particle to kanji, suffix after a number or name, first-candidate commits
+  followed by a partial erase), then review by hand, and state the covered
+  days next to each count. On 2026-11-28 a hand review of 3 of 11 days missed
+  six final-particle errors that the owner then found (#488).
 - Rules in this file and `docs/rules/` must remain evidence-based. If later
   measurement disproves one, correct or remove it and record the new evidence;
   do not retain a stale rule for continuity.
