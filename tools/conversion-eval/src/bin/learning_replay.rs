@@ -52,6 +52,10 @@ struct Options {
     learning: PathBuf,
     dictionary: PathBuf,
     examples: bool,
+    /// The engine of the rows before the first `engine` row. The history
+    /// records the engine only when its service starts, so a retained window
+    /// can begin long after the last such row.
+    initial_engine: Option<(u32, u32, u32)>,
 }
 
 fn main() {
@@ -64,7 +68,7 @@ fn main() {
             .map_err(|error| format!("{}: {error:?}", options.dictionary.display()))?;
         let rows = parse_history(&history)?;
         let records = parse_learning(&learning)?;
-        let replay = replay(&dictionary, &rows, &records)?;
+        let replay = replay(&dictionary, &rows, &records, options.initial_engine)?;
         print!("{}", replay.report());
         if options.examples {
             eprintln!("# examples are personal input: never publish them");
@@ -83,6 +87,7 @@ fn parse_options(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Optio
     let mut learning = None;
     let mut dictionary = None;
     let mut examples = false;
+    let mut initial_engine = None;
     let mut args = args.peekable();
     while let Some(argument) = args.next() {
         let Some(name) = argument.to_str() else {
@@ -90,7 +95,7 @@ fn parse_options(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Optio
         };
         if matches!(name, "--help" | "-h") {
             println!(
-                "Usage: learning-replay --history FILE --learning FILE --dictionary FILE [--examples]"
+                "Usage: learning-replay --history FILE --learning FILE --dictionary FILE [--initial-engine X.Y.Z] [--examples]"
             );
             std::process::exit(0);
         }
@@ -103,6 +108,14 @@ fn parse_options(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Optio
             .ok_or_else(|| format!("{name} requires a value"))?
             .into_string()
             .map_err(|_| format!("{name} value must be valid Unicode"))?;
+        if name == "--initial-engine" {
+            let version = parse_version(&value)
+                .ok_or_else(|| format!("{name} must be a version like 2.0.34"))?;
+            if initial_engine.replace(version).is_some() {
+                return Err(format!("{name} was specified more than once"));
+            }
+            continue;
+        }
         let slot = match name {
             "--history" => &mut history,
             "--learning" => &mut learning,
@@ -118,6 +131,7 @@ fn parse_options(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Optio
         learning: learning.ok_or("--learning is required")?,
         dictionary: dictionary.ok_or("--dictionary is required")?,
         examples,
+        initial_engine,
     })
 }
 
@@ -384,6 +398,7 @@ fn replay(
     dictionary: &Dictionary<'_>,
     rows: &[HistoryRow],
     learning: &[LearningRow],
+    initial_engine: Option<(u32, u32, u32)>,
 ) -> Result<Replay, String> {
     let mut result = Replay {
         history_rows: rows.len(),
@@ -432,7 +447,7 @@ fn replay(
     let mut sessions = BTreeMap::<u64, SessionReplay>::new();
     // Owners whose staged record is an auto commit's correction (2.0.35).
     let mut staged_auto_corrections = BTreeSet::<u64>::new();
-    let mut engine = None;
+    let mut engine = initial_engine;
     for row in rows {
         for replay in replays {
             replay.set_day(row.day);
@@ -882,6 +897,21 @@ impl Replay {
                 ));
             }
         }
+        output.push_str("# #487\nreading\tfinal\tprevious\tafter\talternative-b\n");
+        for conversion in &self.conversions {
+            if conversion.previous.surface != conversion.after.surface
+                || conversion.previous.surface != conversion.alternative_b.surface
+            {
+                output.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\n",
+                    conversion.reading,
+                    conversion.final_choice,
+                    conversion.previous.surface,
+                    conversion.after.surface,
+                    conversion.alternative_b.surface
+                ));
+            }
+        }
         output
     }
 }
@@ -1044,11 +1074,19 @@ mod tests {
     }
 
     fn run(history: &History, learning: &str) -> Replay {
+        run_from(history, learning, None)
+    }
+
+    fn run_from(
+        history: &History,
+        learning: &str,
+        initial_engine: Option<(u32, u32, u32)>,
+    ) -> Replay {
         let image = dictionary_image();
         let dictionary = Dictionary::parse(&image).expect("dictionary");
         let rows = parse_history(&history.text).expect("history");
         let records = parse_learning(learning).expect("learning");
-        replay(&dictionary, &rows, &records).expect("replay")
+        replay(&dictionary, &rows, &records, initial_engine).expect("replay")
     }
 
     /// 電気 then かな→仮名 in `session`, as the user typed it.
@@ -1314,6 +1352,40 @@ mod tests {
             "{report}"
         );
         assert!(report.contains("auto-gate\toption A pass\n"), "{report}");
+    }
+
+    #[test]
+    fn rows_before_the_first_engine_row_use_the_initial_engine() {
+        let mut history = History::new();
+        denki_then_kana(&mut history, 1, "仮名", "仮名");
+        history.backspace(1);
+        history.backspace(1);
+        history.convert(1, "かな", "加奈");
+        history.commit(1, "かな", "加奈", 0, 2);
+        history.arrow(1);
+
+        assert_eq!(run(&history, &seeded_learning()).auto_commits, 0);
+        let replay = run_from(&history, &seeded_learning(), Some((2, 0, 34)));
+        assert_eq!(replay.auto_commits, 1);
+        assert_eq!(
+            run_from(&history, &seeded_learning(), Some((2, 0, 33))).auto_commits,
+            0
+        );
+        let options = parse_options(
+            ["--history", "h", "--learning", "l", "--dictionary", "d"]
+                .into_iter()
+                .chain(["--initial-engine", "2.0.34"])
+                .map(std::ffi::OsString::from),
+        )
+        .expect("options");
+        assert_eq!(options.initial_engine, Some((2, 0, 34)));
+        assert!(parse_options(
+            ["--history", "h", "--learning", "l", "--dictionary", "d"]
+                .into_iter()
+                .chain(["--initial-engine", "2.0"])
+                .map(std::ffi::OsString::from),
+        )
+        .is_err());
     }
 
     #[test]

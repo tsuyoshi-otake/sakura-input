@@ -73,4 +73,49 @@ Recorded before the measurement was run.
 ## Evidence (counts only)
 
 The developer input history is private, so this section records counts only.
-To be completed from the measurement.
+
+Measured on 2026-11-28 after the gate above was committed (e0820d9).
+
+- Input:
+  - The retained developer history: 11 days, 2026-11-18 to 2026-11-28,
+    179,927 rows, 17,155 commits, 7,980 replayed conversions.
+  - Learning older than the first history day: 26,247 records and 98
+    tombstones.
+  - Dictionary: the installed 2.0.34 `system.dic`. 2.0.34 and 2.0.35 learn
+    identically.
+- Engine version: the history records it only when the engine service starts.
+  The export holds two such rows, both 2.0.34, and the first one comes about
+  eight days into the window. 2.0.34 was published on 2026-11-15 and is the
+  installed version, so the run passes `--initial-engine 2.0.34` for the rows
+  before the first engine row.
+  - Without the option, the run saw 5 auto commits, all after that row. A
+    changed no first candidate; B changed 1 (harm 1).
+- Result with the option. Two runs gave identical output.
+
+| Count | Value |
+| --- | ---: |
+| Initial selections R1 changed | 31 |
+| Auto commits | 22 |
+| Auto commits with a 2.0.35 correction | 22 |
+| Of those, applied by a later action (S) | 19 |
+| A against 2.0.35: differing / gain / harm | 2 / 0 / 2 |
+| B against 2.0.35: differing / gain / harm | 9 / 2 / 7 |
+
+- Decision under the gate: A, because its (gain - harm) of -2 is larger than
+  B's -5. A's (harm - gain) of 2 does not exceed S = 19, so the release
+  condition holds.
+- A's two harms, inspected locally:
+  - One is a later conversion of a reading where the #487 audit had judged
+    the accepted auto commit wrong and never corrected. The replay counts that
+    wrong commit as the user's final choice.
+  - The other is a katakana and kanji spelling of the same word.
+- B's two gains come from an unnoticed auto commit that A still learns
+  normally. That is A's remaining risk; B pays for it with 7 harms.
+- #305 gate with A as the shipping replay: against the engine before #305,
+  gain 4 and harm 1, and fidelity 2,581 of 2,602 (99 %). The gate passes.
+  R1: 31 changed, 22 fixed, 3 broken. The R1 gate passes.
+- `accuracy-gate` measures conversion without learning, so this change cannot
+  move its rows. The PR's `accuracy-gate` job checks them on a freshly built
+  dictionary. The local `artifacts/accuracy` image predates the 2026-11-18
+  data change and fails seven floors. That result cannot come from this
+  change, because the gate does not use learning.
