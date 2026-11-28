@@ -25,6 +25,9 @@ existing preference computed with those exclusions.
 The rule does not modify correction learning, tombstones, the trail, or
 prediction candidates. A later commit remains subject to #305's existing
 correction and staging rules.
+Since [Issue #487](issue-487-auto-selection-learning.md), a commit that
+accepts the selection R1 made, without the user changing the conversion,
+records no #305 correction and is learned as an ordinary commit.
 Reconversion preview clears the trail on its cloned session, just as actual
 reconversion clears it on the live session.
 

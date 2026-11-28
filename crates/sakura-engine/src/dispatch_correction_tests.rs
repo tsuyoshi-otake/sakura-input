@@ -99,6 +99,26 @@ impl Harness {
         assert_eq!(self.out.commit_text(), Some(surface));
     }
 
+    /// Converts the composed reading and commits `surface` after moving the
+    /// selection at least once, so the commit is the user's choice even when
+    /// #481 selected `surface` first (#487).
+    fn choose_and_commit(&mut self, surface: &str) {
+        self.keys(&[
+            named_key(KeyCode::Space),
+            named_key(KeyCode::Down),
+            named_key(KeyCode::Up),
+        ]);
+        for _ in 0..8 {
+            if self.out.preedit_text() == surface {
+                break;
+            }
+            self.keys(&[named_key(KeyCode::Down)]);
+        }
+        assert_eq!(self.out.preedit_text(), surface, "{surface} is offered");
+        self.keys(&[named_key(KeyCode::Enter)]);
+        assert_eq!(self.out.commit_text(), Some(surface));
+    }
+
     /// Commits the composed `かな` through the katakana transform, which is
     /// not learned.
     fn commit_katakana(&mut self) {
@@ -683,7 +703,16 @@ fn issue_305_an_erased_correction_carries_its_rejection_to_the_next_retype() {
         assert_eq!(harness.rejection(FIRST), None, "{retype}: nothing applied");
         assert!(!harness.learned(SECOND), "{retype}: nothing learned");
 
-        harness.commit("kana", retype);
+        // #481 now selects THIRD first, so the retype moves the selection
+        // to make it a choice; accepting it unchanged would reject nothing
+        // (#487).
+        type_word(
+            &mut harness.dispatcher,
+            harness.session,
+            "kana",
+            &mut harness.out,
+        );
+        harness.choose_and_commit(retype);
         harness.keys(&[named_key(KeyCode::Right)]);
         assert_eq!(harness.rejection(FIRST), Some(true), "{retype}");
         assert_eq!(harness.rejection(SECOND), expected_second, "{retype}");
@@ -749,4 +778,157 @@ fn issue_305_a_sensitive_commit_never_enters_the_trail() {
     commit(&mut session, THIRD, 2);
     learning.confirm_all_staged();
     assert_eq!(learning.test_rejection(READING, 0, FIRST), None);
+}
+
+// #487: the commit accepts the surface #481 selected without the user moving
+// the selection. It may be a change the user never noticed, so the erased
+// spelling is not rejected and its context keeps leading; the commit itself
+// is still learned where it was typed (fail-before).
+#[test]
+fn issue_487_accepting_the_auto_selection_rejects_nothing() {
+    let mut harness = Harness::new();
+    harness.learn_after_denki(FIRST, 1);
+    assert_eq!(harness.first_candidate_after_denki(), FIRST);
+    harness.commit("kana", FIRST);
+    harness.erase(2);
+    convert_retype(&mut harness);
+    assert_eq!(harness.out.preedit_text(), SECOND, "#481 selected it");
+    harness.keys(&[named_key(KeyCode::Enter)]);
+    assert_eq!(harness.out.commit_text(), Some(SECOND));
+    harness.keys(&[named_key(KeyCode::Right)]);
+
+    assert_eq!(harness.rejection(FIRST), None);
+    assert!(harness.learned(SECOND), "ordinary learning remains");
+    assert_eq!(harness.first_candidate_after_denki(), FIRST);
+}
+
+// #487: the observed unnoticed case. Backspace while composing the next word
+// runs on into the previous commit, the same reading is retyped, and the
+// first candidate is accepted (fail-before).
+#[test]
+fn issue_487_an_erase_run_from_the_next_composition_rejects_nothing() {
+    let mut harness = Harness::new();
+    harness.learn_after_denki(FIRST, 1);
+    harness.commit("kana", FIRST);
+    type_word(
+        &mut harness.dispatcher,
+        harness.session,
+        "ka",
+        &mut harness.out,
+    );
+    harness.keys(&[named_key(KeyCode::Backspace)]);
+    assert_eq!(harness.out.preedit_text(), "");
+    harness.erase(2);
+    convert_retype(&mut harness);
+    assert_eq!(harness.out.preedit_text(), SECOND);
+    harness.keys(&[named_key(KeyCode::Enter), named_key(KeyCode::Right)]);
+
+    assert_eq!(harness.rejection(FIRST), None);
+    assert_eq!(harness.first_candidate_after_denki(), FIRST);
+}
+
+// #487: moving the selection away and back makes the same surface a choice,
+// so #305 rejects the erased spelling as before.
+#[test]
+fn issue_487_moving_the_selection_away_and_back_is_a_choice() {
+    let mut harness = Harness::new();
+    harness.learn_after_denki(FIRST, 1);
+    harness.commit("kana", FIRST);
+    harness.erase(2);
+    type_word(
+        &mut harness.dispatcher,
+        harness.session,
+        "kana",
+        &mut harness.out,
+    );
+    harness.choose_and_commit(SECOND);
+    harness.keys(&[named_key(KeyCode::Right)]);
+
+    assert_eq!(harness.rejection(FIRST), Some(true));
+    assert_eq!(harness.first_candidate_after_denki(), SECOND);
+}
+
+// #487: a transform of the auto selection is a choice too; the katakana
+// commit rejects the erased spelling as #305 T1 does.
+#[test]
+fn issue_487_a_transform_of_the_auto_selection_is_a_choice() {
+    let mut harness = Harness::new();
+    harness.learn_after_denki(SECOND, 2);
+    harness.commit("kana", SECOND);
+    harness.erase(2);
+    convert_retype(&mut harness);
+    assert_eq!(harness.out.preedit_text(), FIRST, "#481 selected it");
+    harness.commit_katakana();
+    harness.keys(&[named_key(KeyCode::Right)]);
+
+    assert_eq!(harness.rejection(SECOND), Some(true));
+    assert_eq!(harness.first_candidate_after_denki(), FIRST);
+}
+
+// #487: an accepted auto selection the user then notices and erases is
+// corrected by the next retype as #305 corrects any erased commit: the
+// noticed surface is rejected and the chosen one leads again.
+#[test]
+fn issue_487_a_noticed_auto_selection_is_corrected_by_the_next_retype() {
+    let mut harness = Harness::new();
+    harness.learn_after_denki(FIRST, 1);
+    harness.commit("kana", FIRST);
+    harness.erase(2);
+    convert_retype(&mut harness);
+    assert_eq!(harness.out.preedit_text(), SECOND);
+    harness.keys(&[named_key(KeyCode::Enter)]);
+    harness.erase(2);
+    type_word(
+        &mut harness.dispatcher,
+        harness.session,
+        "kana",
+        &mut harness.out,
+    );
+    harness.choose_and_commit(FIRST);
+    harness.keys(&[named_key(KeyCode::Right)]);
+
+    assert_eq!(harness.rejection(SECOND), Some(true));
+    assert_ne!(harness.rejection(FIRST), Some(true));
+    assert_eq!(harness.first_candidate_after_denki(), FIRST);
+}
+
+// #487: every change to a conversion forgets the auto selection, and so does
+// the end of the conversion; only an unchanged commit of that surface counts.
+#[test]
+fn issue_487_any_change_to_the_conversion_forgets_the_auto_selection() {
+    type Change = fn(&mut Session);
+    let changes: [(&str, Change); 9] = [
+        ("selection", |s| s.set_segment_selection(0, 1)),
+        ("transform", |s| {
+            s.apply_segment_transform(SegmentTransform::Katakana);
+        }),
+        ("cleared transform", |s| s.clear_segment_transform(0)),
+        ("restored transform", |s| {
+            s.restore_segment_transform(0, SegmentTransform::None, 0);
+        }),
+        ("resize", |s| {
+            s.resize_focused_segment(false);
+        }),
+        ("segments", |s| {
+            s.set_segments(&[]);
+        }),
+        ("cancel", Session::cancel_conversion),
+        ("reset", Session::reset),
+        ("new conversion", Session::begin_conversion),
+    ];
+    let mut session = Session::new("editor.exe");
+    session.mark_retype_auto_selection(SECOND);
+    session.set_segment_selection(0, 0);
+    assert!(
+        session.commits_retype_auto_selection(SECOND),
+        "rendering the same selection again changes nothing"
+    );
+    for (name, change) in changes {
+        let mut session = Session::new("editor.exe");
+        session.mark_retype_auto_selection(SECOND);
+        assert!(session.commits_retype_auto_selection(SECOND), "{name}");
+        assert!(!session.commits_retype_auto_selection(FIRST), "{name}");
+        change(&mut session);
+        assert!(!session.commits_retype_auto_selection(SECOND), "{name}");
+    }
 }
