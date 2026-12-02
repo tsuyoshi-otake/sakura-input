@@ -82,6 +82,11 @@ provenance; active work should load the smaller matching topic extracts above.
   mismatches using a replay with the product's learning enabled; they bound
   the possible fixes. #474 compared without learning and overestimated the
   available headroom (#471 and #477).
+- Before writing product code for a new learning idea, replay it against the
+  shipped choice with `learning-replay` on real history. Carrying a learned
+  spelling to another reading (string or bunsetsu stem) and putting an earlier
+  surface from history first both broke more rows than they fixed (#498,
+  `docs/decisions/issue-498-stem-transfer.md`).
 - Candidate order and selected candidate are separate contracts; assertions
   that cover only one do not prove committed output.
 - A selection the engine made for the user (an initial skip, a default) is

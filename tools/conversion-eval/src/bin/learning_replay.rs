@@ -18,6 +18,11 @@
 //! conversion cache, the reranker, the user dictionary and host events the
 //! history does not record (caret moves, document resets) are not replayed.
 //!
+//! `shown-*` is the real-usage acceptance figure of #498: how often the first
+//! row the product showed, as the history recorded it, was the committed
+//! surface, and where the committed surface ranks among the lattice
+//! candidates when it was not. Only commits that followed a conversion count.
+//!
 //! The report holds counts only. `--examples` adds the readings and surfaces
 //! of the differing conversions for local inspection; never publish them.
 
@@ -46,6 +51,8 @@ const R1_SINCE: (u32, u32, u32) = (2, 0, 34);
 /// Columns of one history row (`history_present.rs`).
 const HISTORY_COLUMNS: usize = 40;
 const RELEASE_FIDELITY_PERCENT: u64 = 80;
+/// Lattice candidates searched for the rank of a missed commit.
+const RANKED_CANDIDATES: usize = 30;
 
 struct Options {
     history: PathBuf,
@@ -351,6 +358,10 @@ struct Conversion {
     previous: Choice,
     /// #487 option B: an accepted auto selection is not learned at all.
     alternative_b: Choice,
+    /// The first row the product showed, from the history itself.
+    shown: String,
+    /// Position of the committed surface among the lattice candidates.
+    lattice_rank: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -562,6 +573,11 @@ fn replay(
                         r1: r1_choice,
                         previous: previous_choice,
                         alternative_b: alternative_b_choice,
+                        shown: pending.first_candidate,
+                        lattice_rank: candidates
+                            .iter()
+                            .take(RANKED_CANDIDATES)
+                            .position(|candidate| candidate.text() == commit.surface),
                     });
                 }
                 let replayed = ReplayCommit {
@@ -762,6 +778,48 @@ impl Replay {
         (option, chosen, holds)
     }
 
+    /// The first row the product showed against the committed surface:
+    /// matches, then the misses by lattice rank and by kind of difference.
+    fn shown_lines(&self) -> [(&'static str, String); 4] {
+        let mut correct = 0usize;
+        let mut ranks = [0usize; 4];
+        let mut differences = [0usize; 4];
+        for conversion in &self.conversions {
+            if conversion.shown == conversion.committed {
+                correct += 1;
+                continue;
+            }
+            ranks[match conversion.lattice_rank {
+                Some(0) => 0,
+                Some(1..=4) => 1,
+                Some(_) => 2,
+                None => 3,
+            }] += 1;
+            differences[difference(&conversion.shown, &conversion.committed)] += 1;
+        }
+        [
+            ("shown-correct", correct.to_string()),
+            (
+                "shown-incorrect",
+                (self.conversions.len() - correct).to_string(),
+            ),
+            (
+                "shown-miss-rank",
+                format!(
+                    "1 {} 2-5 {} 6-30 {} absent {}",
+                    ranks[0], ranks[1], ranks[2], ranks[3]
+                ),
+            ),
+            (
+                "shown-miss-difference",
+                format!(
+                    "kana-script {} kana-kanji {} kanji-swap {} other {}",
+                    differences[0], differences[1], differences[2], differences[3]
+                ),
+            ),
+        ]
+    }
+
     fn fidelity_percent(&self) -> Option<u64> {
         (self.fidelity_conversions > 0).then(|| {
             u64::try_from(self.fidelity_matches * 100 / self.fidelity_conversions)
@@ -787,6 +845,9 @@ impl Replay {
         line("seeded-rejections", self.seeded_rejections.to_string());
         line("commits", self.commits.to_string());
         line("conversions", self.conversions.len().to_string());
+        for (name, value) in self.shown_lines() {
+            line(name, value);
+        }
         let r1_off_correct = self
             .conversions
             .iter()
@@ -913,6 +974,31 @@ impl Replay {
             }
         }
         output
+    }
+}
+
+/// How `committed` differs from `shown`: 0 hiragana versus katakana only,
+/// 1 kanji on one side only, 2 the same kana around other kanji, 3 other.
+fn difference(shown: &str, committed: &str) -> usize {
+    let fold = |text: &str| {
+        text.chars()
+            .map(|c| match c {
+                '\u{30a1}'..='\u{30f6}' => char::from_u32(u32::from(c) - 0x60).unwrap_or(c),
+                other => other,
+            })
+            .collect::<String>()
+    };
+    let kanji = |c: char| matches!(c, '\u{3400}'..='\u{9fff}' | '々');
+    let has_kanji = |text: &str| text.chars().any(kanji);
+    let others = |text: &str| text.chars().filter(|&c| !kanji(c)).collect::<String>();
+    if fold(shown) == fold(committed) {
+        0
+    } else if has_kanji(shown) != has_kanji(committed) {
+        1
+    } else if has_kanji(shown) && others(shown) == others(committed) {
+        2
+    } else {
+        3
     }
 }
 
@@ -1145,6 +1231,50 @@ mod tests {
             "{}",
             replay.report()
         );
+    }
+
+    #[test]
+    fn shown_counts_only_commits_that_followed_a_conversion() {
+        let mut history = History::new();
+        history.engine("2.0.36");
+        // Shown 仮名, another candidate chosen: a miss at lattice rank 2.
+        history.convert(1, "かな", "仮名");
+        history.commit(1, "かな", "加奈", 0, 2);
+        // Shown and committed.
+        history.convert(1, "でんき", "電気");
+        history.commit(1, "でんき", "電気", 2, 3);
+        // Committed without a conversion key: not counted.
+        history.commit(1, "かな", "かな", 3, 1);
+        // A conversion left without a commit: not counted.
+        history.convert(1, "かな", "仮名");
+        history.key(
+            1,
+            4,
+            0,
+            (STATE_CONVERTING, STATE_IDLE),
+            ("仮名", ""),
+            0,
+            "cancel",
+        );
+
+        let report = run(&history, &seeded_learning()).report();
+        for line in [
+            "shown-correct\t1\n",
+            "shown-incorrect\t1\n",
+            "shown-miss-rank\t1 0 2-5 1 6-30 0 absent 0\n",
+            "shown-miss-difference\tkana-script 0 kana-kanji 0 kanji-swap 1 other 0\n",
+        ] {
+            assert!(report.contains(line), "missing {line:?} in {report}");
+        }
+        assert!(!report.contains("仮名"), "the report holds counts only");
+    }
+
+    #[test]
+    fn a_difference_is_named_by_what_changed() {
+        assert_eq!(difference("かな", "カナ"), 0);
+        assert_eq!(difference("仮名", "かな"), 1);
+        assert_eq!(difference("寒い", "侘い"), 2);
+        assert_eq!(difference("仮名だ", "加奈で"), 3);
     }
 
     #[test]
