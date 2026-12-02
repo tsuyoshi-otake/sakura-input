@@ -4368,7 +4368,7 @@ Only phase 1 is to be integrated; phases 2 and 3 are stopped. With product learn
 
 - Symptom: first-row misses do not fall with per-word fixes; learning keys on the whole reading, so a spelling does not reach the same word with another ending (#498 step 2).
 - Method: variants and gate (fixed >= 10 and >= 5 x broken) were committed before each measurement (4306d7a, d28dc14, 53d0310). Replay of 11 days, 8,527 converted commits, truth = the final choice.
-- Result: string stem, 4 variants: fixed/broken 31/123, 15/68, 9/65, 5/34. Bunsetsu stem, 4 variants: 59/274, 32/186, 36/88, 36/85. Exploratory history lookup (latest surface for the reading, left class, previous word, stable twice): 34/229, 28/73, 9/86, 3/29, 9/58. None passes. No product code changed; the first method's engine code was removed before commit.
+- Result: string stem, 4 variants: fixed/broken 31/123, 15/68, 9/65, 5/34. Bunsetsu stem, 4 variants: 59/274, 32/186, 36/88, 36/85. Exploratory history lookup (latest surface for the reading, left class, previous word, stable twice; 7 policies): 34/229, 28/73, 9/86, 3/29, 9/58, 2/7, 0/5. None passes. No product code changed; the first method's engine code was removed before commit.
 - #448: of 256 rows its kana rule selected, 113 were committed as kana and 143 otherwise (99 as row 2). No split by left class or length reaches 5:1; the rule stays.
 - Kept: learning-replay prints shown-correct/incorrect, miss rank and difference kind from the history (8,224 of 8,527; misses 303: rank 1 22, 2-5 230, 6-30 16, absent 35). Two runs on one export were identical and ASCII only.
 - Verification: learning-replay tests 15 passed; CI clippy command clean. Not independently verified.
