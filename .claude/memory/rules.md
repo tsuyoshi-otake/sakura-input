@@ -230,3 +230,9 @@ provenance; active work should load the smaller matching topic extracts above.
   the worktree's. Start the gates with the repository root as the process
   directory (`cd` before `pwsh`, or set `[Environment]::CurrentDirectory`) and
   print both directories next to each result.
+
+- Before preregistering a real-usage criterion, count the target pattern in the
+  history. With zero occurrences a "fixed >= 1" line cannot be passed by any
+  fix, so choose the substitute evidence before measuring, not after (#488:
+  0 of 8,547 commits ended in the target forms and the line was relaxed after
+  the result).
