@@ -749,6 +749,19 @@ fn synthetic_dictionary_with_single_kanji(
 /// `extra` holds already-encoded optional tables, appended to the
 /// directory in the order the caller lists them.
 fn synthetic_image(rows: &[FixtureEntry], extra: Vec<([u8; 4], Vec<u8>, usize)>) -> Vec<u8> {
+    synthetic_image_with_classes(rows, extra, |_| 0, 1, &[])
+}
+
+/// `class_of` gives each surface its left and right class, and `connections`
+/// lists the `(previous, next, cost)` pairs that are not zero, in ascending
+/// order of both ids.
+fn synthetic_image_with_classes(
+    rows: &[FixtureEntry],
+    extra: Vec<([u8; 4], Vec<u8>, usize)>,
+    class_of: impl Fn(&str) -> u16,
+    class_count: u16,
+    connections: &[(u16, u16, u16)],
+) -> Vec<u8> {
     let mut rows = rows.to_vec();
     rows.sort_by(|left, right| {
         (&left.reading, &left.surface, left.cost).cmp(&(&right.reading, &right.surface, right.cost))
@@ -840,8 +853,8 @@ fn synthetic_image(rows: &[FixtureEntry], extra: Vec<([u8; 4], Vec<u8>, usize)>)
             .binary_search(&row.surface)
             .expect("fixture surface") as u32;
         put_u32(&mut entries, surface_id);
-        put_u16(&mut entries, 0);
-        put_u16(&mut entries, 0);
+        put_u16(&mut entries, class_of(&row.surface));
+        put_u16(&mut entries, class_of(&row.surface));
         put_i32(&mut entries, row.cost);
         put_i32(&mut entries, i32::MAX);
         put_u16(&mut entries, row.flags.bits());
@@ -851,14 +864,26 @@ fn synthetic_image(rows: &[FixtureEntry], extra: Vec<([u8; 4], Vec<u8>, usize)>)
 
     let mut matrix = Vec::new();
     matrix.extend_from_slice(&image_format::MATRIX_MAGIC);
-    put_u16(&mut matrix, 1);
+    put_u16(&mut matrix, class_count);
     put_u16(&mut matrix, 0);
+    put_u32(&mut matrix, connections.len() as u32);
     put_u32(&mut matrix, 0);
-    put_u32(&mut matrix, 0);
-    put_u16(&mut matrix, 0);
-    matrix.resize(20, 0);
-    put_u32(&mut matrix, 0);
-    put_u32(&mut matrix, 0);
+    // Every row's default cost is zero.
+    matrix.resize(16 + usize::from(class_count) * 2, 0);
+    while !matrix.len().is_multiple_of(4) {
+        matrix.push(0);
+    }
+    let mut start = 0u32;
+    for row in 0..class_count {
+        let count = connections.iter().filter(|(from, ..)| *from == row).count() as u32;
+        put_u32(&mut matrix, start);
+        put_u32(&mut matrix, count);
+        start += count;
+    }
+    for (_, next, cost) in connections {
+        put_u16(&mut matrix, *next);
+        put_u16(&mut matrix, *cost);
+    }
 
     let mut tables = vec![
         (image_format::TAG_LOUDS, louds, louds_bits),
@@ -873,7 +898,7 @@ fn synthetic_image(rows: &[FixtureEntry], extra: Vec<([u8; 4], Vec<u8>, usize)>)
         (image_format::TAG_SURFACES, surface_data, surfaces.len()),
         (image_format::TAG_ANNOTATION_OFFSETS, Vec::new(), 0),
         (image_format::TAG_ANNOTATIONS, Vec::new(), 0),
-        (image_format::TAG_MATRIX, matrix, 1),
+        (image_format::TAG_MATRIX, matrix, usize::from(class_count)),
     ];
     tables.extend(extra);
     let prefix = image_format::HEADER_LEN + tables.len() * image_format::DIRECTORY_ENTRY_LEN;
@@ -891,7 +916,7 @@ fn synthetic_image(rows: &[FixtureEntry], extra: Vec<([u8; 4], Vec<u8>, usize)>)
     put_u16_at(&mut image, 8, image_format::VERSION);
     put_u16_at(&mut image, 10, image_format::HEADER_LEN as u16);
     put_u16_at(&mut image, 12, directory.len() as u16);
-    put_u16_at(&mut image, 14, 1);
+    put_u16_at(&mut image, 14, class_count);
     put_u32_at(&mut image, 16, rows.len() as u32);
     put_u32_at(&mut image, 20, node_count as u32);
     let image_len = image.len() as u32;
@@ -3460,4 +3485,85 @@ fn raw_multi_pass_corrected_pass_skips_input_repair_and_consumes_one_shot_state(
     assert!(after_invalid
         .iter()
         .all(|candidate| !candidate.text().contains("2026年")));
+}
+
+/// #488: the class ids are the shipped ones, so the fixture needs the whole
+/// range up to 終助詞 `よ`.
+#[test]
+fn a_final_particle_after_a_case_particle_beats_the_cheaper_homograph() {
+    let row = |reading, surface, cost| fixture_entry(reading, surface, cost, EntryFlags::NONE);
+    let class_of = |surface: &str| match surface {
+        "を" => 379,
+        "が" => 369,
+        "ね" => 423,
+        "ネ" => 430,
+        _ => 5,
+    };
+    let bytes = synthetic_image_with_classes(
+        &[
+            row("を", "を", 0),
+            row("が", "が", 0),
+            row("ね", "ね", 23),
+            row("ね", "ネ", 100),
+            row("ね", "寝", 2937),
+            row("か", "蚊", 100),
+            row("をね", "尾根", 3700),
+        ],
+        Vec::new(),
+        class_of,
+        431,
+        &[
+            (369, 5, 1047),
+            (369, 423, 5199),
+            (369, 430, 5199),
+            (379, 5, 1047),
+            (379, 423, 5199),
+            (379, 430, 5199),
+        ],
+    );
+    let dictionary = Dictionary::parse(&bytes).expect("dictionary");
+    let mut converter = Converter::new();
+    let mut ranked = |reading: &str, max_candidates: usize, open_end: bool| {
+        let options = ConversionOptions {
+            max_candidates,
+            open_end,
+            ..ConversionOptions::default()
+        };
+        converter
+            .convert(&dictionary, reading, options)
+            .expect("conversion")
+            .iter()
+            .map(|candidate| (candidate.text().to_owned(), candidate.cost))
+            .collect::<Vec<_>>()
+    };
+    let rows = |expected: &[(&str, i64)]| {
+        expected
+            .iter()
+            .map(|(text, cost)| ((*text).to_owned(), *cost))
+            .collect::<Vec<_>>()
+    };
+
+    // One row comes from the forward pass. Two rows need the N-best search to
+    // price the second capped edge, and the suffix estimate to explore it
+    // before the dearer whole word.
+    assert_eq!(ranked("をね", 1, false)[..1], rows(&[("をね", 3523)]));
+    assert_eq!(
+        ranked("をね", 2, false)[..2],
+        rows(&[("をね", 3523), ("をネ", 3600)])
+    );
+    assert_eq!(
+        ranked("をね", 8, false)[..4],
+        rows(&[
+            ("をね", 3523),
+            ("をネ", 3600),
+            ("尾根", 3700),
+            ("を寝", 3984)
+        ])
+    );
+
+    // Unchanged: an unlisted particle, a ね inside the reading, and a reading
+    // whose end is not known yet. Capped, the last two would start with をね.
+    assert_eq!(ranked("がね", 8, false)[0].0, "が寝");
+    assert_eq!(ranked("をねか", 8, false)[0].0, "尾根蚊");
+    assert_eq!(ranked("をね", 8, true)[0].0, "尾根");
 }

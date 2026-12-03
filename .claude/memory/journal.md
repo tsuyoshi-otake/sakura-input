@@ -4373,3 +4373,13 @@ Only phase 1 is to be integrated; phases 2 and 3 are stopped. With product learn
 - Kept: learning-replay prints shown-correct/incorrect, miss rank and difference kind from the history (8,224 of 8,527; misses 303: rank 1 22, 2-5 230, 6-30 16, absent 35). Two runs on one export were identical and ASCII only.
 - Verification: learning-replay tests 15 passed; CI clippy command clean. Not independently verified.
 - Learning: an authored gate and a plausible mechanism do not predict real usage. Run the replay against the shipped choice before writing product code for a learning idea. The remaining misses need context-reading ranking, which is unproven here (the off-the-shelf LM failed).
+
+## 2026-12-03 - A final ね / よ after を・に・へ・より no longer becomes a one-kana word; the fourth criterion was relaxed after the result (#488, commit b946b4c)
+
+- Symptom: a reading that ends in a case particle plus ね / よ converted to a one-kana content word (これをね → これを寝). Appending をね to 1,605 corpus words broke all 1,605 first rows.
+- Root cause: the connection particle → final particle costs far more than particle → that content word (を → ね 5,199, を → 寝 1,047), so the word cost cannot compensate.
+- Fix: cap that one connection at 3500, only for the last word of a finished reading, ね (423) or よ (430), after を・に・へ・より (379, 372, 375, 378). Forward, suffix and n-best search share word_edge_cost.
+- Method: four criteria were committed before each of three variants (3ccda3c, 3bede14, 3a610aa, 264710e). Any previous word and any particle failed; Mozc boundary.def lowered the gate's passing rows by 5 to 14 (net) and fixed none of をね. The third variant passed criteria 1 to 3 and failed criterion 4 (real history 8,547 commits: 0 fixed, 0 broken; no commit ends in these forms). The owner decided to ship; the decision document records the relaxation as post hoc.
+- Verification: sakura-core lib 337 passed; four mutations (the ceiling value, and the forward, suffix and n-best paths) each fail the new test; accuracy-gate check passes with 10 of 20 new a8 rows fixed; through the engine with the shipped dictionary 11 authored readings that 2.0.36 ended in a kanji now commit kana; workspace tests 2,774 passed, 3 failed (this machine's untrusted-mount-point refusal in three junction tests), 190 ignored; CI clippy, fmt, dependency rules, facade, dep-policy and IRV clean (two pre-existing IRV warnings).
+- Not fixed: endings after nouns, adverbs, だめ and でよ; a committed を followed by a separate ね; single-word homophones, which are most first-row misses on real usage.
+- Learning: the real-usage criterion could not be passed because the target pattern has no occurrence in the history, which a count before preregistration would have shown.

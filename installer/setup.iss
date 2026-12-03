@@ -74,9 +74,9 @@ en.UnsafeInstallLocation=This install location can be modified by standard users
 #ifndef AppBuildId
 #define AppBuildId "dev"
 #endif
-#define AppProductVersion "2.0.36"
+#define AppProductVersion "2.0.37"
 #ifndef AppVersionedDir
-#define AppVersionedDir "{app}\versions\2.0.36-dev"
+#define AppVersionedDir "{app}\versions\2.0.37-dev"
 #endif
 #ifndef IncludeJapaneseWordNet
 #define IncludeJapaneseWordNet 0
