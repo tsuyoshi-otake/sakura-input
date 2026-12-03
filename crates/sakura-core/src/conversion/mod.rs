@@ -49,8 +49,8 @@ pub use options::{candidate_budget, ConversionOptions};
 /// test can guard them without `sakura-core` reading `id.def` itself.
 pub use ranking::it_terms::{IT_SUFFIX_CLASS_RANGE, PLAIN_NOUN_STEM_RANGES, SOU_STEM_CLAIM_RANGES};
 pub(in crate::conversion) use ranking::{
-    connection_cost, is_kana_fragment_prefix_split, numeric_form_cost, sort_by_cost,
-    synthetic_run_cost,
+    connection_cost, final_particle_connection, is_kana_fragment_prefix_split, numeric_form_cost,
+    sort_by_cost, synthetic_run_cost,
 };
 pub use repair_plan::{
     CorrectionMap, CorrectionMapError, CorrectionRun, CorrectionRunKind, RawRepairBudget,
@@ -198,6 +198,8 @@ pub struct Converter {
     initial_right_id: u16,
     /// Mirrors [`ConversionOptions::open_end`] for the current query.
     open_end: bool,
+    /// Byte length of the reading the current lattice covers.
+    input_len: usize,
     /// Present only while materializing the bounded tail+current pass.
     cross_commit_reading_boundary: Option<usize>,
     lattice_node_budget: usize,
@@ -244,6 +246,7 @@ impl Converter {
             sequence: 0,
             initial_right_id: 0,
             open_end: false,
+            input_len: 0,
             cross_commit_reading_boundary: None,
             lattice_node_budget: MAX_LATTICE_NODES,
             search_state_budget: MAX_SEARCH_STATES,

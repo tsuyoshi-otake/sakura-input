@@ -10,11 +10,11 @@ use crate::preferences::ConversionMethod;
 use crate::user_dictionary::UserDictionary;
 
 use super::super::{
-    connection_cost, synthetic_run_cost, ConversionError, ConversionOptions, Converter,
-    LeftContextId, RightContextId, Surface, BASE_DICTIONARY_EDGES_PER_READING, COUNTER_FORMS,
-    COUNTER_WORD_COST, DEFAULT_NOUN_ID, DIGIT_NOUN_ID, FALLBACK_WORD_COST, KATAKANA_BASE_COST,
-    KATAKANA_COST_PER_CHAR, MAX_DICTIONARY_SURFACES_PER_READING, NONE, RUN_BASE_COST,
-    RUN_COST_PER_CHAR,
+    connection_cost, final_particle_connection, synthetic_run_cost, ConversionError,
+    ConversionOptions, Converter, LeftContextId, RightContextId, Surface,
+    BASE_DICTIONARY_EDGES_PER_READING, COUNTER_FORMS, COUNTER_WORD_COST, DEFAULT_NOUN_ID,
+    DIGIT_NOUN_ID, FALLBACK_WORD_COST, KATAKANA_BASE_COST, KATAKANA_COST_PER_CHAR,
+    MAX_DICTIONARY_SURFACES_PER_READING, NONE, RUN_BASE_COST, RUN_COST_PER_CHAR,
 };
 
 /// Extra cost of ending the input on a `NON_FINAL` stem (Issue #372). It must
@@ -185,6 +185,30 @@ impl Converter {
         self.starts_at[..=reading_len].fill(NONE);
         self.ends_at[..=reading_len].fill(NONE);
         self.sequence = 0;
+        self.input_len = reading_len;
+    }
+
+    /// Cost of the edge from a word ending in `previous_right_id` to the word
+    /// starting in `left_id` and ending at byte `end` of the reading. The
+    /// forward pass, the suffix estimate and the N-best search must price an
+    /// edge identically, so all three come here.
+    pub(in crate::conversion) fn word_edge_cost(
+        &self,
+        dictionary: &Dictionary<'_>,
+        previous_right_id: u16,
+        left_id: u16,
+        end: usize,
+    ) -> i64 {
+        let connection = connection_cost(
+            dictionary,
+            RightContextId::new(previous_right_id),
+            LeftContextId::new(left_id),
+        );
+        if end == self.input_len && !self.open_end {
+            final_particle_connection(connection, previous_right_id, left_id)
+        } else {
+            connection
+        }
     }
 
     pub(in crate::conversion) fn build_lattice(
@@ -895,10 +919,11 @@ impl Converter {
                 let prior = self.nodes[previous];
                 let cost = prior
                     .best_cost
-                    .saturating_add(connection_cost(
+                    .saturating_add(self.word_edge_cost(
                         dictionary,
-                        RightContextId::new(prior.right_id),
-                        LeftContextId::new(spec.left_id),
+                        prior.right_id,
+                        spec.left_id,
+                        spec.end,
                     ))
                     .saturating_add(spec.local_cost);
                 if cost < best_cost {
@@ -971,13 +996,15 @@ impl Converter {
                 while next != NONE {
                     let following = self.nodes[next];
                     if following.suffix_cost != i64::MAX {
-                        let cost = connection_cost(
-                            dictionary,
-                            RightContextId::new(node.right_id),
-                            LeftContextId::new(following.left_id),
-                        )
-                        .saturating_add(following.local_cost)
-                        .saturating_add(following.suffix_cost);
+                        let cost = self
+                            .word_edge_cost(
+                                dictionary,
+                                node.right_id,
+                                following.left_id,
+                                following.end,
+                            )
+                            .saturating_add(following.local_cost)
+                            .saturating_add(following.suffix_cost);
                         best = best.min(cost);
                     }
                     next = following.next_from_start;

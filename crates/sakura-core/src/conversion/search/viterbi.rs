@@ -303,10 +303,11 @@ impl Converter {
                     };
                     let cost = state
                         .cost
-                        .saturating_add(connection_cost(
+                        .saturating_add(self.word_edge_cost(
                             dictionary,
-                            RightContextId::new(lattice_node.right_id),
-                            LeftContextId::new(following.left_id),
+                            lattice_node.right_id,
+                            following.left_id,
+                            following.end,
                         ))
                         .saturating_add(following.local_cost);
                     let estimate = cost.saturating_add(following.suffix_cost);
