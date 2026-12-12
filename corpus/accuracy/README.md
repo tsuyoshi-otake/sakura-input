@@ -226,3 +226,29 @@ filter) and on demand. Its job `accuracy-gate` is a required status check in
 dictionary with `-SkipDeterminismCheck` (`installer.yml` already proves the
 build is deterministic), runs `accuracy-gate --check`, writes the report to the
 job summary and uploads it as the `accuracy-report` artifact.
+
+### First Space and Enter (#507)
+
+Both PR and release workflows also run the engine against the dictionary
+just built. Run `./ci/check-space-accuracy.ps1 -ArtifactDirectory artifacts/accuracy`
+with the directory containing `system.dic` and `dictionary-build.report.json`.
+The script validates the artifact name, size, SHA-256, test names and counts.
+The engine test checks each core result against `conversion.snapshot.tsv`
+and compares each first display and commit to `space.snapshot.tsv` by ID.
+Each reading starts with a fresh normal Kana session, without prior learning.
+Scores use the same 2 (strict), 1 (accepted variant), 0 (miss) convention.
+An intentional difference between stages is valid. For instance, a number
+may change width, or a kana leader may give way to a preferred kanji spelling.
+An improvement on one row cannot offset a regression on another.
+
+For an intentional change only, point `SAKURA_SYSTEM_DIC` at the newly built
+dictionary and set `SAKURA_UPDATE_SPACE_SNAPSHOT=1` locally. Run the command
+below, unset the update variable, inspect every changed ID and rerun the
+script above. Record the reason for each accepted change in the review.
+CI rejects updates. Never use a private profile as snapshot input.
+
+```powershell
+./ci/run-test-quiet.ps1 -Name 'Update Space fixture' -Command {
+    cargo test --release --locked -p sakura-engine --features dev-fixtures --test space_accuracy -- --ignored --exact issue_507_space_and_commit_match_snapshot
+}
+```

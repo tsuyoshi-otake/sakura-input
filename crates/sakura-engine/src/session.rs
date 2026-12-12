@@ -154,6 +154,31 @@ pub(crate) struct SessionRawRepairSelection {
     pub(crate) segment_count: u8,
 }
 
+/// A whole-reading path may contain a bunsetsu that an isolated, bounded
+/// search does not rediscover. Keep only those missing rows, packed into
+/// the same byte budget as the original candidate. A zero end is vacant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct RetainedSegment {
+    start: u16,
+    end: u16,
+    pub(crate) right_id: u16,
+    pub(crate) it_words: u8,
+    pub(crate) total_words: u8,
+}
+
+/// Raw repairs are rendered as a single whole-reading list. Only direct
+/// paths use the per-segment lists. Sharing this storage keeps session
+/// clones allocation-free and within the worker stack budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // Boxing would allocate on the input and Probe paths.
+enum ConversionSnapshot {
+    Repair(SessionRawRepairSelection),
+    Segments {
+        text: FixedStr<MAX_PREEDIT_BYTES>,
+        rows: [RetainedSegment; MAX_SEGMENTS],
+    },
+}
+
 /// Whether a host scope requires direct pass-through and a cleared personal
 /// context. This predicate is shared by real scope publication, Probe's
 /// throwaway transition, and the persistence guard.
@@ -353,9 +378,7 @@ pub struct Session {
     /// only a hint; the planner still validates the full raw/preedit snapshot
     /// before producing a repair plan.
     raw_repair_candidate_possible: bool,
-    /// Selected corrected reading retained for F6-F8 after repair admission is
-    /// invalidated by the transform action itself.
-    selected_raw_repair: Option<SessionRawRepairSelection>,
+    conversion_snapshot: Option<ConversionSnapshot>,
     /// After an ASCII-letter commit, idle Space stays a half-width word
     /// separator even in Hiragana. Japanese idle Space remains ideographic
     /// until such a commit, and a non-ASCII commit turns this back off.
@@ -396,6 +419,9 @@ pub struct Session {
     /// Candidate selection is independent for each segment. Values are
     /// visible candidate indices, never raw converter indices.
     segment_selections: [i16; MAX_SEGMENTS],
+    /// The left context used for the last successfully rendered candidate
+    /// window. A number or click must address that same ordering.
+    pub(crate) focused_left_context: u16,
     segment_transforms: [SegmentTransform; MAX_SEGMENTS],
     segment_transform_cycles: [u8; MAX_SEGMENTS],
     focused_segment: u8,
@@ -475,7 +501,7 @@ impl Session {
             conversion_exact_surface: FixedStr::new(),
             raw_provenance: RawProvenanceState::Unset,
             raw_repair_candidate_possible: false,
-            selected_raw_repair: None,
+            conversion_snapshot: None,
             ascii_space_latch: false,
             cursor: 0,
             converting: false,
@@ -488,6 +514,7 @@ impl Session {
             selected_candidate: 0,
             segment_ends: FixedVec::new(),
             segment_selections: [0; MAX_SEGMENTS],
+            focused_left_context: 0,
             segment_transforms: [SegmentTransform::None; MAX_SEGMENTS],
             segment_transform_cycles: [0; MAX_SEGMENTS],
             focused_segment: 0,
@@ -796,7 +823,7 @@ impl Session {
     pub(crate) fn suppress_raw_provenance(&mut self) {
         self.raw_provenance = RawProvenanceState::Suppressed;
         self.raw_repair_candidate_possible = false;
-        self.selected_raw_repair = None;
+        self.clear_selected_raw_repair();
     }
 
     /// Suppresses future raw-repair conversion while retaining the already
@@ -821,7 +848,7 @@ impl Session {
     pub(crate) fn clear_raw_repair_state(&mut self) {
         self.raw_provenance = RawProvenanceState::Unset;
         self.raw_repair_candidate_possible = false;
-        self.selected_raw_repair = None;
+        self.clear_selected_raw_repair();
     }
 
     pub(crate) fn raw_repair_candidate_possible(&self) -> bool {
@@ -867,20 +894,27 @@ impl Session {
         {
             return false;
         }
-        self.selected_raw_repair = Some(selected);
+        self.conversion_snapshot = Some(ConversionSnapshot::Repair(selected));
         true
     }
 
     pub(crate) fn clear_selected_raw_repair(&mut self) {
-        self.selected_raw_repair = None;
+        if self.has_selected_raw_repair() {
+            self.conversion_snapshot = None;
+        }
     }
 
     pub(crate) fn has_selected_raw_repair(&self) -> bool {
-        self.selected_raw_repair.is_some()
+        matches!(
+            self.conversion_snapshot,
+            Some(ConversionSnapshot::Repair(_))
+        )
     }
 
     pub(crate) fn selected_raw_repair_segment(&self, index: usize) -> Option<&str> {
-        let selected = self.selected_raw_repair.as_ref()?;
+        let ConversionSnapshot::Repair(selected) = self.conversion_snapshot.as_ref()? else {
+            return None;
+        };
         if index >= usize::from(selected.segment_count) {
             return None;
         }
@@ -894,9 +928,69 @@ impl Session {
     }
 
     pub(crate) fn selected_raw_repair_full(&self) -> Option<&str> {
-        self.selected_raw_repair
-            .as_ref()
-            .map(|selected| selected.corrected.as_str())
+        let ConversionSnapshot::Repair(selected) = self.conversion_snapshot.as_ref()? else {
+            return None;
+        };
+        Some(selected.corrected.as_str())
+    }
+
+    pub(crate) fn retain_segment(
+        &mut self,
+        index: usize,
+        segment: &ConversionSegment,
+        surface: &str,
+    ) -> Option<()> {
+        if surface.is_empty()
+            || self.segment_range(index)?
+                != (usize::from(segment.reading_start)..usize::from(segment.reading_end))
+        {
+            return None;
+        }
+        let ConversionSnapshot::Segments { text, rows } = self
+            .conversion_snapshot
+            .get_or_insert_with(|| ConversionSnapshot::Segments {
+                text: FixedStr::new(),
+                rows: [RetainedSegment::default(); MAX_SEGMENTS],
+            })
+        else {
+            return None;
+        };
+        let start = u16::try_from(text.len()).ok()?;
+        text.push_str(surface).ok()?;
+        rows[index] = RetainedSegment {
+            start,
+            end: u16::try_from(text.len()).ok()?,
+            right_id: segment.right_id,
+            it_words: segment.it_word_count,
+            total_words: segment.word_count,
+        };
+        Some(())
+    }
+
+    pub(crate) fn retained_segment(&self, index: usize) -> Option<(&str, RetainedSegment)> {
+        let ConversionSnapshot::Segments { text, rows } = self.conversion_snapshot.as_ref()? else {
+            return None;
+        };
+        let row = *rows.get(index)?;
+        if row.end == 0 {
+            return None;
+        }
+        Some((
+            text.as_str()
+                .get(usize::from(row.start)..usize::from(row.end))?,
+            row,
+        ))
+    }
+
+    pub(crate) fn has_retained_segments(&self) -> bool {
+        matches!(&self.conversion_snapshot, Some(ConversionSnapshot::Segments { rows, .. })
+            if rows.iter().any(|row| row.end != 0))
+    }
+
+    fn invalidate_resized_rows(&mut self, index: usize) {
+        if let Some(ConversionSnapshot::Segments { rows, .. }) = &mut self.conversion_snapshot {
+            rows[index..=index + 1].fill(RetainedSegment::default());
+        }
     }
 
     pub(crate) fn stage_conversion_input(
@@ -998,6 +1092,8 @@ impl Session {
 
     pub(crate) fn clear_segments(&mut self) {
         self.retype_auto_selection = None;
+        self.conversion_snapshot = None;
+        self.focused_left_context = 0;
         self.segment_ends.clear();
         self.segment_selections.fill(0);
         self.segment_transforms.fill(SegmentTransform::None);
@@ -1615,6 +1711,7 @@ impl Session {
             return false;
         };
         *boundary = new_end;
+        self.invalidate_resized_rows(index);
         self.segment_selections[index] = 0;
         self.segment_selections[index + 1] = 0;
         self.segment_transforms[index] = SegmentTransform::None;
@@ -1681,6 +1778,7 @@ impl Session {
             return false;
         };
         *boundary = new_end;
+        self.invalidate_resized_rows(index);
         let new_index = index + 1;
         // Both halves of the split have unresolved candidates for their new
         // (shorter) reading text, so neither may keep the old selection or

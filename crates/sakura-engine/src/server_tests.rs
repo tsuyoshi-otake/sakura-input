@@ -10,6 +10,27 @@ use std::fs;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[test]
+fn key_slow_starts_with_a_complete_frame_and_includes_the_threshold() {
+    let mut frame = Vec::new();
+    sakura_proto::encode_request(&Request::Ping, 17, &mut frame).unwrap();
+    let ready = Instant::now();
+    let received = ReceivedRequest::decode(&frame[4..]).unwrap();
+    assert!(received.arrived >= ready);
+    assert_eq!(received.id, 17);
+    let at = |us| received.arrived + Duration::from_micros(us);
+    for elapsed in [5_000, 149_999, 150_000, 150_001] {
+        assert_eq!(
+            slow_request_phases(at(0), at(500), at(1250), at(4000), at(elapsed)),
+            (elapsed >= 150_000).then_some([500, 750, 2750, elapsed - 4000, elapsed])
+        );
+    }
+    assert_eq!(
+        slow_request_phases(at(0), at(150_000), at(150_000), at(150_000), at(150_000)),
+        Some([150_000, 0, 0, 0, 150_000])
+    );
+}
+
 fn test_shared(learning: Arc<LearningService>) -> Shared {
     let (shutdown, _stopped) = mpsc::channel();
     Shared {

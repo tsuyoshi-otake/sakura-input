@@ -18,6 +18,103 @@ pub struct NumericSpan {
     pub bytes: usize,
 }
 
+/// A spoken coefficient and a written scale, without multiplying beyond
+/// the numeric parser's four-digit range. Require an actual unit (#503).
+pub(crate) struct ScaledQuantity {
+    pub bytes: usize,
+    pub scale: &'static str,
+    pub unit: &'static str,
+    pub explicit_one: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum YearSuffix {
+    Lexical,
+    Manufacture,
+    CourseLength,
+}
+
+impl NumericSpan {
+    pub(crate) fn scaled_quantity(self, reading: &str) -> Option<ScaledQuantity> {
+        if self.counter.is_some()
+            || self.value < 10
+            || !reading.starts_with(|ch: char| ('ぁ'..='ゖ').contains(&ch))
+        {
+            return None;
+        }
+        let rest = reading.get(self.bytes..)?;
+        let (tail, scale) = [("まん", "万"), ("おく", "億"), ("ちょう", "兆")]
+            .into_iter()
+            .find_map(|(kana, scale)| Some((rest.strip_prefix(kana)?, scale)))?;
+        let (tail, unit) = [("えん", "円"), ("にん", "人")]
+            .into_iter()
+            .find_map(|(kana, unit)| Some((tail.strip_prefix(kana)?, unit)))?;
+        if !has_temporal_counter_boundary(tail)
+            && !tail.starts_with("ずつ")
+            && !tail.starts_with("だ")
+        {
+            return None;
+        }
+        Some(ScaledQuantity {
+            bytes: reading.len() - tail.len(),
+            scale,
+            unit,
+            explicit_one: reading.starts_with("いっせん"),
+        })
+    }
+
+    /// Only yield 年 to a longer unit at a word boundary (#340).
+    pub(crate) fn year_suffix(self, reading: &str) -> Option<YearSuffix> {
+        if self.counter != Some(NumericCounter::Year)
+            || !reading.starts_with(|ch: char| ch.is_ascii_digit() || matches!(ch, '０'..='９'))
+        {
+            return None;
+        }
+        let rest = &reading[self.bytes..];
+        if let Some(after) = rest.strip_prefix("せい") {
+            // A course length describes a school, unlike a student's grade.
+            let school = after.strip_prefix('の').unwrap_or(after);
+            if (1..=12).contains(&self.value)
+                && ["だいがく", "たんだい", "せんもんがっこう", "こうこう"]
+                    .iter()
+                    .any(|name| {
+                        school
+                            .strip_prefix(name)
+                            .is_some_and(|tail| has_temporal_counter_boundary(tail) || tail == "だ")
+                    })
+            {
+                return Some(YearSuffix::CourseLength);
+            }
+            if after.starts_with("はん")
+                || !(has_temporal_counter_boundary(after)
+                    || after == "だ"
+                    || after.starts_with("むけ")
+                    || after.starts_with("たち")
+                    || after.starts_with("よう"))
+            {
+                return None;
+            }
+            return match self.value {
+                1..=12 => Some(YearSuffix::Lexical),
+                1000..=9999 => Some(YearSuffix::Manufacture),
+                _ => None,
+            };
+        }
+        // ごと is one suffix, not 後 followed by the particle と.
+        if rest.starts_with("ごと") {
+            return None;
+        }
+        ["ご", "はん", "いない"]
+            .iter()
+            .any(|suffix| {
+                rest.strip_prefix(suffix).is_some_and(|tail| {
+                    has_temporal_counter_boundary(tail) || tail == "だ" || tail.starts_with("ぶり")
+                })
+            })
+            .then_some(YearSuffix::Lexical)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NumericCounter {
     Day,
@@ -632,6 +729,71 @@ mod tests {
                 "{reading}"
             );
         }
+    }
+
+    #[test]
+    fn scaled_quantities_keep_the_coefficient_and_unit_boundary() {
+        for (reading, value, scale, unit, rest) in [
+            ("じゅうまんにん", 10, "万", "人", ""),
+            ("にじゅうさんおくえんいじょう", 23, "億", "円", "いじょう"),
+            ("いっせんまんえんの", 1000, "万", "円", "の"),
+            ("さんびゃくちょうえん", 300, "兆", "円", ""),
+        ] {
+            let number = span(reading);
+            let amount = number.scaled_quantity(reading).unwrap();
+            assert_eq!(
+                (
+                    number.value,
+                    amount.scale,
+                    amount.unit,
+                    &reading[amount.bytes..]
+                ),
+                (value, scale, unit, rest)
+            );
+        }
+        for reading in [
+            "じゅうまん",
+            "じゅうまんにんげん",
+            "20まんえん",
+            "２５おくえん",
+            "じゅうねんまんえん",
+        ] {
+            assert!(
+                span(reading).scaled_quantity(reading).is_none(),
+                "{reading}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_year_suffix_needs_both_boundaries() {
+        for reading in ["3ねんせいの", "１２ねんはん", "7ねんごに", "10ねんいない"]
+        {
+            assert_eq!(
+                span(reading).year_suffix(reading),
+                Some(YearSuffix::Lexical),
+                "{reading}"
+            );
+        }
+        for reading in [
+            "3ねんせいさん",
+            "3ねんごと",
+            "3ねん",
+            "3ねんせいど",
+            "3ねんせいはん",
+            "2024ねんせいぞう",
+            "にねんご",
+        ] {
+            assert_eq!(span(reading).year_suffix(reading), None, "{reading}");
+        }
+        assert_eq!(
+            span("２０２４ねんせい").year_suffix("２０２４ねんせい"),
+            Some(YearSuffix::Manufacture)
+        );
+        assert_eq!(
+            span("4ねんせいだいがく").year_suffix("4ねんせいだいがく"),
+            Some(YearSuffix::CourseLength)
+        );
     }
 
     #[test]

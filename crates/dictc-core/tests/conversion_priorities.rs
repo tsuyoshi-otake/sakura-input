@@ -65,7 +65,26 @@ fn every_row_keeps_the_prediction_status_its_own_cost_earns() {
         // priced above that line can be non-predictive without hiding a loss:
         // Issue #94 re-prices 対案 and 禁則 to 6078 and 6776, still above the
         // line their upstream edges were already on.
-        if (
+        if matches!(
+            (
+                entry.reading.as_str(),
+                entry.surface.as_str(),
+                entry.left_id,
+                entry.right_id
+            ),
+            ("ねんはん", "年半", 2011, 2109)
+                | ("ねんはんご", "年半後", 2011, 2006)
+                | ("ねんせいよう", "年生用", 2011, 1978)
+                | ("たいのよ", "たいのよ", 152, 430)
+                | ("にしよう", "にしよう", 372, 12)
+                | ("えきにつき", "駅に着き", 1949, 727)
+                | ("をかえられ", "を変えられ", 379, 485)
+        ) {
+            // #505: counter suffixes, particles and inflection fragments
+            // must not become standalone predictions.
+            assert_eq!(entry.flags, EntryFlags::NONE);
+            assert_eq!(entry.prediction_cost, i32::MAX);
+        } else if (
             entry.reading.as_str(),
             entry.surface.as_str(),
             entry.left_id,

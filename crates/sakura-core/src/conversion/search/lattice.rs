@@ -6,6 +6,7 @@ use crate::input_repair::{
     COMMIT_HISTORY_PENALTY, ENGLISH_KATAKANA_PENALTY, EXACT_SPAN_REPAIR_PENALTY,
     MAX_REPAIR_VARIANTS,
 };
+use crate::numerals::{parse_numeric_prefix, YearSuffix};
 use crate::preferences::ConversionMethod;
 use crate::user_dictionary::UserDictionary;
 
@@ -298,7 +299,32 @@ impl Converter {
                     } else {
                         0
                     };
-                    let local_cost = i64::from(matched.entry.word_cost).saturating_sub(boost);
+                    let mut local_cost = i64::from(matched.entry.word_cost).saturating_sub(boost);
+                    // #340: 2年制, 3年制 and 6年制 already have lexical
+                    // edges. Give the same course-length cost as a generated
+                    // form only when the following school licenses 制.
+                    const COURSE_SUFFIX: u16 = 1958;
+                    if matched.entry.left_id == DIGIT_NOUN_ID
+                        && matched.entry.right_id == COURSE_SUFFIX
+                        && parse_numeric_prefix(&reading[start..]).is_some_and(|span| {
+                            matched.matched_bytes == span.bytes + "せい".len()
+                                && span.year_suffix(&reading[start..])
+                                    == Some(YearSuffix::CourseLength)
+                        })
+                    {
+                        // Keep the typed digits ahead of 二年制 and 六年制.
+                        let mut text = FixedStr::<MAX_PREEDIT_BYTES>::new();
+                        if let Err(error) = dictionary.write_surface(matched.entry, &mut text) {
+                            failure = Some(ConversionError::Dictionary(error));
+                            return false;
+                        }
+                        if text.as_str().strip_suffix("年制")
+                            == reading[start..start + matched.matched_bytes]
+                                .strip_suffix("ねんせい")
+                        {
+                            local_cost = local_cost.min(super::super::NUMBER_FORM_COST);
+                        }
+                    }
                     let Ok(entry_index) = u32::try_from(matched.entry_index) else {
                         return true;
                     };

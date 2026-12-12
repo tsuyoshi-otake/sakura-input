@@ -354,3 +354,48 @@ reading	surface	left_id	right_id	word_cost	prediction_cost	flags	annotation
 # (4822+390=5212) より安くして top にしていた。接続の有利 1408 を吸収する
 # 価格帯へ上げる (4000+1408=5408 > 5212)。bridge なしでも起きる文脈価格の問題。
 きん	キン	1920	1920	4000	5200	predict	
+# #340 Keep the duration suffix attached to the counter after digits.
+ねんはん	年半	2011	2109	2100	-		
+# Exact amounts include the currency to leave bare じゅうまん ambiguous.
+じゅうまんえん	十万円	2051	2011	5200	6400	predict	
+じゅうおくえん	十億円	2051	2011	5200	6400	predict	
+# #503 Approximate magnitudes keep 数's prefix class and the final
+# numeral's right class. Counters and following words remain separate.
+すうじゅうまん	数十万	2642	2047	3900	5100	predict	
+すうひゃくまん	数百万	2642	2047	3900	5100	predict	
+すうせんまん	数千万	2642	2047	3900	5100	predict	
+すうじゅうおく	数十億	2642	2049	3900	5100	predict	
+すうひゃくおく	数百億	2642	2049	3900	5100	predict	
+すうせんおく	数千億	2642	2049	3900	5100	predict	
+# #495 Monetary compounds. Leave standalone 学 and 額 unchanged.
+よさんがく	予算額	1851	1851	4900	6100	predict	
+よていがく	予定額	1841	1851	4900	6100	predict	
+ごうけいがく	合計額	1841	1851	4900	6100	predict	
+みつもりがく	見積額	1841	1851	4900	6100	predict	
+# #488 Auxiliary たい followed by sentence-final のよ.
+たいのよ	たいのよ	152	430	2200	-		
+# #503 Extend the approximate numeral stems to trillions.
+すうじゅうちょう	数十兆	2642	2050	3900	5100	predict	
+すうひゃくちょう	数百兆	2642	2050	3900	5100	predict	
+すうせんちょう	数千兆	2642	2050	3900	5100	predict	
+# #495 Only monetary compounds take this reading of 額.
+せいきゅうがく	請求額	1841	1851	4900	6100	predict	
+しはらいがく	支払い額	1841	1851	4900	6100	predict	
+けいやくがく	契約額	1841	1851	4900	6100	predict	
+こうにゅうがく	購入額	1841	1851	4900	6100	predict	
+うりあげがく	売上額	1851	1851	4900	6100	predict	
+にゅうきんがく	入金額	1841	1851	4900	6100	predict	
+しゅっきんがく	出金額	1841	1851	4900	6100	predict	
+こうじょがく	控除額	1841	1851	4900	6100	predict	
+きぼうがく	希望額	1841	1851	4900	6100	predict	
+もくひょうがく	目標額	1851	1851	4900	6100	predict	
+# #492 Electronics terms, including the variant without a final long vowel.
+ろじっくあならいざ	ロジックアナライザ	1851	1851	4600	5800	predict	
+ゆにばーさるきばん	ユニバーサル基板	1851	1851	4600	5800	predict	
+# Bound expressions. The outer classes keep the inflection and arguments
+# outside each expression available for normal dictionary composition.
+ねんはんご	年半後	2011	2006	2100	-		
+ねんせいよう	年生用	2011	1978	2100	-		
+にしよう	にしよう	372	12	2150	-		
+えきにつき	駅に着き	1949	727	5550	-		
+をかえられ	を変えられ	379	485	1950	-		

@@ -71,8 +71,8 @@ use crate::learning::{
 use crate::long_conversion::LongConversionService;
 use crate::prediction::{PredictionResult, PredictionService, PredictionSource};
 use crate::session::{
-    scope_is_sensitive, text_hash, RawProvenanceState, Session, SessionCrossCommitBridge,
-    SessionTable,
+    scope_is_sensitive, text_hash, RawProvenanceState, RetainedSegment, Session,
+    SessionCrossCommitBridge, SessionTable,
 };
 use crate::shift_ascii_space::{
     decide_shift_ascii_convert, ConversionTrigger, ShiftAsciiConvertDecision,
@@ -766,7 +766,8 @@ impl Dispatcher {
 
     /// Records a `diag` evidence record for a request whose engine service
     /// time crossed the slow-request threshold (Issue #457). The five values
-    /// are microseconds of queue, setup, dispatch, reply, and total service
+    /// are microseconds from complete frame to service (including decode),
+    /// setup, dispatch, reply, and total service
     /// time — integers only, so the record can never carry input text.
     /// Resolves the wire session id to the history session id so the record
     /// correlates with the same session's key and commit records; a request
@@ -2472,20 +2473,19 @@ pub(crate) fn preferred_candidate_index(
         // particle / auxiliary class band (< 500), the reading is a
         // function-word cluster whose correct answer is the hiragana
         // spelling (ばかり, だけ, には, になって). Keep it instead of skipping
-        // to a rare homophone (バカリ, 担って). Verb and noun kana rows sit
-        // above the band, so the skip still applies to them.
-        if direct.first().is_some_and(|first| {
-            first.text() == reading
-                && !rejected.is_some_and(|r| r.contains(first.text()))
-                && first.segments().iter().all(|segment| {
-                    segment.right_id != 0 && segment.right_id < FUNCTION_WORD_RIGHT_ID_MAX
-                })
-        }) {
-            return 0;
-        }
+        // to a rare homophone (バカリ, 担って).
         if let Some(index) = direct.iter().position(|candidate| {
             candidate.text() != reading && !rejected.is_some_and(|r| r.contains(candidate.text()))
         }) {
+            let first = &direct[0];
+            if first.text() == reading
+                && !rejected.is_some_and(|r| r.contains(reading))
+                && (first.segments().iter().all(|segment| {
+                    segment.right_id != 0 && segment.right_id < FUNCTION_WORD_RIGHT_ID_MAX
+                }) || keep_lexical_kana(first, &direct[index]))
+            {
+                return 0;
+            }
             return index;
         }
     }
@@ -2499,6 +2499,65 @@ pub(crate) fn preferred_candidate_index(
 /// noun kana spellings (してる 1097, カタカナ noun rows at 1851+) stay above.
 /// Class 0 belongs to BOS / unset edges and must not count as function word.
 const FUNCTION_WORD_RIGHT_ID_MAX: u16 = 500;
+
+// #505, #508. Only compare the actual skip target, after learning, cache
+// and retype exclusions. Class IDs refer to the pinned Mozc id.def.
+fn keep_lexical_kana(first: &ConversionCandidate, other: &ConversionCandidate) -> bool {
+    const I_ADJECTIVE: u16 = 2425;
+    const INTERJECTION: u16 = 2591;
+    const PARTICLE_NI: u16 = 372;
+    const NARU_TE: u16 = 781;
+    const W_VERB_TE: u16 = 825;
+    const DETERMINER: u16 = 2659;
+    const SONNA: u16 = 2665;
+    const KOTO: u16 = 2066;
+    const HAZU: u16 = 2082;
+    const WAKE: u16 = 2093;
+    if other.evidence_class() == CandidateEvidence::ExactUser {
+        return false;
+    }
+    match first.segments() {
+        [s] if first.system_entry_index().is_some() && s.right_id == I_ADJECTIVE => {
+            // しぶとい vs し + 太い. Keep skipping to a whole word like 凄い.
+            other.segments().len() > 1 || other.segments().iter().any(|s| s.word_count > 1)
+        }
+        [s] if first.system_entry_index().is_some() && s.right_id == INTERJECTION => {
+            // A greeting with just a change of script, not a kanji spelling.
+            let mut katakana = FixedStr::<MAX_PREEDIT_BYTES>::new();
+            other.system_entry_index().is_some()
+                && matches!(other.segments(), [alt] if alt.right_id == INTERJECTION)
+                && sakura_core::editing::write_katakana(first.text(), &mut katakana).is_ok()
+                && katakana.as_str() == other.text()
+        }
+        [ni, verb, ..] if ni.right_id == PARTICLE_NI && verb.left_id == NARU_TE => {
+            // Do not absorb the leading case particle into 担って.
+            other
+                .segments()
+                .first()
+                .is_some_and(|alt| alt.left_id == W_VERB_TE && alt.reading_end > ni.reading_end)
+        }
+        segments => {
+            // A determiner followed by a dependent noun (そんな + はず,
+            // そういう + わけ). Preserve an unrelated conversion elsewhere.
+            let common_bytes = first
+                .text()
+                .bytes()
+                .zip(other.text().bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            segments.windows(2).any(|pair| {
+                matches!(pair[0].right_id, DETERMINER | SONNA)
+                    && matches!(pair[1].left_id, KOTO | HAZU | WAKE)
+                    && (usize::from(pair[0].text_start)..usize::from(pair[1].text_end))
+                        .contains(&common_bytes)
+                    && first
+                        .text()
+                        .get(usize::from(pair[1].text_end)..)
+                        .is_some_and(|tail| other.text().ends_with(tail))
+            })
+        }
+    }
+}
 
 fn has_authoritative_candidate_preference(
     candidates: &[ConversionCandidate],
@@ -4461,7 +4520,11 @@ fn commit_numbered_candidate(
     let raw_full = !raw_repair_plans.is_empty();
     let options = segment_conversion_options(
         session,
-        session.carry_right_id(),
+        if raw_full || focused == 0 {
+            session.carry_right_id()
+        } else {
+            session.focused_left_context
+        },
         learning,
         if raw_full {
             session.preedit.len()
@@ -4483,9 +4546,6 @@ fn commit_numbered_candidate(
                 ConversionInput::ordinary(reading).into()
             };
             let mut choose = |candidates: &[ConversionCandidate]| -> Result<Option<i16>, Overflow> {
-                if candidates.is_empty() {
-                    return Ok(None);
-                }
                 if raw_full
                     && candidates.iter().any(|candidate| {
                         !raw_candidate_mapping_is_valid(&raw_repair_plans, reading, candidate)
@@ -4494,18 +4554,13 @@ fn commit_numbered_candidate(
                     invalid_mapping = true;
                     return Ok(None);
                 }
-                let projection = match project_conversion_candidates(
-                    candidates,
-                    "",
-                    SegmentTransform::None,
-                    0,
-                    normalizer,
-                    session.mode,
-                ) {
-                    Ok(projection) => projection,
-                    Err(ProjectionError::SurfaceOverflow) => return Err(Overflow),
-                    Err(_) => return Ok(None),
-                };
+                let rows = SegmentRows::new(session, focused, candidates);
+                let projection =
+                    match rows.project("", SegmentTransform::None, 0, normalizer, session.mode) {
+                        Ok(projection) => projection,
+                        Err(ProjectionError::SurfaceOverflow) => return Err(Overflow),
+                        Err(_) => return Ok(None),
+                    };
                 let Some(current) = projection.normalize_selection(selected) else {
                     if !projection.is_complete() {
                         return Err(Overflow);
@@ -4520,9 +4575,9 @@ fn commit_numbered_candidate(
                     }
                     return Ok(None);
                 };
-                let candidate = &candidates[raw_target];
+                let candidate = rows.at(raw_target);
                 chosen.push_str(candidate.text())?;
-                chosen_meta = candidate_meta(service, candidate);
+                chosen_meta = candidate.meta(service);
                 Ok(i16::try_from(target).ok())
             };
             let bridge = if focused == 0 {
@@ -4796,11 +4851,106 @@ fn append_segment_surface(
     }
 }
 
+/// Only the missing full-path segment is retained. Do not attribute the
+/// first local row's identity, annotations or cross-commit tail to it.
+#[derive(Clone, Copy)]
+enum SegmentRow<'a> {
+    Local(&'a ConversionCandidate),
+    Retained(&'a str, RetainedSegment),
+}
+
+impl<'a> From<&'a ConversionCandidate> for SegmentRow<'a> {
+    fn from(candidate: &'a ConversionCandidate) -> Self {
+        Self::Local(candidate)
+    }
+}
+
+impl<'a> SegmentRow<'a> {
+    fn text(self) -> &'a str {
+        match self {
+            Self::Local(candidate) => candidate.text(),
+            Self::Retained(text, _) => text,
+        }
+    }
+
+    fn annotation(self) -> &'a str {
+        match self {
+            Self::Local(candidate) => candidate.annotation(),
+            Self::Retained(..) => "",
+        }
+    }
+
+    fn meta(self, service: &ConversionService) -> CommitSegmentMeta {
+        match self {
+            Self::Local(candidate) => candidate_meta(service, candidate),
+            Self::Retained(_, segment) => CommitSegmentMeta {
+                right_id: segment.right_id,
+                it_words: segment.it_words,
+                total_words: segment.total_words,
+                ..CommitSegmentMeta::default()
+            },
+        }
+    }
+}
+
+/// A virtual first row keeps the selected path reachable even when the
+/// local search fills its budget. The same bounded projection handles
+/// normalization, deduplication, numbering, rendering and commit.
+struct SegmentRows<'a> {
+    local: &'a [ConversionCandidate],
+    retained: Option<(&'a str, RetainedSegment)>,
+}
+
+impl<'a> SegmentRows<'a> {
+    fn new(session: &'a Session, index: usize, local: &'a [ConversionCandidate]) -> Self {
+        Self {
+            local,
+            retained: session.retained_segment(index),
+        }
+    }
+
+    fn at(&self, index: usize) -> SegmentRow<'a> {
+        match self.retained {
+            Some((text, meta)) if index == 0 => SegmentRow::Retained(text, meta),
+            Some(_) => SegmentRow::Local(&self.local[index - 1]),
+            None => SegmentRow::Local(&self.local[index]),
+        }
+    }
+
+    fn project(
+        &self,
+        raw_input: &str,
+        transform: SegmentTransform,
+        cycle: u8,
+        normalizer: &Normalizer,
+        mode: Mode,
+    ) -> Result<CandidateProjection, ProjectionError> {
+        let count = match (self.local.len(), self.retained) {
+            // Reserve one slot for the missing path, displacing only the
+            // final local row when the transport is already full.
+            (sakura_proto::MAX_CANDIDATES, Some(_)) => sakura_proto::MAX_CANDIDATES,
+            (len, Some(_)) => len + 1,
+            (len, None) => len,
+        };
+        CandidateProjection::build_prefix(count, |index, surface| {
+            append_candidate_surface(
+                self.at(index),
+                raw_input,
+                transform,
+                cycle,
+                normalizer,
+                mode,
+                surface,
+            )
+        })
+    }
+}
+
 /// Exact synthetic candidates preserve the literal surface byte-for-byte.
 /// Raw-repair candidates remain ordinary dictionary surfaces for width policy;
 /// explicit F6-F10 transforms still own their output path.
-fn append_candidate_surface(
-    candidate: &ConversionCandidate,
+fn append_candidate_surface<'a>(
+    candidate: impl Into<SegmentRow<'a>>,
     raw_input: &str,
     transform: SegmentTransform,
     cycle: u8,
@@ -4808,7 +4958,10 @@ fn append_candidate_surface(
     mode: Mode,
     target: &mut FixedStr<MAX_PREEDIT_BYTES>,
 ) -> Result<(), Overflow> {
-    if candidate.is_synthetic_exact() && transform == SegmentTransform::None {
+    let candidate = candidate.into();
+    if matches!(candidate, SegmentRow::Local(c) if c.is_synthetic_exact())
+        && transform == SegmentTransform::None
+    {
         target.push_str(candidate.text())
     } else {
         append_segment_surface(
@@ -4838,17 +4991,11 @@ fn project_conversion_candidates(
     normalizer: &Normalizer,
     mode: Mode,
 ) -> Result<CandidateProjection, ProjectionError> {
-    CandidateProjection::build_prefix(candidates.len(), |index, surface| {
-        append_candidate_surface(
-            &candidates[index],
-            raw_input,
-            transform,
-            cycle,
-            normalizer,
-            mode,
-            surface,
-        )
-    })
+    SegmentRows {
+        local: candidates,
+        retained: None,
+    }
+    .project(raw_input, transform, cycle, normalizer, mode)
 }
 
 fn raw_candidate_mapping_is_valid(
@@ -5182,21 +5329,13 @@ fn commit_converted_segments(
         let mut selected_surface = FixedStr::<MAX_PREEDIT_BYTES>::new();
         let mut render_candidate =
             |candidates: &[ConversionCandidate]| -> Result<Option<CommitSegmentMeta>, Overflow> {
-                if candidates.is_empty() {
-                    return Ok(None);
-                }
-                let projection = match project_conversion_candidates(
-                    candidates,
-                    raw_segment,
-                    transform,
-                    cycle,
-                    normalizer,
-                    session.mode,
-                ) {
-                    Ok(projection) => projection,
-                    Err(ProjectionError::SurfaceOverflow) => return Err(Overflow),
-                    Err(_) => return Ok(None),
-                };
+                let rows = SegmentRows::new(session, index, candidates);
+                let projection =
+                    match rows.project(raw_segment, transform, cycle, normalizer, session.mode) {
+                        Ok(projection) => projection,
+                        Err(ProjectionError::SurfaceOverflow) => return Err(Overflow),
+                        Err(_) => return Ok(None),
+                    };
                 let Some(selected) = projection.normalize_selection(selection) else {
                     if !projection.is_complete() {
                         return Err(Overflow);
@@ -5209,8 +5348,9 @@ fn commit_converted_segments(
                     }
                     return Ok(None);
                 };
+                let candidate = rows.at(raw_selected);
                 append_candidate_surface(
-                    &candidates[raw_selected],
+                    candidate,
                     raw_segment,
                     transform,
                     cycle,
@@ -5219,8 +5359,8 @@ fn commit_converted_segments(
                     scratch,
                 )?;
                 selected_surface.clear();
-                selected_surface.push_str(candidates[raw_selected].text())?;
-                Ok(Some(candidate_meta(service, &candidates[raw_selected])))
+                selected_surface.push_str(candidate.text())?;
+                Ok(Some(candidate.meta(service)))
             };
         let bridge = if index == 0 {
             session.cross_commit_bridge()
@@ -5648,33 +5788,35 @@ fn begin_conversion(
     }
     let mut selections = [0i16; MAX_SEGMENTS];
     selections[0] = chosen_selection;
-    let selections =
-        if matches!(initialized, Some(true)) && segments.len() > 1 && raw_repair_plans.is_empty() {
-            conversion.and_then(|service| {
-                initial_segment_selections(
-                    session,
-                    service,
-                    learning,
-                    segments.as_slice(),
-                    selected_surface.as_str(),
-                )
-            })
-        } else {
-            Some(selections)
-        };
-    if !matches!(initialized, Some(true))
-        || selections.is_none()
-        || !session.set_segments(segments.as_slice())
-    {
+    if !matches!(initialized, Some(true)) || !session.set_segments(segments.as_slice()) {
         session.cancel_conversion();
         out.beep = true;
-    } else if let Some(selections) = selections {
+        scratch.clear();
+        return Ok(());
+    }
+    let selections = if segments.len() > 1 && raw_repair_plans.is_empty() {
+        conversion.and_then(|service| {
+            initial_segment_selections(
+                session,
+                service,
+                learning,
+                segments.as_slice(),
+                selected_surface.as_str(),
+            )
+        })
+    } else {
+        Some(selections)
+    };
+    if let Some(selections) = selections {
         for (index, selection) in selections.into_iter().enumerate().take(segments.len()) {
             session.set_segment_selection(index, selection);
         }
         if retype_auto_selection {
             session.mark_retype_auto_selection(scratch.as_str());
         }
+    } else {
+        session.cancel_conversion();
+        out.beep = true;
     }
     scratch.clear();
     Ok(())
@@ -5685,7 +5827,7 @@ fn begin_conversion(
 /// the same contextual query and visible projection as rendering and commit.
 /// Run after the whole-reading callback releases its conversion-pool lease.
 fn initial_segment_selections(
-    session: &Session,
+    session: &mut Session,
     service: &ConversionService,
     learning: Option<&LearningService>,
     segments: &[ConversionSegment],
@@ -5709,20 +5851,21 @@ fn initial_segment_selections(
         let bridge = (index == 0)
             .then(|| session.cross_commit_bridge())
             .flatten();
-        let (selection, next_right_id) = with_session_conversion_input(
+        let (selection, next_right_id, retain) = with_session_conversion_input(
             service,
             learning,
             ConversionInput::ordinary(reading),
             options,
             bridge,
             |candidates, _| {
-                // Bounded segment search can omit a full-path surface. Its
-                // deterministic fallback is the first visible segment row,
-                // never a whole-reading index applied to this different list.
-                let raw = candidates
+                let Some(raw) = candidates
                     .iter()
                     .position(|candidate| candidate.text() == surface)
-                    .unwrap_or(0);
+                else {
+                    // A bounded local search can omit a valid whole-path
+                    // surface. Its retained row leads the visible projection.
+                    return Some((0, segment.right_id, true));
+                };
                 let (visible, representative) = match project_conversion_candidates(
                     candidates,
                     "",
@@ -5743,10 +5886,14 @@ fn initial_segment_selections(
                 Some((
                     i16::try_from(visible).ok()?,
                     candidate_meta(service, candidates.get(representative)?).right_id,
+                    false,
                 ))
             },
         )
         .ok()??;
+        if retain {
+            session.retain_segment(index, segment, surface)?;
+        }
         selections[index] = selection;
         right_id = next_right_id;
     }
@@ -6200,17 +6347,20 @@ fn commit_pending(
     if !scratch.is_empty() {
         out.set_commit(scratch.as_str())?;
         let reading = session.preedit.clone();
+        // Losing a conversion lease must not teach the literal fallback
+        // as a choice in place of the retained path shown to the user.
+        let bypass_learning = preserve_exact || session.has_retained_segments();
         record_learning(
             session,
             learning,
-            !preserve_exact,
+            !bypass_learning,
             input_history,
             policy,
             scratch.as_str(),
             0,
             reading.as_str(),
         );
-        if preserve_exact {
+        if bypass_learning {
             session.record_current_commit_without_cache(scratch.as_str(), 0, 0, 0);
         } else {
             let right_id = match context {
@@ -7061,6 +7211,7 @@ fn render_converted_segments(
     // rendering failure never leaves a normalized selection behind for a
     // conversion that was never actually redrawn.
     let mut pending_selections: [Option<i16>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+    let mut focused_left_context = context_right_id;
     for (index, pending_selection) in pending_selections
         .iter_mut()
         .enumerate()
@@ -7070,6 +7221,9 @@ fn render_converted_segments(
             return Ok(false);
         };
         let reading = &session.preedit.as_str()[range.clone()];
+        if index == focused_segment {
+            focused_left_context = context_right_id;
+        }
         // Each segment gets only its own share of `raw_input`, not the whole
         // composition's keystrokes -- otherwise F10 on one segment of a
         // multi-segment conversion renders every segment's raw text as that
@@ -7135,11 +7289,8 @@ fn render_converted_segments(
             Option<(i16, usize, CommitSegmentMeta)>,
             Overflow,
         > {
-            if candidates.is_empty() {
-                return Ok(None);
-            }
-            let projection = match project_conversion_candidates(
-                candidates,
+            let rows = SegmentRows::new(session, index, candidates);
+            let projection = match rows.project(
                 raw_segment,
                 SegmentTransform::None,
                 0,
@@ -7163,8 +7314,9 @@ fn render_converted_segments(
                 return Ok(None);
             };
             scratch.clear();
+            let selected_candidate = rows.at(raw_selected);
             append_candidate_surface(
-                &candidates[raw_selected],
+                selected_candidate,
                 raw_segment,
                 SegmentTransform::None,
                 0,
@@ -7185,7 +7337,7 @@ fn render_converted_segments(
                     let Some(raw_index) = projection.raw_index(visible_index) else {
                         return Ok(None);
                     };
-                    let candidate = &candidates[raw_index];
+                    let candidate = rows.at(raw_index);
                     scratch.clear();
                     append_candidate_surface(
                         candidate,
@@ -7211,15 +7363,17 @@ fn render_converted_segments(
                         break;
                     }
                 }
-                if let Some(entry_index) = candidates[raw_selected].system_entry_index() {
-                    publish_system_candidate_detail(service, entry_index, reading, out);
+                if let SegmentRow::Local(candidate) = selected_candidate {
+                    if let Some(entry_index) = candidate.system_entry_index() {
+                        publish_system_candidate_detail(service, entry_index, reading, out);
+                    }
                 }
             }
 
             Ok(Some((
                 i16::try_from(selected).map_err(|_| Overflow)?,
                 rendered_chars,
-                candidate_meta(service, &candidates[raw_selected]),
+                selected_candidate.meta(service),
             )))
         };
         let bridge = if index == 0 {
@@ -7258,6 +7412,7 @@ fn render_converted_segments(
             Ok(Ok(None)) | Err(_) => return Ok(false),
         }
     }
+    session.focused_left_context = focused_left_context;
     for (index, selected) in pending_selections.into_iter().enumerate() {
         if let Some(selected) = selected {
             session.set_segment_selection(index, selected);

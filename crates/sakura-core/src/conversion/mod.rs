@@ -15,7 +15,7 @@ use crate::calendar::CivilDate;
 use crate::dictionary::{Dictionary, Entry, EntryFlags};
 use crate::input_repair::RepairKind;
 use crate::numerals::{
-    parse_numeric_prefix, should_emit_numeric_span, NumericCounter, NUMERIC_STYLES,
+    parse_numeric_prefix, should_emit_numeric_span, NumericCounter, YearSuffix, NUMERIC_STYLES,
 };
 use crate::user_dictionary::UserDictionary;
 use crate::TextSink;
@@ -1161,7 +1161,7 @@ impl Converter {
         start: usize,
         synthetic_id: u16,
     ) -> Result<(), ConversionError> {
-        let Some(span) = parse_numeric_prefix(&reading[start..]) else {
+        let Some(mut span) = parse_numeric_prefix(&reading[start..]) else {
             return Ok(());
         };
         if !should_emit_numeric_span(span) {
@@ -1176,10 +1176,24 @@ impl Converter {
             return Ok(());
         }
         if span.counter.is_none() && end < reading.len() {
+            if let Some(amount) = span.scaled_quantity(&reading[start..]) {
+                self.add_scaled_quantity(dictionary, reading, start, span, amount)?;
+            }
             // A bare number prefix must not split ordinary words. せんじつ is
             // 先日, not 1000 followed by 日.
             return Ok(());
         }
+        // #340: let 年後, 年半, 年生 and 年以内 compete as lexical
+        // units. Generate only the number so the full-width and kanji
+        // spellings can still take the same counter as an ASCII digit.
+        let year = span.year_suffix(&reading[start..]);
+        let split_year = year == Some(YearSuffix::Lexical)
+            && dictionary_exact_surface_entry(dictionary, "ねん", "年", None)?.is_some();
+        if split_year {
+            span.bytes -= NumericCounter::Year.reading().len();
+            span.counter = None;
+        }
+        let mut end = start + span.bytes;
         let lexical_predecessor = span.counter == Some(NumericCounter::Day)
             && start > 0
             && self.has_lexical_predecessor(start);
@@ -1192,6 +1206,33 @@ impl Converter {
         let mut left_id = synthetic_id;
         let mut right_id = synthetic_id;
         let mut form_cost = form_cost;
+        let mut suffix = "";
+        if let Some(kind @ (YearSuffix::Manufacture | YearSuffix::CourseLength)) = year {
+            let spelling = if kind == YearSuffix::Manufacture {
+                "製"
+            } else {
+                "制"
+            };
+            if let Some(entry) = dictionary_exact_surface_entry(dictionary, "せい", spelling, None)?
+            {
+                suffix = spelling;
+                end += "せい".len();
+                right_id = entry.right_id;
+                if dictionary.class_count() > usize::from(DIGIT_NOUN_ID) {
+                    left_id = DIGIT_NOUN_ID;
+                }
+            }
+        }
+        if split_year && dictionary.class_count() > usize::from(DIGIT_NOUN_ID) {
+            left_id = DIGIT_NOUN_ID;
+            right_id = DIGIT_NOUN_ID;
+            // The loop below preserves an exact digit entry. Price its
+            // generated variants after it, or ７年後 will displace 7年後.
+            let digits = &reading[start..end];
+            if let Some(entry) = dictionary_exact_surface_entry(dictionary, digits, digits, None)? {
+                form_cost = i64::from(entry.word_cost).saturating_add(1);
+            }
+        }
         if let Some(counter) = span.counter.filter(|counter| !counter.is_calendar()) {
             // Preserve a complete dictionary number's spelling and boundary
             // classes even when more text follows it (三時間ほど眠った).
@@ -1243,7 +1284,7 @@ impl Converter {
                 break;
             }
             let mut text = FixedStr::new();
-            if style.write(span, &mut text).is_err() {
+            if style.write(span, &mut text).is_err() || text.push_str(suffix).is_err() {
                 continue;
             }
             let mut annotation = FixedStr::new();

@@ -8,7 +8,7 @@ on:
       tag:
         description: Existing release tag (must match Cargo version)
         required: true
-        default: v2.0.37
+        default: v2.0.38
 
 permissions:
   contents: read
@@ -152,6 +152,10 @@ jobs:
       # artifact and verifies its pinned byte length and SHA-256 itself.
       # Keep this ownership here: an unchecked workflow download must not
       # bypass the dictionary builder's source validation.
+
+      - name: Check first Space selection and Enter with the generated dictionary
+        shell: pwsh
+        run: ./ci/check-space-accuracy.ps1 -ArtifactDirectory artifacts/release
 
       - name: Gate independent conversion of non-initial allomorphs
         shell: pwsh

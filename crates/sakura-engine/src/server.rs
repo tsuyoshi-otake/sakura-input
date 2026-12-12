@@ -1301,6 +1301,26 @@ impl Buffers {
     }
 }
 
+/// Both receive paths start the diagnostic clock on a complete payload.
+/// Time waiting for the next key is not time spent serving its request.
+struct ReceivedRequest {
+    arrived: Instant,
+    id: RequestId,
+    request: Request,
+}
+
+impl ReceivedRequest {
+    fn decode(payload: &[u8]) -> Result<Self, sakura_proto::Error> {
+        let arrived = Instant::now();
+        let (id, request) = sakura_proto::decode_request(payload)?;
+        Ok(Self {
+            arrived,
+            id,
+            request,
+        })
+    }
+}
+
 /// Reads and validates the first frame before a connection can reach the
 /// ordinary request loop. Production clients must begin with `Hello`; a
 /// private test pipe retains the historical ability to send a request first
@@ -1311,13 +1331,13 @@ fn first_request(
     endpoint: Endpoint,
     dispatcher: &mut Dispatcher,
     bufs: &mut Buffers,
-) -> Result<Option<(RequestId, Request)>, Outcome> {
+) -> Result<Option<ReceivedRequest>, Outcome> {
     let payload = match read_first_frame_with_deadline(instance) {
         Ok(payload) => payload,
         Err(Fault::Disconnected) => return Err(Outcome::Closed),
         Err(fault) => return Err(Outcome::Failed(fault)),
     };
-    let (id, request) = match sakura_proto::decode_request(&payload) {
+    let received = match ReceivedRequest::decode(&payload) {
         Ok(decoded) => decoded,
         Err(error) => {
             let code = match error {
@@ -1337,11 +1357,12 @@ fn first_request(
         }
     };
 
-    if !matches!(request, Request::Hello { .. }) {
+    let id = received.id;
+    if !matches!(received.request, Request::Hello { .. }) {
         if shared.test_pipe {
             // Explicitly private test fixtures may exercise the server with a
             // single request and omit protocol negotiation.
-            return Ok(Some((id, request)));
+            return Ok(Some(received));
         }
         let _ = send(
             instance,
@@ -1354,7 +1375,7 @@ fn first_request(
         )));
     }
 
-    let reply = dispatcher.dispatch(&request, &mut bufs.out);
+    let reply = dispatcher.dispatch(&received.request, &mut bufs.out);
     let response = match reply {
         Reply::Message(response @ Response::Hello { .. }) => response,
         Reply::Message(response) => {
@@ -1482,11 +1503,11 @@ fn serve(
         Err(outcome) => return outcome,
     };
     loop {
-        // Issue #457: the frame's arrival starts the service-time clock so a
-        // slow key leaves a content-free phase breakdown in the history's
-        // `diag` records instead of only "the client gave up".
-        let arrived = Instant::now();
-        let (id, request) = if let Some(initial) = initial.take() {
+        let ReceivedRequest {
+            arrived,
+            id,
+            request,
+        } = if let Some(initial) = initial.take() {
             initial
         } else {
             let payload = match instance.read_frame(&mut bufs.read) {
@@ -1495,7 +1516,7 @@ fn serve(
                 Err(fault) => return Outcome::Failed(fault),
             };
 
-            match sakura_proto::decode_request(payload) {
+            match ReceivedRequest::decode(payload) {
                 Ok(decoded) => decoded,
                 Err(error) => {
                     let code = match error {
@@ -1727,7 +1748,6 @@ fn serve(
             _ => None,
         };
 
-        let setup_started = Instant::now();
         let configuration = {
             let _span = timing::Span::start(EngineTimingSite::ConfigurationSnapshot);
             shared.configuration_snapshot()
@@ -1751,8 +1771,6 @@ fn serve(
                 format_args!("configuration update rejected: {error}"),
             );
         }
-        let setup_us = setup_started.elapsed().as_micros() as u64;
-
         // Configuration/runtime locks may have delayed this request since
         // the first check. Do not dispatch a client that closed while waiting.
         if connection_probe
@@ -1770,11 +1788,10 @@ fn serve(
             let _span = timing::Span::start(EngineTimingSite::Dispatch);
             dispatcher.dispatch(&request, &mut bufs.out)
         };
-        let dispatch_us = dispatch_started.elapsed().as_micros() as u64;
+        let reply_started = Instant::now();
         // Nothing past the dispatch works on the store, and sending the reply
         // can wait on a slow client for as long as that client likes.
         drop(history_hold);
-        let reply_started = Instant::now();
         match reply {
             Reply::Output => {
                 #[cfg(all(test, feature = "dev-fixtures"))]
@@ -1872,15 +1889,20 @@ fn serve(
         // wait budget leaves a phase breakdown — queue/setup/dispatch/reply —
         // so the next report can name where the wait went. The record is
         // five integers and names no text.
-        let total_us = arrived.elapsed().as_micros() as u64;
-        if total_us >= SLOW_REQUEST_US {
+        if let Some([queue, setup, dispatch, reply, total]) = slow_request_phases(
+            arrived,
+            service_started,
+            dispatch_started,
+            reply_started,
+            Instant::now(),
+        ) {
             dispatcher.record_slow_request(
                 request_session_id(&request),
-                (service_started - arrived).as_micros() as u64,
-                setup_us,
-                dispatch_us,
-                reply_started.elapsed().as_micros() as u64,
-                total_us,
+                queue,
+                setup,
+                dispatch,
+                reply,
+                total,
             );
         }
     }
@@ -1891,6 +1913,28 @@ fn serve(
 /// 150ms catches requests that would pressure that budget without recording
 /// the ordinary single-digit-millisecond key path.
 const SLOW_REQUEST_US: u64 = 150_000;
+
+// Adjacent intervals share their endpoints. An admission or setup delay
+// belongs to exactly one phase, even if the dispatcher itself is fast.
+fn slow_request_phases(
+    arrived: Instant,
+    service: Instant,
+    dispatch: Instant,
+    reply: Instant,
+    finished: Instant,
+) -> Option<[u64; 5]> {
+    let micros = |start: Instant, end: Instant| (end - start).as_micros() as u64;
+    let total = micros(arrived, finished);
+    (total >= SLOW_REQUEST_US).then(|| {
+        [
+            micros(arrived, service),
+            micros(service, dispatch),
+            micros(dispatch, reply),
+            micros(reply, finished),
+            total,
+        ]
+    })
+}
 
 fn trace_key_result(request: &Request, output: &OutputBuf) {
     let Request::SendKey { session, key } = request else {
