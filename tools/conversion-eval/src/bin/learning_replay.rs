@@ -32,6 +32,9 @@ use std::path::PathBuf;
 use sakura_core::{ConversionOptions, Converter, Dictionary};
 use sakura_engine::replay_eval::{ReplayCommit, ReplayLearning, ReplayTrail};
 
+#[path = "learning_replay/space.rs"]
+mod space;
+
 /// `KeyCode::Backspace` as the history records it.
 const KEY_BACKSPACE: u16 = 5;
 const MODIFIER_CTRL: u8 = 0x02;
@@ -169,6 +172,7 @@ fn unescape(field: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KeyRow {
     key_code: u16,
+    repeat: bool,
     modifiers: u8,
     consumed: bool,
     state_before: u8,
@@ -198,6 +202,7 @@ enum Event {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HistoryRow {
     sequence: u64,
+    timestamp_ms: u64,
     day: u32,
     session: u64,
     scope: String,
@@ -249,6 +254,7 @@ fn parse_history(text: &str) -> Result<Vec<HistoryRow>, String> {
             "diag" => continue,
             "key" => Event::Key(KeyRow {
                 key_code: number(&fields, 5, line_number)?,
+                repeat: flag(&fields, 8, line_number)?,
                 modifiers: number(&fields, 7, line_number)?,
                 consumed: flag(&fields, 9, line_number)?,
                 state_before: number(&fields, 10, line_number)?,
@@ -274,6 +280,7 @@ fn parse_history(text: &str) -> Result<Vec<HistoryRow>, String> {
         };
         rows.push(HistoryRow {
             sequence: number(&fields, 1, line_number)?,
+            timestamp_ms,
             day: u32::try_from(timestamp_ms / DAY_MS).unwrap_or(u32::MAX),
             session: number(&fields, 3, line_number)?,
             scope: fields[4].clone(),
@@ -376,6 +383,7 @@ struct PendingConversion {
 
 #[derive(Debug, Default)]
 struct SessionReplay {
+    space: space::Session,
     trail: ReplayTrail,
     scope: String,
     last_commit: Option<String>,
@@ -387,6 +395,7 @@ struct SessionReplay {
 
 #[derive(Debug, Default)]
 struct Replay {
+    space: space::Audit,
     history_rows: usize,
     history_days: usize,
     seeded: usize,
@@ -456,6 +465,7 @@ fn replay(
 
     let mut converter = Converter::new();
     let mut sessions = BTreeMap::<u64, SessionReplay>::new();
+    let unlearned = ReplayLearning::new(false);
     // Owners whose staged record is an auto commit's correction (2.0.35).
     let mut staged_auto_corrections = BTreeSet::<u64>::new();
     let mut engine = initial_engine;
@@ -465,6 +475,7 @@ fn replay(
         }
         let session = sessions.entry(row.session).or_default();
         if session.scope != row.scope {
+            session.space = space::Session::default();
             // Another field: nothing left of the caret is known any more.
             session.trail.clear();
             session.scope.clone_from(&row.scope);
@@ -472,12 +483,19 @@ fn replay(
         let owner = row.session;
         match &row.event {
             Event::Engine(version) => {
+                for session in sessions.values_mut() {
+                    session.space = space::Session::default();
+                }
                 if version.is_some() {
                     engine = *version;
                 }
             }
-            Event::AiText => session.trail.clear(),
+            Event::AiText => {
+                session.trail.clear();
+                session.space = space::Session::default();
+            }
             Event::Key(key) => {
+                session.space.key(key, row.timestamp_ms);
                 let settled = replay_key(key, session, owner, engine, replays);
                 let applied = match settled {
                     Some(StagedOutcome::AllApplied) => {
@@ -511,6 +529,21 @@ fn replay(
                     .pending
                     .take()
                     .filter(|pending| pending.reading == commit.reading);
+                let space_conversion = row.scope == "normal" && session.space.converting();
+                if row.scope == "normal" {
+                    session.space.commit(
+                        &mut result.space,
+                        space::Observation {
+                            time: row.timestamp_ms,
+                            commit,
+                            pending: pending.as_ref(),
+                            candidates,
+                            retyping: session.trail.r1_active(&commit.reading, candidates),
+                            learning: &after,
+                            unlearned: &unlearned,
+                        },
+                    );
+                }
                 // #487: the commit accepted the surface R1 showed first, and no
                 // key changed the conversion before it.
                 let auto = pending.as_ref().is_some_and(|pending| {
@@ -553,6 +586,13 @@ fn replay(
                     } else {
                         after_choice.clone()
                     };
+                    if space_conversion {
+                        result.space.selection(
+                            &r1_choice.surface,
+                            &pending.first_candidate,
+                            &commit.surface,
+                        );
+                    }
                     if before_exact
                         && pending
                             .engine
@@ -848,6 +888,7 @@ impl Replay {
         for (name, value) in self.shown_lines() {
             line(name, value);
         }
+        self.space.report(&mut line);
         let r1_off_correct = self
             .conversions
             .iter()
@@ -1231,6 +1272,139 @@ mod tests {
             "{}",
             replay.report()
         );
+    }
+
+    #[test]
+    fn space_audit_excludes_cancel_and_transforms_without_redefining_shown() {
+        let mut h = History::new();
+        h.convert(1, "かな", "仮名");
+        h.key(1, 1, 0, (2, 1), ("仮名", "かな"), 0, "cancel");
+        h.commit(1, "かな", "かな", 0, 0);
+        h.key(1, 17, 0, (1, 2), ("かな", "カナ"), 0, "mode_kana_cycle");
+        h.commit(1, "かな", "カナ", 0, 0);
+        h.convert(1, "かな", "仮名");
+        h.key(1, 1, 0, (2, 1), ("仮名", "かな"), 0, "cancel");
+        h.convert(1, "かな", "仮名");
+        h.key(1, 2, 0, (2, 2), ("仮名", "加奈"), 0, "candidate_next");
+        h.commit(1, "かな", "加奈", 0, 2);
+        let replay = run(&h, "");
+        assert_eq!(replay.conversions.len(), 3);
+        let report = replay.report();
+        for line in [
+            "space-conversions\t1",
+            "space-changed\t1",
+            "space-changed-rank-2-5\t1",
+            "space-replayed\t1",
+            "space-reproduced\t1",
+            "space-match-commit\t0",
+        ] {
+            assert!(report.lines().any(|l| l == line), "{line}");
+        }
+    }
+
+    #[test]
+    fn space_retypes_require_an_uninterrupted_erase_and_kept_replacement() {
+        for interrupt in [
+            "none",
+            "undo_commit",
+            "arrow",
+            "other-session",
+            "cancel",
+            "restart",
+            "over-erase",
+            "re-erase",
+            "different-reading",
+            "repeat",
+            "late",
+        ] {
+            let mut h = History::new();
+            h.convert(1, "でんきかな", "電気仮名");
+            h.commit(1, "でんきかな", "電気仮名", 0, 1);
+            if interrupt == "late" {
+                h.sequence += 16_000;
+            }
+            h.backspace(1);
+            h.backspace(1);
+            if interrupt == "repeat" {
+                h.text = h.text.replace("\t5\t\t0\tfalse\t", "\t5\t\t0\ttrue\t");
+            }
+            if interrupt == "arrow" {
+                h.arrow(1);
+            }
+            match interrupt {
+                "cancel" => h.key(1, 1, 0, (1, 0), ("かな", ""), 0, "cancel"),
+                "restart" => h.engine("2.0.37"),
+                "over-erase" => {
+                    for _ in 0..3 {
+                        h.backspace(1);
+                    }
+                }
+                _ => {}
+            }
+            h.commit(
+                if interrupt == "other-session" { 2 } else { 1 },
+                if interrupt == "different-reading" {
+                    "かね"
+                } else {
+                    "かな"
+                },
+                "加奈",
+                0,
+                2,
+            );
+            if interrupt == "undo_commit" {
+                h.key(1, 1, 0, (0, 0), ("", ""), 2, "undo_commit");
+            } else if interrupt == "re-erase" {
+                h.backspace(1);
+            }
+            h.commit(1, "かな", "仮名", 0, 1);
+            let report = run(&h, "").report();
+            let count = usize::from(interrupt == "none");
+            assert!(
+                report
+                    .lines()
+                    .any(|l| l == format!("space-partial-retypes\t{count}")),
+                "{interrupt}: {report}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_experiment_compares_only_the_next_independent_choice() {
+        let mut h = History::new();
+        h.convert(1, "でんきかな", "電気加奈");
+        h.commit(1, "でんきかな", "電気加奈", 0, 2);
+        h.backspace(1);
+        h.backspace(1);
+        h.convert(1, "かな", "加奈");
+        h.key(1, 2, 0, (2, 2), ("加奈", "仮名"), 0, "candidate_next");
+        h.commit(1, "かな", "仮名", 0, 1);
+        h.commit(1, "でんき", "電気", 0, 3);
+        for _ in 0..2 {
+            h.convert(1, "でんきかな", "電気加奈");
+            h.key(
+                1,
+                2,
+                0,
+                (2, 2),
+                ("電気加奈", "電気仮名"),
+                0,
+                "candidate_next",
+            );
+            h.commit(1, "でんきかな", "電気仮名", 0, 1);
+        }
+        let seed: String = (1..=8)
+            .map(|i| format!("{i}\t{}\t0\t2\tでんきかな\t電気加奈\n", DAY - 1))
+            .collect();
+        let report = run(&h, &seed).report();
+        for line in [
+            "partial-followups\t1",
+            "partial-bypass\tscored 1 gain 1 harm 0 both-miss 0",
+            "partial-promote\tscored 1 gain 1 harm 0 both-miss 0",
+        ] {
+            assert!(report.lines().any(|l| l == line), "{report}");
+        }
+        assert!(!report.contains("電気"));
     }
 
     #[test]

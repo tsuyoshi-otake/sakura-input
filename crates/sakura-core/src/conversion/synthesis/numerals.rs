@@ -3,16 +3,98 @@ use sakura_values::{FixedStr, FixedVec, MAX_PREEDIT_BYTES};
 use crate::dictionary::{Dictionary, EntryFlags};
 use crate::numerals::{
     is_decorative_numeral_char, parse_numeric_prefix, should_emit_numeric_span, NumericSpan,
-    NumericStyle, NUMERIC_STYLES,
+    NumericStyle, ScaledQuantity, NUMERIC_STYLES,
 };
 
 use super::super::{
     dictionary_exact_surface_entry, numeric_form_cost, sort_by_cost, CandidateEvidence,
     CandidateOrigin, CommitBridgeTailStorage, ConversionCandidate, ConversionError,
-    ConversionSegment, Converter, PathEvidence, NO_SYSTEM_ENTRY_INDEX,
+    ConversionSegment, Converter, GeneratedSurface, NodeSpec, PathEvidence, Surface,
+    MAX_GENERATED_SURFACES, NONE, NO_SYSTEM_ENTRY_INDEX, NUMBER_FORM_COST,
 };
 
 impl Converter {
+    // At the start of a spoken amount に can also close the recipient
+    // phrase (彼に十万円). Preserve the particle after a lexical word,
+    // while allowing 二 after a particle (合計で二十万円).
+    fn quantity_follows_content_word(&self, start: usize) -> bool {
+        let mut index = self.ends_at[start];
+        let mut best = i64::MAX;
+        let mut content = false;
+        while index != NONE {
+            let node = self.nodes[index];
+            if node.best_cost < best
+                && matches!(node.surface, Surface::Dictionary { .. } | Surface::User(_))
+            {
+                best = node.best_cost;
+                content = node.right_id >= 500;
+            }
+            index = node.next_at_end;
+        }
+        content
+    }
+
+    /// One additional path for the complete quantity. Leave dictionary and
+    /// user paths in the lattice, including alternate numeric spellings.
+    pub(in crate::conversion) fn add_scaled_quantity(
+        &mut self,
+        dictionary: &Dictionary<'_>,
+        reading: &str,
+        start: usize,
+        number: NumericSpan,
+        amount: ScaledQuantity,
+    ) -> Result<(), ConversionError> {
+        // The dictionary's kanji numeral and counter suffix classes.
+        const NUMERAL: u16 = 2046;
+        const COUNTER: u16 = 2011;
+        if self.generated.len() >= MAX_GENERATED_SURFACES
+            || dictionary.class_count() <= usize::from(NUMERAL)
+        {
+            return Ok(());
+        }
+        if start > 0
+            && reading[start..].starts_with('に')
+            && self.quantity_follows_content_word(start)
+        {
+            return Ok(());
+        }
+        let end = start + amount.bytes;
+        let mut text = FixedStr::new();
+        if (amount.explicit_one && text.push_str("一").is_err())
+            || NumericStyle::Kanji.write(number, &mut text).is_err()
+            || text.push_str(amount.scale).is_err()
+            || text.push_str(amount.unit).is_err()
+            || dictionary_exact_surface_entry(
+                dictionary,
+                &reading[start..end],
+                text.as_str(),
+                None,
+            )?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let Ok(index) = u16::try_from(self.generated.len()) else {
+            return Ok(());
+        };
+        self.generated.push(GeneratedSurface {
+            text,
+            annotation: FixedStr::new(),
+            counter: None,
+        });
+        self.add_node(
+            dictionary,
+            NodeSpec {
+                start,
+                end,
+                left_id: NUMERAL,
+                right_id: COUNTER,
+                local_cost: NUMBER_FORM_COST,
+                surface: Surface::Generated(index),
+            },
+        )
+    }
+
     /// New temporal forms follow the dictionary's number spelling when it
     /// exists (十 + 週間, 十三 + 時間). Rewriting the unit must not itself
     /// impose a new Arabic-versus-kanji preference. Existing calendar forms

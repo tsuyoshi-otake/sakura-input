@@ -61,6 +61,11 @@ path = "tests/shipped_dictionary_ranking.rs"
 required-features = ["dev-fixtures"]
 
 [[test]]
+name = "space_accuracy"
+path = "tests/space_accuracy.rs"
+required-features = ["dev-fixtures"]
+
+[[test]]
 name = "space_key_dispatch_pipe"
 path = "tests/space_key_dispatch_pipe.rs"
 required-features = ["dev-fixtures"]

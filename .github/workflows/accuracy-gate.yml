@@ -6,7 +6,8 @@ name: Accuracy gate
 # required check would block every pull request that did not touch these paths.
 # It builds the system dictionary from the pinned sources exactly as the release
 # does (the determinism check stays in installer.yml, which builds twice) and
-# runs `accuracy-gate --check`. See corpus/accuracy/README.md.
+# runs `accuracy-gate --check` and the Space/Enter regression tests (#507).
+# See corpus/accuracy/README.md.
 on:
   pull_request:
   workflow_dispatch:
@@ -75,6 +76,22 @@ jobs:
           --features accuracy-gate --bin accuracy-gate --
           --dictionary artifacts/accuracy/system.dic
           --check --report accuracy-report.txt
+
+      - name: Check first Space selection and Enter with the generated dictionary
+        shell: pwsh
+        run: |
+          ./ci/check-space-accuracy.ps1 -SelfTest
+          ./ci/check-space-accuracy.ps1 -ArtifactDirectory artifacts/accuracy
+
+      - name: Prove dictionary integration test runners exited
+        if: always()
+        shell: pwsh
+        run: |
+          ./ci/check-process-clean.ps1 -RepositoryRoot $env:GITHUB_WORKSPACE
+          if ($LASTEXITCODE -ne 0) {
+            ./ci/check-process-clean.ps1 -RepositoryRoot $env:GITHUB_WORKSPACE -Terminate
+            throw 'a dictionary integration test process survived its invocation'
+          }
 
       - name: Show the accuracy report
         if: always()

@@ -1158,6 +1158,9 @@ punctuation = "kuten-touten"
         ),
         Ok(Response::Ok)
     ));
+    // #504: the next frame has not arrived. Previously this whole idle
+    // interval was charged to the next key's queue time.
+    std::thread::sleep(Duration::from_millis(500));
     assert!(matches!(
         client.call(
             &Request::SendKey {
@@ -1180,9 +1183,22 @@ punctuation = "kuten-touten"
         .join("input.bin");
     let snapshot = sakura_engine::input_history::read_snapshot(&history_path)
         .expect("durable history snapshot after hot-enable");
+    use sakura_engine::input_history::{DiagName, InputHistoryRecord};
+    let key = snapshot
+        .records
+        .iter()
+        .find_map(|record| match record {
+            InputHistoryRecord::Key(key) => Some(key),
+            _ => None,
+        })
+        .expect("normal key must be durable");
     assert!(
-        !snapshot.records.is_empty(),
-        "Normal key after hot-enable must leave at least one durable record"
+        !snapshot.records.iter().any(|record| matches!(record,
+            InputHistoryRecord::Diag(diag) if diag.session == key.session
+                && diag.sequence > key.sequence && diag.name == DiagName::KeySlow as u16
+                && diag.value_a >= 450_000
+        )),
+        "idle time counted as a slow key"
     );
 
     publish_test_configuration(

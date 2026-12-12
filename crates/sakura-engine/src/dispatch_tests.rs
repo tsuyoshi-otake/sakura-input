@@ -12289,11 +12289,23 @@ fn a_slow_request_leaves_a_diag_record() {
     );
 
     dispatcher.record_slow_request(Some(session), 10, 20, 300_000, 40, 300_170);
+    for scope in [InputScope::Unclassified, InputScope::Password] {
+        dispatcher.dispatch(&Request::SetInputScope { session, scope }, &mut out);
+        dispatcher.record_slow_request(Some(session), 150_000, 0, 0, 0, 150_000);
+    }
 
     history.flush().expect("flush slow-request diag");
     let records = crate::input_history::read_snapshot(&history_path)
         .expect("diag history")
         .records;
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| matches!(record, InputHistoryRecord::Diag(_)))
+            .count(),
+        1,
+        "only the classified normal request may leave a diagnostic"
+    );
     let diag = records
         .iter()
         .find_map(|record| match record {
@@ -12322,3 +12334,208 @@ fn a_slow_request_leaves_a_diag_record() {
 
 #[path = "dispatch_correction_tests.rs"]
 mod correction;
+
+/// Supply the selected whole path directly so this regression is independent
+/// of the dictionary's search budget. The local fixture offers 言った and
+/// 行った, in an order that changes after 医者, but never 往った.
+fn issue_506_missing_row(last: &str) -> (Dispatcher, SessionId) {
+    let mut dispatcher = contextual_conversion_dispatcher();
+    let mut out = OutputBuf::new();
+    let id = create_session(&mut dispatcher, &mut out, "missing-segment.exe");
+    dispatcher.dispatch(
+        &Request::SetInputScope {
+            session: id,
+            scope: InputScope::Normal,
+        },
+        &mut out,
+    );
+    type_word(&mut dispatcher, id, "ishaitta", &mut out);
+    let session = dispatcher.sessions.get_mut(id).unwrap();
+    assert_eq!(session.preedit.as_str(), "いしゃいった");
+    let surface = format!("医者{last}");
+    let segments = [
+        ConversionSegment {
+            reading_end: "いしゃ".len() as u16,
+            text_end: "医者".len() as u16,
+            right_id: 3,
+            word_count: 1,
+            ..ConversionSegment::default()
+        },
+        ConversionSegment {
+            reading_start: "いしゃ".len() as u16,
+            reading_end: session.preedit.len() as u16,
+            text_start: "医者".len() as u16,
+            text_end: surface.len() as u16,
+            right_id: 3,
+            word_count: 1,
+            ..ConversionSegment::default()
+        },
+    ];
+    session.begin_conversion();
+    assert!(session.set_segments(&segments));
+    let selections = initial_segment_selections(
+        session,
+        dispatcher.conversion.as_deref().unwrap(),
+        None,
+        &segments,
+        &surface,
+    )
+    .unwrap();
+    for (index, &selection) in selections[..2].iter().enumerate() {
+        session.set_segment_selection(index, selection);
+    }
+    (dispatcher, id)
+}
+
+#[test]
+fn issue_506_missing_row_survives_focus_navigation_and_commit() {
+    let (mut dispatcher, id) = issue_506_missing_row("往った");
+    let mut out = OutputBuf::new();
+    send_keys(&mut dispatcher, id, &[named_key(KeyCode::Right)], &mut out);
+    assert_eq!(out.preedit_text(), "医者往った");
+    assert_eq!(out.selected_candidate(), Some(0));
+    assert_eq!(out.candidate(0).unwrap().0, "往った");
+    assert_eq!(out.candidate(1).unwrap().0, "行った");
+    send_keys(&mut dispatcher, id, &[named_key(KeyCode::Down)], &mut out);
+    assert_eq!(out.preedit_text(), "医者行った");
+    send_keys(
+        &mut dispatcher,
+        id,
+        &[
+            named_key(KeyCode::Up),
+            named_key(KeyCode::Left),
+            named_key(KeyCode::Right),
+            named_key(KeyCode::Enter),
+        ],
+        &mut out,
+    );
+    assert_eq!(out.commit_text(), Some("医者往った"));
+    let session = dispatcher.sessions.get(id).unwrap();
+    assert_eq!(session.carry_right_id(), 3);
+    assert!(session.retained_segment(1).is_none());
+    assert!(session.cached_surface_fingerprint("いしゃいった").is_some());
+}
+
+#[test]
+fn issue_506_number_and_click_use_the_focused_context_and_retained_row() {
+    let mut out = OutputBuf::new();
+    for click in [false, true] {
+        for (index, expected) in [(0, "医者往った"), (1, "医者行った")] {
+            let (mut dispatcher, session) = issue_506_missing_row("往った");
+            send_keys(
+                &mut dispatcher,
+                session,
+                &[named_key(KeyCode::Right), named_key(KeyCode::Tab)],
+                &mut out,
+            );
+            assert_eq!(format!("医者{}", out.candidate(index).unwrap().0), expected);
+            let request = if click {
+                Request::CommitCandidate {
+                    session,
+                    revision: 1,
+                    candidate_index: index as u16,
+                }
+            } else {
+                Request::SendKey {
+                    session,
+                    key: char_key(if index == 0 { '1' } else { '2' }),
+                }
+            };
+            assert_eq!(dispatcher.dispatch(&request, &mut out), Reply::Output);
+            assert_eq!(out.commit_text(), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn issue_506_resize_cancel_and_reconversion_discard_the_missing_row() {
+    let (mut dispatcher, id) = issue_506_missing_row("往った");
+    let mut out = OutputBuf::new();
+    let mut resized = dispatcher.sessions.get(id).unwrap().clone();
+    assert!(resized.resize_focused_segment(true));
+    assert!(resized.retained_segment(1).is_none());
+    let mut split = dispatcher.sessions.get(id).unwrap().clone();
+    split.focus_next_segment();
+    assert!(split.resize_focused_segment(false));
+    assert!(split.retained_segment(1).is_none());
+    send_keys(&mut dispatcher, id, &[named_key(KeyCode::Escape)], &mut out);
+    assert!(dispatcher
+        .sessions
+        .get(id)
+        .unwrap()
+        .retained_segment(1)
+        .is_none());
+    send_keys(&mut dispatcher, id, &[named_key(KeyCode::Space)], &mut out);
+    assert_eq!(out.preedit_text(), "医者行った");
+}
+
+#[test]
+fn issue_506_normalized_duplicate_keeps_one_row_and_the_path_metadata() {
+    let (dispatcher, id) = issue_506_missing_row("第３番");
+    let session = dispatcher.sessions.get(id).unwrap();
+    let fixture = visible_projection_conversion_dispatcher();
+    let service = fixture.conversion.as_deref().unwrap();
+    with_session_candidates(
+        service,
+        None,
+        "だいさんばん",
+        ConversionOptions::default(),
+        |candidates| {
+            let rows = SegmentRows::new(session, 1, candidates);
+            let projection = rows
+                .project(
+                    "",
+                    SegmentTransform::None,
+                    0,
+                    &session.normalizer,
+                    session.mode,
+                )
+                .unwrap();
+            assert_eq!(projection.visible_index(0), Some(0));
+            assert_eq!(projection.visible_index(1), Some(0));
+            assert_eq!(projection.raw_index(0), Some(0));
+            assert_eq!(rows.at(0).meta(service).right_id, 3);
+            assert_eq!(rows.at(projection.raw_index(1).unwrap()).text(), "別候補");
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn issue_506_overflow_does_not_commit_or_learn_a_replacement() {
+    let (mut dispatcher, session) = issue_506_missing_row(&"A".repeat(600));
+    let state = dispatcher.sessions.get_mut(session).unwrap();
+    state.normalizer.width.alnum = Width::Full;
+    let mut out = OutputBuf::new();
+    let reply = dispatcher.dispatch(
+        &Request::SendKey {
+            session,
+            key: named_key(KeyCode::Enter),
+        },
+        &mut out,
+    );
+    assert_eq!(reply, Reply::Message(Response::Error(ErrorCode::TooLarge)));
+    assert_eq!(out.commit_text(), None);
+    let state = dispatcher.sessions.get(session).unwrap();
+    assert!(state.retained_segment(1).is_some());
+    assert!(state.cached_surface_fingerprint("いしゃいった").is_none());
+    send_keys(
+        &mut dispatcher,
+        session,
+        &[named_key(KeyCode::Escape)],
+        &mut out,
+    );
+    assert_eq!(out.preedit_text(), "いしゃいった");
+}
+
+#[test]
+fn issue_506_unavailable_service_does_not_teach_a_literal_fallback() {
+    let (mut dispatcher, id) = issue_506_missing_row("往った");
+    dispatcher.conversion = None;
+    let mut out = OutputBuf::new();
+    send_keys(&mut dispatcher, id, &[named_key(KeyCode::Enter)], &mut out);
+    assert_eq!(out.commit_text(), Some("いしゃいった"));
+    let state = dispatcher.sessions.get(id).unwrap();
+    assert!(state.cached_surface_fingerprint("いしゃいった").is_none());
+    assert_eq!(state.state(), State::Idle);
+}

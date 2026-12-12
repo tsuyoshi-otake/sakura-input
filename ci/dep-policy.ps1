@@ -55,11 +55,12 @@ $BuildTimeOnly = [ordered]@{
     'adler2'        = 'miniz_oxide checksum implementation detail'
     'simd-adler32'  = 'miniz_oxide checksum implementation detail'
     'serde'         = 'offline dictc LLM-detail release-gate and ime-eval Judge JSON parser'
+    'serde_core'    = 'shared serialization traits for offline JSON tools'
     'serde_derive'  = 'derive-only schema implementation for offline dictc / ime-eval JSON'
     'serde_json'    = 'offline dictc LLM-detail JSONL parser and ime-eval Judge/corpus JSON'
     'itoa'          = 'serde_json integer formatting implementation detail for offline dictc / ime-eval'
     'memchr'        = 'serde_json parser implementation detail for offline dictc / ime-eval'
-    'ryu'           = 'serde_json float formatting implementation detail for offline dictc / ime-eval'
+    'zmij'          = 'serde_json float formatting implementation detail for offline dictc / ime-eval'
     'sha2'          = 'offline dictc LLM-detail identity, ime-eval Judge/corpus and accuracy-gate report SHA-256'
     'digest'        = 'sha2 implementation detail for offline dictc release gate'
     'block-buffer'  = 'sha2 implementation detail for offline dictc release gate'
@@ -107,11 +108,12 @@ $IsolatedWorkerRuntime = [ordered]@{
     'cpufeatures'           = 'sha2 CPU dispatch'
     'libc'                  = 'transitive platform support for isolated worker'
     'serde'                 = 'isolated worker strict model-manifest deserialization'
+    'serde_core'            = 'shared serialization traits for isolated JSON workers'
     'serde_derive'          = 'derive-only manifest schema implementation'
     'serde_json'            = 'isolated worker strict JSON manifest parser'
     'itoa'                  = 'serde_json integer formatting implementation detail'
     'memchr'                = 'serde_json parser implementation detail'
-    'ryu'                   = 'serde_json float formatting implementation detail'
+    'zmij'                  = 'serde_json float formatting implementation detail'
 }
 
 # Pad cryptographic implementation dependencies stay in the isolated worker.
@@ -158,7 +160,7 @@ $NestedToolWorkspaces = @(
     'tools/candidate-snapshot'
 )
 $OfflineDetailParserCrates = @(
-    'serde', 'serde_derive', 'serde_json', 'itoa', 'memchr', 'ryu', 'sha2', 'digest',
+    'serde', 'serde_core', 'serde_derive', 'serde_json', 'itoa', 'memchr', 'zmij', 'sha2', 'digest',
     'block-buffer', 'crypto-common', 'generic-array', 'typenum', 'version_check',
     'cpufeatures', 'unicode-normalization', 'tinyvec', 'tinyvec_macros'
 )

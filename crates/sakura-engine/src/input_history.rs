@@ -68,9 +68,9 @@ impl From<ScopeClass> for HistoryScope {
 pub enum DiagName {
     /// A key-adjacent request whose engine service time crossed
     /// `SLOW_REQUEST_US`. Values are microseconds: queue wait after the
-    /// frame was decoded, setup (history hold + configuration snapshot +
-    /// runtime services), dispatcher time, reply-write time, and the
-    /// request total.
+    /// complete frame arrived (including decode and admission), setup
+    /// through the last pre-dispatch check, dispatcher time, reply
+    /// preparation and write, and the request total.
     KeySlow = 1,
 }
 

@@ -2084,6 +2084,359 @@ fn counter_and_calendar_number_readings_keep_their_strong_forms() {
 
 #[test]
 #[ignore = "needs the built system dictionary in artifacts/release"]
+fn issue_505_quantity_paths_keep_registered_words_and_system_candidates() {
+    let conversion = open_conversion();
+    conversion
+        .with_candidates("7ねんご", ConversionOptions::default(), |candidates| {
+            for form in ["7年後", "７年後", "七年後"] {
+                assert!(candidates.iter().any(|c| c.text() == form), "{form}");
+            }
+        })
+        .unwrap();
+    conversion.replace_user_dictionary(
+        sakura_core::UserDictionary::parse_tsv(concat!(
+            "reading\tsurface\tpos\tcomment\n",
+            "すうひゃくおくえん\t概算例\tnoun\tfixture\n",
+            "じゅうまんえん\t予算例\tnoun\tfixture\n",
+            "にじゅうまんえん\t見積例\tnoun\tfixture\n",
+        ))
+        .unwrap(),
+    );
+    for (reading, registered, ordinary) in [
+        ("すうひゃくおくえん", "概算例", "数百億円"),
+        ("じゅうまんえん", "予算例", "十万円"),
+        ("にじゅうまんえん", "見積例", "二十万円"),
+    ] {
+        conversion
+            .with_candidates(reading, ConversionOptions::default(), |candidates| {
+                for expected in [registered, ordinary] {
+                    assert!(
+                        candidates.iter().any(|c| c.text() == expected),
+                        "{reading}: {expected}"
+                    );
+                }
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "needs the built system dictionary in artifacts/release"]
+fn issue_505_explicit_learning_still_beats_the_whole_adjective() {
+    let conversion = open_conversion();
+    let learning = Arc::new(LearningService::memory());
+    let right = conversion
+        .with_candidates("しぶとい", ConversionOptions::default(), |candidates| {
+            candidates
+                .iter()
+                .find(|c| c.text() == "し太い")
+                .and_then(|c| c.segments().last())
+                .map(|s| s.right_id)
+        })
+        .unwrap()
+        .expect("the alternate spelling remains selectable");
+    for _ in 0..10 {
+        learning.learn("しぶとい", "し太い", 0, right);
+    }
+    let mut dispatcher = Dispatcher::new_with_services(conversion, learning).unwrap();
+    let session = create_normal_session(&mut dispatcher, "learned-adjective.exe");
+    assert_eq!(
+        issue_335_top_text(&mut dispatcher, session, "shibutoi"),
+        "し太い"
+    );
+    assert_eq!(
+        send_key(&mut dispatcher, session, enter_key()).commit_text(),
+        Some("し太い")
+    );
+}
+
+#[test]
+#[ignore = "needs the built system dictionary in artifacts/release"]
+fn issue_505_quantity_and_phrase_selection_survives_commit() {
+    let mut failures = Vec::new();
+    let conversion = open_conversion();
+    for (reading, expected) in [
+        ("すうじゅうおくえんのよさん", "数十億円の予算"),
+        ("すうせんまんえんみまん", "数千万円未満"),
+        ("すうひゃくおくえん", "数百億円"),
+        ("すうせんおくえん", "数千億円"),
+        ("すうじゅうまんぶ", "数十万部"),
+        ("すうじゅうおくにん", "数十億人"),
+        ("すうひゃくまんえんいじょう", "数百万円以上"),
+        ("すうせんまんこ", "数千万個"),
+        ("じゅうまんえんのよさん", "十万円の予算"),
+        ("じゅうおくえんのよさん", "十億円の予算"),
+        ("すうひゃくおくにん", "数百億人"),
+        ("すうひゃくまんにん", "数百万人"),
+        ("すうじゅうねんかん", "数十年間"),
+        ("すうがくのもんだい", "数学の問題"),
+        ("すうじのいみ", "数字の意味"),
+        ("7ねんご", "7年後"),
+        ("７ねんご", "7年後"),
+        ("１２ねんはん", "12年半"),
+        ("7ねんはん", "7年半"),
+        ("7ねんいない", "7年以内"),
+        ("7ねんせい", "7年生"),
+        ("7ねんせいさん", "7年生産"),
+        ("12ねんせいさん", "12年生産"),
+        ("7ねんまえ", "7年前"),
+        ("7じかんご", "7時間後"),
+        ("7しゅうかんご", "7週間後"),
+        ("よさんがく", "予算額"),
+        ("よていがく", "予定額"),
+        ("ごうけいがく", "合計額"),
+        ("みつもりがく", "見積額"),
+        ("けいざいがく", "経済学"),
+        ("いがく", "医学"),
+        ("きんがく", "金額"),
+        ("そうがく", "総額"),
+        ("およぎたいのよ", "泳ぎたいのよ"),
+        ("うたいたいのよ", "歌いたいのよ"),
+        ("ねむりたいのよ", "眠りたいのよ"),
+        ("かきたいのよ", "書きたいのよ"),
+        ("ききたいのよ", "聞きたいのよ"),
+        ("やすみたいのよ", "休みたいのよ"),
+        ("げんざいのね", "現在の値"),
+        ("えんぴつをね", "鉛筆をね"),
+        ("こうえんにね", "公園にね"),
+        // #505 follow-up: distinguish grades, manufacture, course lengths,
+        // productive quantities and actual Space selection.
+        ("2024ねんせいのくるま", "2024年製の車"),
+        ("２０２４ねんせいのぱそこん", "2024年製のパソコン"),
+        ("1998ねんせいのかめら", "1998年製のカメラ"),
+        ("2024ねんせいです", "2024年製です"),
+        ("2024ねんせい", "2024年製"),
+        ("2024ねんせいぞう", "2024年製造"),
+        ("しょうがく3ねんせい", "小学3年生"),
+        ("3ねんせいのきょうしつ", "3年生の教室"),
+        ("しょうがく3ねんせいむけ", "小学3年生向け"),
+        ("3ねんせいたち", "3年生たち"),
+        ("3ねんせいだ", "3年生だ"),
+        ("3ねんせいよう", "3年生用"),
+        ("3ねんはんぶり", "3年半ぶり"),
+        ("3ねんはんご", "3年半後"),
+        ("つぎは3ねんごだ", "次は3年後だ"),
+        ("4ねんせいだいがく", "4年制大学"),
+        ("4ねんせいのだいがく", "4年制の大学"),
+        ("2ねんせいのせんもんがっこう", "2年制の専門学校"),
+        ("3ねんごと", "3年ごと"),
+        ("にじゅうまんえん", "二十万円"),
+        ("さんじゅうまんえん", "三十万円"),
+        ("ごじゅうまんえん", "五十万円"),
+        ("せんまんえん", "千万円"),
+        ("いっせんまんえん", "一千万円"),
+        ("にひゃくまんえん", "二百万円"),
+        ("にせんまんえん", "二千万円"),
+        ("ひゃくおくえん", "百億円"),
+        ("にじゅうおくえん", "二十億円"),
+        ("すうじゅうちょうえん", "数十兆円"),
+        ("すうひゃくちょうえん", "数百兆円"),
+        ("じゅうまんにん", "十万人"),
+        ("にじゅうまんえんいじょう", "二十万円以上"),
+        ("ぜんぶでにじゅうまんえん", "全部で二十万円"),
+        ("いちおくえん", "1億円"),
+        ("せいきゅうがく", "請求額"),
+        ("こんげつのせいきゅうがく", "今月の請求額"),
+        ("しはらいがく", "支払い額"),
+        ("けいやくがく", "契約額"),
+        ("こうにゅうがく", "購入額"),
+        ("うりあげがく", "売上額"),
+        ("にゅうきんがく", "入金額"),
+        ("しゅっきんがく", "出金額"),
+        ("こうじょがく", "控除額"),
+        ("きぼうがく", "希望額"),
+        ("もくひょうがく", "目標額"),
+        ("しぶとい", "しぶとい"),
+        ("しぶといね", "しぶといね"),
+        ("いまえきにつきました", "今駅に着きました"),
+        ("ごはんにしよう", "ご飯にしよう"),
+        ("ろじっくあならいざ", "ロジックアナライザ"),
+        ("ろじっくあならいざー", "ロジックアナライザー"),
+        ("ゆにばーさるきばん", "ユニバーサル基板"),
+        (
+            "かいぎのじかんをかえられますか",
+            "会議の時間を変えられますか",
+        ),
+        ("しようりょう", "使用量"),
+        ("しようしょ", "仕様書"),
+        ("ぎょうむにしようする", "業務に使用する"),
+        ("ここにしようしょがある", "ここに仕様書がある"),
+        ("いえにかえられますか", "家に帰られますか"),
+        ("ろっぴゃくまんえん", "六百万円"),
+        ("にじゅうさんおくえん", "二十三億円"),
+        ("さんぜんまんにん", "三千万人"),
+        ("3ねんせいのだいがくせい", "3年生の大学生"),
+        (
+            "しょうがく3ねんせいのだいがくけんがく",
+            "小学3年生の大学見学",
+        ),
+        ("かれにじゅうまんえんをわたす", "彼に十万円を渡す"),
+        ("こどもにひゃくまんえん", "子どもに百万円"),
+        ("きゅうりょうはにじゅうまんえん", "給料は二十万円"),
+        ("しはらいがくはにじゅうまんえん", "支払い額は二十万円"),
+        ("そのえきにつきました", "その駅に着きました"),
+        ("ここにしようしょ", "ここに仕様書"),
+        ("おねがいね", "お願いね"),
+    ] {
+        let top = conversion
+            .with_candidates(reading, ConversionOptions::default(), |candidates| {
+                candidates.first().map(|c| c.text().to_owned())
+            })
+            .unwrap();
+        let mut dispatcher = Dispatcher::new_with_configuration(
+            conversion.clone(),
+            Arc::new(LearningService::memory()),
+            Preferences {
+                input_method: InputMethod::Kana,
+                ..Preferences::default()
+            },
+        )
+        .unwrap();
+        let session = create_normal_session(&mut dispatcher, "quantity-regression.exe");
+        for ch in reading.chars() {
+            send_key(&mut dispatcher, session, char_key(ch));
+        }
+        let selected = issue_335_whole(&issue_335_segments(&send_key(
+            &mut dispatcher,
+            session,
+            space_key(),
+        )));
+        let committed = send_key(&mut dispatcher, session, enter_key())
+            .to_output()
+            .commit;
+        if top.as_deref() != Some(expected)
+            || selected != expected
+            || committed.as_deref() != Some(expected)
+        {
+            failures.push(format!("{reading}: top {top:?}, selected {selected:?}, commit {committed:?}, expected {expected}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn start_kana_conversion(
+    conversion: &Arc<sakura_engine::dictionary::ConversionService>,
+    learning: Arc<LearningService>,
+    reading: &str,
+) -> (Dispatcher, SessionId, OutputBuf) {
+    let mut dispatcher = Dispatcher::new_with_configuration(
+        conversion.clone(),
+        learning,
+        Preferences {
+            input_method: InputMethod::Kana,
+            ..Preferences::default()
+        },
+    )
+    .unwrap();
+    let session = create_normal_session(&mut dispatcher, "initial-selection.exe");
+    for ch in reading.chars() {
+        send_key(&mut dispatcher, session, char_key(ch));
+    }
+    let shown = send_key(&mut dispatcher, session, space_key());
+    (dispatcher, session, shown)
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn issue_506_whole_path_survives_segment_operations() {
+    let service = open_conversion();
+    for action in ["enter", "click", "number", "next"] {
+        let (mut dispatcher, session, shown) = start_kana_conversion(
+            &service,
+            Arc::new(LearningService::memory()),
+            "1ぱくで8000えん",
+        );
+        assert_eq!(shown.preedit_text(), "1泊で8000円");
+        let mut expected = "1泊で8000円".to_owned();
+        let result = if action == "enter" {
+            send_key(&mut dispatcher, session, enter_key())
+        } else {
+            send_key(&mut dispatcher, session, issue_335_right_key());
+            // Digits start a new composition until the list has focus.
+            let mut page = send_key(
+                &mut dispatcher,
+                session,
+                KeyInput {
+                    code: KeyCode::Tab,
+                    ..space_key()
+                },
+            );
+            assert_eq!(page.preedit_text(), expected);
+            assert_eq!(page.selected_candidate(), Some(0));
+            assert_eq!(page.candidate(0).unwrap().0, "泊で");
+            let other = page.candidate(1).expect("alternative").0;
+            assert_ne!(other, "泊で");
+            if action == "click" {
+                let reply = dispatcher.dispatch(
+                    &Request::CommitCandidate {
+                        session,
+                        revision: 1,
+                        candidate_index: 0,
+                    },
+                    &mut page,
+                );
+                assert_eq!(reply, Reply::Output);
+                page
+            } else {
+                expected = format!("1{other}8000円");
+                if action == "number" {
+                    send_key(&mut dispatcher, session, char_key('2'))
+                } else {
+                    let next = send_key(&mut dispatcher, session, space_key());
+                    assert_eq!(next.preedit_text(), expected);
+                    send_key(&mut dispatcher, session, enter_key())
+                }
+            }
+        };
+        assert_eq!(result.commit_text(), Some(expected.as_str()), "{action}");
+    }
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn issue_508_kana_first_selection_respects_authority() {
+    let service = open_conversion();
+    for (reading, expected) in [
+        ("おやすみなさい", "おやすみなさい"),
+        ("になってたやつ", "になってたやつ"),
+        ("まさかそんなことが", "まさかそんなことが"),
+        ("そういうわけではない", "そういうわけではない"),
+        ("そんなはずはないんだけど", "そんなはずはないんだけど"),
+        ("わかりました", "分かりました"),
+        ("なるほどわかりました", "なるほど分かりました"),
+        (
+            "まだわからないけどやってみる",
+            "まだ分からないけどやってみる",
+        ),
+        ("ばかり", "ばかり"),
+        ("だけ", "だけ"),
+        ("には", "には"),
+        ("しぶとい", "しぶとい"),
+    ] {
+        let (mut dispatcher, session, shown) =
+            start_kana_conversion(&service, Arc::new(LearningService::memory()), reading);
+        assert_eq!(shown.preedit_text(), expected, "{reading}");
+        assert_eq!(
+            send_key(&mut dispatcher, session, enter_key()).commit_text(),
+            Some(expected),
+            "{reading}"
+        );
+    }
+    let learning = Arc::new(LearningService::memory());
+    for _ in 0..10 {
+        learning.learn("おやすみなさい", "オヤスミナサイ", 0, 2591);
+    }
+    let (mut dispatcher, session, shown) =
+        start_kana_conversion(&service, learning, "おやすみなさい");
+    assert_eq!(shown.preedit_text(), "オヤスミナサイ");
+    assert_eq!(
+        send_key(&mut dispatcher, session, enter_key()).commit_text(),
+        Some("オヤスミナサイ")
+    );
+}
+
+#[test]
+#[ignore = "needs the built system dictionary in artifacts/release"]
 fn kana_hour_and_week_counters_select_and_commit_complete_numbers() {
     let mut failures = Vec::new();
     for (reading, spellings) in [
