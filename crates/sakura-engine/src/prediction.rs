@@ -640,6 +640,9 @@ struct IndexedEntry {
     reading_start: u32,
     entry_index: u32,
     reading_len: u16,
+    // Lower bound for an aligned range starting here, in what would
+    // otherwise be padding. The mapped dictionary remains the score source.
+    block_floor: u16,
 }
 
 #[derive(Debug)]
@@ -653,7 +656,7 @@ impl PredictionIndex {
     fn build(dictionary: Dictionary<'static>) -> Result<Self, sakura_core::dictionary::Error> {
         let mut readings = Vec::new();
         let mut entries = Vec::new();
-        dictionary.visit_indexed_prediction_entries(|reading, entry_index, _| {
+        dictionary.visit_indexed_prediction_entries(|reading, entry_index, entry| {
             let Ok(reading_start) = u32::try_from(readings.len()) else {
                 return false;
             };
@@ -670,13 +673,26 @@ impl PredictionIndex {
                 return false;
             }
             readings.extend_from_slice(reading.as_bytes());
+            // The largest IT boost gives the lowest possible score. Completion
+            // distance is nonnegative and clipping a high cost is conservative.
+            let floor = prediction_score(entry.prediction_cost, entry.flags, u16::MAX);
             entries.push(IndexedEntry {
                 reading_start,
                 entry_index,
                 reading_len,
+                block_floor: u16::try_from(floor).unwrap_or(u16::MAX),
             });
             true
         })?;
+        // Reverse Fenwick tree (#356). At i > 0, the lowest set bit of i
+        // gives the range length (clipped at the end of the index). Clearing
+        // that bit gives the enclosing range. Fold each child once, right to
+        // left, so the parent includes all its descendants. Row 0 is the root.
+        for child in (1..entries.len()).rev() {
+            let parent = child & (child - 1);
+            entries[parent].block_floor =
+                entries[parent].block_floor.min(entries[child].block_floor);
+        }
         Ok(Self {
             dictionary,
             readings: readings.into_boxed_slice(),
@@ -753,12 +769,16 @@ impl PredictionIndex {
             let mut ranked = Ranked::new();
             // Dictionary trie DFS emits readings in scalar-value order, which
             // is also UTF-8 byte order. Binary-search the first possible match,
-            // then scan only the contiguous prefix range: O(log N + K), not
-            // O(N) on every keystroke as the dictionary grows.
+            // then skip ranges that cannot improve the full ranking.
             let prefix = query.prefix.as_str().as_bytes();
-            let start = self.lower_bound(prefix);
-            for index in start..self.entries.len() {
-                let indexed = self.entries[index];
+            let mut next = self.lower_bound(prefix);
+            while let Some(&indexed) = self.entries.get(next) {
+                let index = next;
+                if index > 0 && ranked.rejects_later_system_score(i64::from(indexed.block_floor)) {
+                    next += 1usize << index.trailing_zeros();
+                    continue;
+                }
+                next += 1;
                 let Some(reading) = self.reading(indexed) else {
                     continue;
                 };
@@ -776,6 +796,15 @@ impl PredictionIndex {
                 if entry.flags.contains(EntryFlags::NON_INITIAL) {
                     continue;
                 }
+                let score = prediction_score(
+                    entry.prediction_cost,
+                    entry.flags,
+                    query.domain_it_per_mille,
+                )
+                .saturating_add(completion_cost(query.prefix.as_str(), reading));
+                if ranked.rejects_later_system_score(score) {
+                    continue;
+                }
                 let Some(surface) = self.system_surface(entry) else {
                     continue;
                 };
@@ -783,12 +812,7 @@ impl PredictionIndex {
                     continue;
                 }
                 ranked.insert(RankedItem::new(
-                    prediction_score(
-                        entry.prediction_cost,
-                        entry.flags,
-                        query.domain_it_per_mille,
-                    )
-                    .saturating_add(completion_cost(query.prefix.as_str(), reading)),
+                    score,
                     DictionarySource::System,
                     u32::try_from(index).unwrap_or(u32::MAX),
                     surface,
@@ -1118,6 +1142,13 @@ impl Ranked {
             items: std::array::from_fn(|_| RankedItem::default()),
             len: 0,
         }
+    }
+
+    // Only for the direct, ascending system-index walk. Equal scores lose
+    // on index, even against an existing duplicate. User rows can win ties
+    // and repair variants can revisit earlier indices.
+    fn rejects_later_system_score(&self, score: i64) -> bool {
+        self.len == RANKED_SCRATCH && score >= self.items[RANKED_SCRATCH - 1].score
     }
 
     fn insert(&mut self, item: RankedItem) {
