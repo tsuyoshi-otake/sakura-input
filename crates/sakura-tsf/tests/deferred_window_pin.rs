@@ -37,8 +37,16 @@ type DllGetClassObjectFn = unsafe extern "system" fn(
 /// the outer `cargo test --workspace --features ...` run.
 fn locate_sakura_tsf_dll() -> PathBuf {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let status = std::process::Command::new(cargo)
-        .args(["build", "-p", "sakura-tsf", "--lib", "--locked"])
+    // The outer --target is not inherited by a nested Cargo invocation.
+    // Build the exact DLL that this process can load, even from a clean tree.
+    let mut build = std::process::Command::new(cargo);
+    build.args(["build", "-p", "sakura-tsf", "--lib", "--locked"]);
+    #[cfg(target_arch = "x86")]
+    build.args(["--target", "i686-pc-windows-msvc"]);
+    if !cfg!(debug_assertions) {
+        build.arg("--release");
+    }
+    let status = build
         .env("CARGO_HTTP_CHECK_REVOKE", "false")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .status()

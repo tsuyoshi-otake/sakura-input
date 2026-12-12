@@ -1060,7 +1060,9 @@ impl TextService {
         // SAFETY: `window` was returned by `CreateWindowExW` and the value is a
         // pointer-sized owner token read only by this window's procedure.
         unsafe {
-            SetWindowLongPtrW(window, GWLP_USERDATA, owner as isize);
+            // windows-rs aliases this to SetWindowLongW (i32) on x86.
+            // Both signatures take exactly one native pointer's bits.
+            SetWindowLongPtrW(window, GWLP_USERDATA, owner as _);
         }
         self.deferred
             .try_borrow_mut()

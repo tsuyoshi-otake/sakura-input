@@ -2308,7 +2308,7 @@ fn deferred_window_registers_and_creates_under_the_given_module() {
     );
     // SAFETY: `window` is a live HWND created above on this thread.
     let instance = unsafe { GetWindowLongPtrW(window, GWLP_HINSTANCE) };
-    assert_eq!(instance, other.0 as isize);
+    assert_eq!(instance as *mut core::ffi::c_void, other.0);
     // SAFETY: `window` belongs to this thread and has no queued work.
     unsafe {
         DestroyWindow(window).expect("destroy window");

@@ -41,8 +41,8 @@ pub use registry::RegistryView;
 ///
 /// `native_dll` is the DLL matching this process's bitness; `wow64_dll` is the
 /// x86 build, needed so that 32-bit host applications can load the text service
-/// on a 64-bit machine. Passing `None` for it leaves those hosts without an IME,
-/// which is a valid choice only for a 32-bit-only or ARM64-only install.
+/// on a 64-bit machine. The installer supplies both. A single DLL's
+/// self-registration only operates on its own registry view.
 ///
 /// Steps run in dependency order — the class must exist before TSF is told about
 /// a profile that resolves to it.
@@ -53,14 +53,66 @@ pub fn register_all(
     wow64_dll: Option<&Path>,
     enabled_by_default: bool,
 ) -> Result<()> {
-    com_server::register(native_dll, RegistryView::Native)?;
-    if let Some(dll) = wow64_dll {
-        com_server::register(dll, RegistryView::Bits32)?;
+    let publish = || {
+        profile::register_categories()?;
+        profile::register_profile(native_dll, enabled_by_default)
+    };
+    let Some(wow64) = wow64_dll else {
+        com_server::register(native_dll, RegistryView::Native)?;
+        return publish();
+    };
+    // Read both old paths before changing either. The native pointer also
+    // selects the active engine for the bootstrap and cleanup tasks.
+    let old_x86 = com_server::registered_dll(RegistryView::Bits32)?;
+    let old_native = com_server::registered_dll(RegistryView::Native)?;
+    register_pair(
+        [
+            (RegistryView::Bits32, wow64, old_x86.as_deref()),
+            (RegistryView::Native, native_dll, old_native.as_deref()),
+        ],
+        |view, dll| match dll {
+            Some(path) => com_server::register(path, view),
+            None => com_server::unregister(view),
+        },
+        publish,
+    )
+}
+
+// An installer failure can remove the new files. Restore both pointers,
+// including the view whose multi-value write may have failed partway.
+fn register_pair(
+    changes: [(RegistryView, &Path, Option<&Path>); 2],
+    mut set_server: impl FnMut(RegistryView, Option<&Path>) -> Result<()>,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let mut attempted = 0;
+    let activation = changes
+        .iter()
+        .try_for_each(|&(view, path, _)| {
+            attempted += 1;
+            set_server(view, Some(path))
+        })
+        .and_then(|()| publish());
+    if let Err(error) = activation {
+        let mut rollback = None;
+        for &(view, _, previous) in changes.iter().take(attempted).rev() {
+            if let Err(restore) = set_server(view, previous) {
+                rollback.get_or_insert((view, restore));
+            }
+        }
+        if let Some((view, restore)) = rollback {
+            return Err(Error::new(
+                error.code(),
+                format!("registration failed ({error}); failed to restore {view:?} ({restore})"),
+            ));
+        }
+        return Err(error);
     }
-    profile::register_categories()?;
-    profile::register_profile(native_dll, enabled_by_default)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod registration_tests;
 
 /// Removes the text service end to end.
 ///

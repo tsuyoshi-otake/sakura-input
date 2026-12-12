@@ -8,7 +8,7 @@ on:
       tag:
         description: Existing release tag (must match Cargo version)
         required: true
-        default: v2.0.39
+        default: v2.0.40
 
 permissions:
   contents: read
@@ -114,6 +114,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --features 'sakura-engine/dev-fixtures,sakura-ime-eval/engine-fixture,sakura-conversion-eval/learning-replay,sakura-conversion-eval/accuracy-gate' -- -D warnings
+      - name: Clippy for the WOW64 text service
+        run: cargo clippy --locked -p sakura-tsf --target i686-pc-windows-msvc --all-targets -- -D warnings
       - name: Self-test dependency auditor gate
         shell: pwsh
         run: ./ci/ensure-cargo-audit.ps1 -SelfTest
@@ -131,6 +133,9 @@ jobs:
       - name: Test
         shell: pwsh
         run: ./ci/run-test-quiet.ps1 -Name 'workspace tests' -Command { cargo test --workspace --features 'sakura-engine/dev-fixtures,sakura-ime-eval/engine-fixture,sakura-conversion-eval/learning-replay,sakura-conversion-eval/accuracy-gate' }
+      - name: Test the WOW64 text service
+        shell: pwsh
+        run: ./ci/run-test-quiet.ps1 -Name 'WOW64 TSF tests' -Command { cargo test --locked -p sakura-tsf --target i686-pc-windows-msvc }
       - name: Prove test runners exited
         if: always()
         shell: pwsh
@@ -197,6 +202,13 @@ jobs:
 
       - name: Build release binaries
         run: cargo build --workspace --release --locked
+      - name: Build the WOW64 text service
+        run: cargo build --locked --release -p sakura-tsf --lib --target i686-pc-windows-msvc
+      - name: Enforce TSF DLL size budget
+        shell: pwsh
+        run: |
+          ./ci/check-dll-size.ps1
+          ./ci/check-dll-size.ps1 -DllPath target/i686-pc-windows-msvc/release/sakura_tsf.dll
 
       # This unsigned installer is a build-input validation artifact. The
       # protected job signs the binaries first and recompiles the installer so
@@ -219,6 +231,7 @@ jobs:
           $root = [IO.Path]::GetFullPath((Get-Location).Path)
           $paths = @(
             'target/x86_64-pc-windows-msvc/release/sakura_tsf.dll',
+            'target/i686-pc-windows-msvc/release/sakura_tsf.dll',
             'target/x86_64-pc-windows-msvc/release/sakura_engine.exe',
             'target/x86_64-pc-windows-msvc/release/sakura_ai_worker.exe',
             'target/x86_64-pc-windows-msvc/release/sakura_renderer.exe',
@@ -304,6 +317,7 @@ jobs:
           name: sakura-input-${{ steps.version.outputs.version }}-build-input
           path: |
             target/x86_64-pc-windows-msvc/release/sakura_tsf.dll
+            target/i686-pc-windows-msvc/release/sakura_tsf.dll
             target/x86_64-pc-windows-msvc/release/sakura_engine.exe
             target/x86_64-pc-windows-msvc/release/sakura_ai_worker.exe
             target/x86_64-pc-windows-msvc/release/sakura_renderer.exe
@@ -422,6 +436,12 @@ jobs:
           }
           $records = @($provenance.files)
           if ($records.Count -eq 0) { throw 'build provenance contains no file records' }
+          foreach ($target in 'x86_64-pc-windows-msvc', 'i686-pc-windows-msvc') {
+            $dll = "target/$target/release/sakura_tsf.dll"
+            if (@($records | Where-Object { [string]$_.path -ceq $dll }).Count -ne 1) {
+              throw "expected exactly one text service in build provenance for $target"
+            }
+          }
           foreach ($record in $records) {
             $relative = ([string]$record.path).Replace('/', '\')
             if ([IO.Path]::IsPathRooted($relative) -or $relative -match '(^|\\)\.\.(\\|$)') {
@@ -523,6 +543,7 @@ jobs:
           $root = 'target/x86_64-pc-windows-msvc/release'
           $files = @(
             "$root/sakura_tsf.dll",
+            'target/i686-pc-windows-msvc/release/sakura_tsf.dll',
             "$root/sakura_engine.exe",
             "$root/sakura_ai_worker.exe",
             "$root/sakura_renderer.exe",
@@ -597,6 +618,7 @@ jobs:
           [IO.File]::Copy('THIRD_PARTY_NOTICES.md', 'release-bundle/provenance/THIRD_PARTY_NOTICES.md', $true)
           [IO.File]::Copy('THIRD_PARTY_LICENSES/japanese-wordnet-1.1-NICT.txt', 'release-bundle/provenance/THIRD_PARTY_LICENSES/japanese-wordnet-1.1-NICT.txt', $true)
           $release = 'target/x86_64-pc-windows-msvc/release'
+          [IO.File]::Copy('target/i686-pc-windows-msvc/release/sakura_tsf.dll', 'release-bundle/payload/sakura_tsf_x86.dll', $true)
           foreach ($name in @('sakura_tsf.dll', 'sakura_engine.exe', 'sakura_ai_worker.exe', 'sakura_renderer.exe', 'sakura_pad_session.exe', 'sakura_regtool.exe', 'sakura_logon.exe', 'sakura_settings.exe', 'sakura_settings_payload.exe', 'sakura_neural_worker.exe')) {
             [IO.File]::Copy((Join-Path $release $name), (Join-Path 'release-bundle/payload' $name), $true)
           }

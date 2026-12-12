@@ -65,13 +65,11 @@ jobs:
       # and SHA-256 before dictc can receive the source; do not replace this
       # with an unchecked workflow download.
 
-      # .cargo/config.toml pins [build] target = "x86_64-pc-windows-msvc"
-      # (DESIGN 3.2: this product is x86_64-only), so a bare release build
-      # already produces exactly the one artifact set installer/setup.iss
-      # packages -- there is no separate i686-pc-windows-msvc step to run,
-      # unlike a product that ships a 32-bit DLL for WOW64 hosts.
       - name: Build release
         run: cargo build --workspace --release
+
+      - name: Build the WOW64 text service
+        run: cargo build --locked --release -p sakura-tsf --lib --target i686-pc-windows-msvc
 
       # No signing here: an unsigned installer is fine for a CI artifact
       # that exists to prove the packaging step still works end to end.

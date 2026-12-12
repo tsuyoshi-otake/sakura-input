@@ -30,13 +30,9 @@
        builds (the language bar / Win+Space shortcut is UI, not an API).
        That step is always MANUAL.
 
-    Registry scope matches this product's target (DESIGN 3.2, x86_64-only,
-    Windows 11 only): only the native 64-bit CLSID view is expected to
-    exist. There is no x86 build to register, so unlike a mixed-bitness
-    product this script asserts the WOW6432Node mirror is ABSENT rather
-    than present -- regtool is invoked with --no-wow64 in [Run], and a
-    WOW6432Node entry showing up anyway would mean that flag stopped being
-    honored.
+    On Windows 11 x64, native and WOW64 hosts need separate in-process
+    servers. Both registry views must point to the same installed generation
+    and both CLSIDs must be removed by uninstall.
 
 .PARAMETER Installer
     Path to sakura_setup.exe (installer/out/sakura_setup.exe from a release
@@ -171,51 +167,48 @@ function Invoke-Install {
 }
 
 # ---------------------------------------------------------------------------
-# Machine-wide registration (DESIGN 12.1/12.2): the 64-bit CLSID view only,
-# per the x86_64-only scope -- the WOW6432Node mirror must be absent, not
-# present, because --no-wow64 is what [Run] passes.
+# Check the actual view each COM client sees, independent of the bitness of
+# the PowerShell registry provider. The engine is shared across both views.
 # ---------------------------------------------------------------------------
 function Test-MachineRegistration {
-    $clsidPath = "HKLM:\SOFTWARE\Classes\CLSID\$ClsidTsf\InprocServer32"
-    if (-not (Test-Path -LiteralPath $clsidPath)) {
-        Add-Result -Step 'CLSID (64-bit)' -Status 'Fail' -Detail "missing: $clsidPath"
-    } else {
-        $entry = Get-ItemProperty -LiteralPath $clsidPath
-        $registeredDll = $entry.'(default)'
-        $threading = $entry.ThreadingModel
-        $registeredDllPath = if ($registeredDll) {
-            [IO.Path]::GetFullPath([string]$registeredDll)
-        } else {
-            ''
-        }
-        $versionRootPath = [IO.Path]::GetFullPath($VersionRoot)
-        $relativeDll = if ($registeredDllPath.StartsWith($versionRootPath + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            $registeredDllPath.Substring($versionRootPath.Length + 1)
-        } else {
-            ''
-        }
-        $isVersionedDll = $relativeDll -match '^[^\\]+\\sakura_tsf\.dll$' -and [IO.File]::Exists($registeredDllPath)
-        if ($isVersionedDll) {
-            $detail = "points at $registeredDll"
-            if ($threading -ne 'Apartment') {
-                $detail += " (ThreadingModel is '$threading', expected Apartment)"
-            }
-            Add-Result -Step 'CLSID (64-bit)' -Status 'Pass' -Detail $detail
-        } else {
-            Add-Result -Step 'CLSID (64-bit)' -Status 'Fail' -Detail "registered path '$registeredDll' is not an existing versioned DLL below '$VersionRoot'"
-        }
-    }
+    param([switch]$Removed)
 
-    # Inverted on purpose (x86_64-only scope change): a x86 build would put
-    # a mirror entry here via the WOW64 registry redirector, so this
-    # product -- which never registers one -- must NOT have it. Finding one
-    # anyway would mean --no-wow64 stopped being passed, or something else
-    # registered a 32-bit view behind this installer's back.
-    $wow64Path = "HKLM:\SOFTWARE\Classes\WOW6432Node\CLSID\$ClsidTsf"
-    if (Test-Path -LiteralPath $wow64Path) {
-        Add-Result -Step 'CLSID (WOW6432Node, must be absent)' -Status 'Fail' -Detail "found $wow64Path -- no x86 build ships, regtool was invoked with --no-wow64, so this should not exist"
-    } else {
-        Add-Result -Step 'CLSID (WOW6432Node, must be absent)' -Status 'Pass' -Detail 'absent, as expected for a --no-wow64 install'
+    $classPath = "SOFTWARE\Classes\CLSID\$ClsidTsf"
+    $generation = $null
+    $servers = [ordered]@{ Registry64 = 'sakura_tsf.dll'; Registry32 = 'sakura_tsf_x86.dll' }
+    foreach ($view in $servers.Keys) {
+        $step = "CLSID ($view)"
+        $machine = $class = $server = $null
+        try {
+            $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view)
+            $class = $machine.OpenSubKey($classPath)
+            if ($Removed) {
+                if ($class) { throw "class still present after uninstall: $classPath" }
+                Add-Result -Step "$step removed" -Status 'Pass' -Detail 'class absent'
+                continue
+            }
+            if (-not $class) { throw "missing class: $classPath" }
+            $server = $class.OpenSubKey('InprocServer32')
+            if (-not $server) { throw "missing: $classPath\InprocServer32" }
+            if ($server.GetValue('ThreadingModel') -ne 'Apartment') { throw 'expected Apartment threading' }
+            $path = [string]$server.GetValue('')
+            if (-not [IO.File]::Exists($path)) { throw "registered DLL missing: '$path'" }
+            $dll = [IO.FileInfo]::new($path)
+            if ($dll.Name -ne $servers[$view] -or $dll.Directory.Parent.FullName -ne $VersionRoot) {
+                throw "expected $VersionRoot\<generation>\$($servers[$view]), found '$path'"
+            }
+            if ($generation -and $dll.DirectoryName -ne $generation) {
+                throw "registered DLL '$path' is outside the native generation '$generation'"
+            }
+            $generation = $dll.DirectoryName
+            Add-Result -Step $step -Status 'Pass' -Detail $path
+        } catch {
+            Add-Result -Step $step -Status 'Fail' -Detail $_.Exception.Message
+        } finally {
+            if ($server) { $server.Dispose() }
+            if ($class) { $class.Dispose() }
+            if ($machine) { $machine.Dispose() }
+        }
     }
 }
 
@@ -351,8 +344,10 @@ function Test-TypingPassthrough {
         Stop-Process -Id $notepad.Id -Force -ErrorAction SilentlyContinue
     }
 
-    Add-Result -Step 'Kana composition (romaji -> hiragana)' -Status 'Manual' `
-        -Detail 'switching the active IME is a UI action, not reliably scriptable; verify by hand: switch to Sakura Input, type romaji, confirm conversion'
+    if ($Label -eq 'post-install') {
+        Add-Result -Step 'Kana composition in x64 and WOW64 hosts' -Status 'Manual' `
+            -Detail 'With Sakura Input installed, verify romaji, Space and Enter in both a 64-bit editor and a 32-bit app such as PowerPoint. Use an empty test document in each.'
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -486,8 +481,9 @@ Test-NoProcessesSurvive
 Test-PayloadCleanupTaskRemoved
 Test-FilesRemoved
 
-Write-Host "=== type (Sakura Input uninstalled, MS-IME fallback) ==="
+Write-Host "=== type (Sakura Input uninstalled) ==="
 if ($uninstalled) {
+    Test-MachineRegistration -Removed
     Test-TypingPassthrough -Label 'post-uninstall'
 } else {
     Add-Result -Step 'Typing pass-through (post-uninstall)' -Status 'Skipped' -Detail 'uninstall did not succeed'
