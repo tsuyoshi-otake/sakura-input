@@ -8,6 +8,74 @@ fn mapped_entry_index_stays_compact() {
     assert_eq!(core::mem::size_of::<IndexedEntry>(), 12);
 }
 
+#[test]
+fn prefix_pruning_matches_exhaustive_ranking_across_block_boundaries() {
+    // Start off alignment, fill the scratch window with ties, then hide
+    // competitive rows inside expensive blocks and a partial last block.
+    let mut rows = String::from("あ\t先頭\t0\t0\t1\t1\tpredict\t\n");
+    for i in 0..271 {
+        let (cost, flags) = match i {
+            0..36 => (1_000, "predict"),
+            78 => (1_250, "it,predict"),
+            126 => (10, "predict,non-initial"),
+            145 => (20, "predict,correction"),
+            201 => (300, "predict"),
+            270 => (100, "predict"),
+            _ => (65_534, "predict"),
+        };
+        let surface = if i == 201 { 0 } else { i };
+        rows.push_str(&format!(
+            "かな{i:03}\t候補{surface}\t0\t0\t1\t{cost}\t{flags}\trow{i}\n"
+        ));
+    }
+    rows.push_str("き\t範囲外\t0\t0\t1\t1\tpredict\t\n");
+    let conversion = prediction_fixture_conversion(&rows);
+    let index = PredictionIndex::build(conversion.dictionary()).expect("prediction index");
+    let user = conversion.user_dictionary_snapshot();
+    for prefix in ["か", "かな", "かな0", "かな1", "かな2"] {
+        for bias in [0, 375, 1_000] {
+            for corrections in [false, true] {
+                let mut query = prediction_query(prefix);
+                query.domain_it_per_mille = bias;
+                query.allow_spelling_correction = corrections;
+                let mut actual = PredictionResult::default();
+                index.predict_into(&query, &user, None, &mut actual);
+
+                // Independent of block bounds, early rejection and Ranked.
+                let mut all = Vec::new();
+                for (i, indexed) in index.entries.iter().enumerate() {
+                    let reading = index.reading(*indexed).unwrap();
+                    let entry = index
+                        .dictionary
+                        .entry_at(indexed.entry_index as usize)
+                        .unwrap();
+                    if reading.starts_with(prefix)
+                        && !entry.flags.contains(EntryFlags::NON_INITIAL)
+                        && (corrections || !entry.flags.contains(EntryFlags::SPELLING_CORRECTION))
+                    {
+                        let score = prediction_score(entry.prediction_cost, entry.flags, bias)
+                            + completion_cost(prefix, reading);
+                        all.push((score, i));
+                    }
+                }
+                all.sort_unstable();
+                let mut seen = std::collections::BTreeSet::new();
+                let expected: Vec<_> = all
+                    .into_iter()
+                    .map(|(_, i)| index.system_candidate(i).unwrap())
+                    .filter(|c| seen.insert(c.surface().to_owned()))
+                    .take(MAX_SUGGESTIONS)
+                    .collect();
+                assert_eq!(
+                    actual.candidates(),
+                    expected,
+                    "{prefix} {bias} {corrections}"
+                );
+            }
+        }
+    }
+}
+
 fn conversion() -> Arc<ConversionService> {
     prediction_fixture_conversion(
             "かな\t仮名\t0\t0\t100\t100\tpredict\tcommon\nかんすう\t関数\t0\t0\t200\t50\tit,predict\ttechnical\nかんじ\t感じ\t0\t0\t50\t-\t\tnot predictive\n",
