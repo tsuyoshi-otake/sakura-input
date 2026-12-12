@@ -171,6 +171,37 @@ function Get-ArtifactRecord {
     }
 }
 
+function Get-TsfPayloadRecord {
+    param(
+        [Parameter(Mandatory)][string]$RelativePath,
+        [Parameter(Mandatory)][string]$InstalledName,
+        [Parameter(Mandatory)][System.Reflection.PortableExecutable.Machine]$Machine
+    )
+
+    # Both Cargo targets produce sakura_tsf.dll. Check the actual image,
+    # keeping its handle open for the hash, before committing to a build ID.
+    $path = Join-Path $repositoryRoot $RelativePath
+    if (-not [IO.File]::Exists($path)) { throw "required TSF DLL is missing: $RelativePath" }
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        $reader = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+        try {
+            $headers = $reader.PEHeaders
+            $magic = if ($Machine -eq 'I386') { 'PE32' } else { 'PE32Plus' }
+            if ($null -eq $headers.PEHeader -or -not $headers.IsDll -or $reader.HasMetadata -or
+                $headers.CoffHeader.Machine -ne $Machine -or $headers.PEHeader.Magic -ne $magic -or
+                $headers.PEHeader.ExportTableDirectory.Size -eq 0) {
+                throw "expected a native $Machine TSF DLL with exports: $RelativePath"
+            }
+            $record = Get-ArtifactRecord $path
+            $record['installed_name'] = $InstalledName
+            return $record
+        }
+        finally { $reader.Dispose() }
+    }
+    finally { $stream.Dispose() }
+}
+
 function Require-TextContains {
     param(
         [Parameter(Mandatory)][string]$Path,
@@ -199,6 +230,8 @@ function Get-RequiredJsonProperty {
 }
 
 $version = Get-CanonicalVersion
+$nativeTsf = Get-TsfPayloadRecord 'target\x86_64-pc-windows-msvc\release\sakura_tsf.dll' 'sakura_tsf.dll' Amd64
+$wow64Tsf = Get-TsfPayloadRecord 'target\i686-pc-windows-msvc\release\sakura_tsf.dll' 'sakura_tsf_x86.dll' I386
 $iscc = Resolve-Iscc
 if (-not [IO.File]::Exists($neuralBuildScript)) {
     throw "Sakura reranker payload builder is missing: $neuralBuildScript"
@@ -206,7 +239,6 @@ if (-not [IO.File]::Exists($neuralBuildScript)) {
 & $neuralBuildScript
 
 $payloadPaths = @(
-    'target\x86_64-pc-windows-msvc\release\sakura_tsf.dll',
     'target\x86_64-pc-windows-msvc\release\sakura_engine.exe',
     'target\x86_64-pc-windows-msvc\release\sakura_ai_worker.exe',
     'target\x86_64-pc-windows-msvc\release\sakura_renderer.exe',
@@ -343,6 +375,8 @@ if ($dictionaryReport.schema_version -eq 2) {
 }
 
 $payloads = [Collections.Generic.List[object]]::new()
+$payloads.Add($nativeTsf)
+$payloads.Add($wow64Tsf)
 foreach ($relativePath in $payloadPaths) {
     $payloads.Add((Get-ArtifactRecord (Join-Path $repositoryRoot $relativePath)))
 }
@@ -367,6 +401,8 @@ $startInfo.FileName = $iscc
 $isccArguments = [Collections.Generic.List[string]]::new()
 $isccArguments.Add("/dAppBuildId=$buildId")
 $isccArguments.Add("/dAppVersionedDir={app}\versions\$version-$buildId")
+$isccArguments.Add("/dNativeTsfSha256=$($nativeTsf.sha256)")
+$isccArguments.Add("/dWow64TsfSha256=$($wow64Tsf.sha256)")
 if ($includesJapaneseWordNet) {
     $isccArguments.Add('/dIncludeJapaneseWordNet=1')
 }

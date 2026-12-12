@@ -111,6 +111,23 @@ function Assert-Contains {
     }
 }
 
+function Assert-Wow64Payload {
+    param([string]$Build, [string]$Sign)
+
+    # Both targets emit a file named sakura_tsf.dll. A mention in the
+    # bundle copy must not satisfy the separate Authenticode list check.
+    $dll = 'target/i686-pc-windows-msvc/release/sakura_tsf.dll'
+    $buildLines = ($Build -split '\r?\n').Trim()
+    $signLines = ($Sign -split '\r?\n').Trim()
+    if ($buildLines -cnotcontains "'$dll'," -or $buildLines -cnotcontains $dll) {
+        throw 'the WOW64 text service must be in both build provenance and the uploaded inputs'
+    }
+    if ($signLines -cnotcontains "'$dll',") {
+        throw 'the WOW64 text service is missing from the binary signing list'
+    }
+    Assert-Contains -Text $Sign -Needle "[IO.File]::Copy('$dll', 'release-bundle/payload/sakura_tsf_x86.dll'" -Description 'WOW64 bundle copy'
+}
+
 function Assert-WorkflowPolicy {
     param(
         [Parameter(Mandatory)][string]$Text,
@@ -140,6 +157,7 @@ function Assert-WorkflowPolicy {
 
     $build = Get-JobBlock -Text $Text -JobName 'build-release'
     $sign = Get-JobBlock -Text $Text -JobName 'sign-and-package'
+    Assert-Wow64Payload -Build $build -Sign $sign
 
     if ($build -match '(?m)^\s+environment\s*:') {
         throw 'secretless build job must not select a protected environment'
@@ -229,6 +247,22 @@ function Invoke-SelfTest {
     $rejected = $false
     try { Get-ActionUseRecords -Text $badComment | Out-Null } catch { $rejected = $true }
     if (-not $rejected) { throw 'self-test failed to reject an unreviewed action comment' }
+
+    $dll = 'target/i686-pc-windows-msvc/release/sakura_tsf.dll'
+    $build = "'$dll',`r`n$dll"
+    $copy = "[IO.File]::Copy('$dll', 'release-bundle/payload/sakura_tsf_x86.dll', `$true)"
+    $sign = "'$dll',`n$copy"
+    Assert-Wow64Payload -Build $build -Sign $sign
+    foreach ($case in @(
+        @{ Build = $dll; Sign = $sign }
+        @{ Build = "'$dll',"; Sign = $sign }
+        @{ Build = $build; Sign = $copy }
+        @{ Build = $build; Sign = $sign.Replace('sakura_tsf_x86.dll', 'sakura_tsf.dll') }
+    )) {
+        $rejected = $false
+        try { Assert-Wow64Payload @case } catch { $rejected = $true }
+        if (-not $rejected) { throw 'self-test failed to reject a missing or misnamed WOW64 payload' }
+    }
 
     Write-Host 'release workflow policy self-test passed.' -ForegroundColor Green
     return 0

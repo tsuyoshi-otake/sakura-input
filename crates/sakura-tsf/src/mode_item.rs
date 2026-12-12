@@ -675,10 +675,9 @@ fn settings_path_from_loaded_module() -> Result<PathBuf> {
 }
 
 fn settings_path_from_module_path(module_path: &Path) -> Option<PathBuf> {
-    if !module_path
-        .file_name()?
-        .to_string_lossy()
-        .eq_ignore_ascii_case("sakura_tsf.dll")
+    let name = module_path.file_name()?.to_str()?;
+    if !name.eq_ignore_ascii_case("sakura_tsf.dll")
+        && !name.eq_ignore_ascii_case("sakura_tsf_x86.dll")
     {
         return None;
     }
@@ -866,6 +865,14 @@ mod tests {
             Some(PathBuf::from(
                 r"C:\Program Files\Sakura Input\sakura_settings.exe"
             ))
+        );
+        assert_eq!(
+            settings_path_from_module_path(&module.with_file_name("sakura_tsf_x86.dll")),
+            settings_path_from_module_path(module)
+        );
+        assert_eq!(
+            settings_path_from_module_path(&module.with_file_name("x86/sakura_tsf.dll")),
+            None
         );
         assert_eq!(
             settings_path_from_module_path(Path::new(r"C:\temp\sakura_tsf.dll")),

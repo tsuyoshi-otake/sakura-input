@@ -11,11 +11,8 @@
 ; deliberately excludes packaging tooling, which is why this file exists at
 ; all instead of a hand-rolled installer).
 ;
-; Scope note: this product targets Windows 11 on x86_64 only. There is no
-; x86 or ARM64/ARM64X build to package, so this script never touches the
-; wow64 payload directory regtool's --wow64-dll default would otherwise
-; look for -- see the --register line in [Run] for what that means in
-; practice.
+; The OS and engine target Windows 11 x64. In-process text services match
+; the host application: native x64 or x86 under WOW64.
 
 [Languages]
 Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
@@ -82,6 +79,15 @@ en.UnsafeInstallLocation=This install location can be modified by standard users
 #define IncludeJapaneseWordNet 0
 #endif
 
+; build-installer.ps1 validates the two PE architectures and supplies the
+; exact hashes used in the release fingerprint, including after signing.
+#ifndef NativeTsfSha256
+#error Build both text services with scripts/build-installer.ps1
+#endif
+#ifndef Wow64TsfSha256
+#error Build both text services with scripts/build-installer.ps1
+#endif
+
 ; The normal installer always includes the content-addressed Sakura reranker.
 ; A missing, stale, or partially staged payload is a compile-time failure.
 #include "..\artifacts\release\neural-payload\neural\sakura-rerank-tiny-v1\manifest.iss"
@@ -116,9 +122,8 @@ DefaultDirName={autopf}\Sakura Input
 PrivilegesRequired=admin
 ; Inno 6.3's replacement for the older, narrower "x64" architecture
 ; identifier: it also matches x64 processes running under Windows-on-Arm
-; emulation, which plain "x64" does not. ARM64 and x86 are out of scope for
-; this product (see the scope note above), so x64compatible is the only
-; value listed for either directive.
+; emulation, which plain "x64" does not. The additional x86 DLL is for
+; WOW64 applications only. The engine and installer still require x64.
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; Windows 11's first public build. Earlier Windows releases are not a
@@ -141,8 +146,8 @@ WizardImageFile=..\assets\sakura-input-icon\sakura-input-installer-image.png
 WizardSmallImageFile=..\assets\sakura-input-icon\sakura-input.png
 DisableStartupPrompt=yes
 DisableWelcomePage=no
-; The TSF DLL is installed into a unique version directory and the registry is
-; switched to it after the copy. A host process may keep an older version
+; Both TSF DLLs share one version directory. Registration switches only
+; after the copy. A host process may keep an older version
 ; loaded, but the installer never overwrites that mapped image and therefore
 ; does not need a reboot to activate the new registration.
 RestartIfNeededByRun=no
@@ -153,11 +158,10 @@ RestartIfNeededByRun=no
 ; explicit --dll registration command in [Run]. This is the lock-safe part of
 ; the upgrade protocol: a host may keep any older TSF image mapped indefinitely
 ; while the new image is copied and registered beside it.
-; .cargo/config.toml pins the workspace to the x86_64-pc-windows-msvc
-; target (DESIGN 3.2), so release artifacts land under that target's own
-; subdirectory rather than the bare target\release\ a host-triple-less
-; build would use.
+; Keep both DLLs beside the same engine. The i686 build has the same
+; Cargo filename, so it must be renamed inside the version directory.
 Source: "..\target\x86_64-pc-windows-msvc\release\sakura_tsf.dll"; DestDir: "{#AppVersionedDir}"; Flags: ignoreversion
+Source: "..\target\i686-pc-windows-msvc\release\sakura_tsf.dll"; DestDir: "{#AppVersionedDir}"; DestName: "sakura_tsf_x86.dll"; Flags: ignoreversion
 
 ; The engine and renderer are launched from the active version directory by
 ; sakura_logon.exe. They are copied beside the DLL, so stopping the old
@@ -213,20 +217,9 @@ Source: "..\data\SOURCES.lock"; DestDir: "{#AppVersionedDir}\licenses"; DestName
 [Run]
 ; Machine-wide registration (DESIGN 12.1/12.2): COM class in both registry
 ; views, TSF category claims, and the ja-JP language profile, in that order
-; (register_all in crates/sakura-reg/src/lib.rs). The versioned DLL path and
-; --no-wow64 are passed explicitly rather than left to regtool's defaults:
-; Auto probes
-; for x86\sakura_tsf.dll beside the executable and silently registers
-; without one if it is absent, reporting success either way -- the right
-; behaviour for a product that *might* ship an x86 build and sometimes
-; doesn't. This product never does: x86_64 is the only supported
-; architecture, so relying on Auto here would launder a packaging omission
-; into a quiet, indistinguishable success. Saying --no-wow64 makes "no
-; WOW64 text service on this machine" a decision this script made on
-; purpose rather than a fact regtool happened to discover; the practical
-; effect either way is the same -- 32-bit host applications have no Sakura
-; Input entry and fall back to MS-IME.
-Filename: "{app}\sakura_regtool.exe"; Parameters: "--register --dll ""{#AppVersionedDir}\sakura_tsf.dll"" --no-wow64"; Flags: runhidden waituntilterminated; Check: RegisterActivePayload; StatusMsg: "{cm:StatusRegisterTextService}"
+; (register_all in crates/sakura-reg/src/lib.rs). The explicit --wow64-dll
+; path makes the second DLL mandatory even on machines without another IME.
+Filename: "{app}\sakura_regtool.exe"; Parameters: "--register --dll ""{#AppVersionedDir}\sakura_tsf.dll"" --wow64-dll ""{#AppVersionedDir}\sakura_tsf_x86.dll"""; Flags: runhidden waituntilterminated; Check: RegisterActivePayload; StatusMsg: "{cm:StatusRegisterTextService}"
 
 ; The resident per-user logon task intentionally runs at LUA so it can talk to
 ; normal-integrity applications. Payload deletion needs administrator rights,
@@ -410,7 +403,7 @@ begin
     ApplySakuraProgressColors;
 end;
 
-// DESIGN 3.2: the whole workspace is compiled with
+// DESIGN 3.2: the x64 workspace is compiled with
 // -C target-feature=+avx,+ssse3 (.cargo/config.toml). The 128-bit width
 // scanner uses SSSE3 `pshufb`, so AVX + SSSE3 is a compatibility floor, not a
 // branch. A CPU missing either does not get a graceful fallback: it gets an
@@ -495,11 +488,6 @@ begin
   Result := ExpandConstant('{app}\sakura_regtool.exe');
 end;
 
-// The [Run] entry below is intentionally declarative for auditability, but
-// Check owns the actual command so a registration failure aborts installation
-// before a new version can be considered active. The DLL path is explicit:
-// the root regtool is a stable bootstrap and must never infer an old root-level
-// payload beside itself.
 procedure CleanupObsoletePayload();
 var
   ResultCode: Integer;
@@ -520,15 +508,29 @@ begin
     Log('guarded payload cleanup was deferred; the SYSTEM logon task will retry');
 end;
 
+// Check executes the declarative [Run] command once and owns failure.
+// Verify both files before switching either registry view, even on repair
+// if a loaded DLL caused a copy to be skipped.
 function RegisterActivePayload(): Boolean;
 var
   ResultCode: Integer;
   Launched: Boolean;
-  Parameters: String;
+  NativeDll, Wow64Dll, Parameters: String;
 begin
   VerifyNeuralPayloadOrAbort();
-  Parameters := '--register --dll "' +
-    ExpandConstant('{#AppVersionedDir}\sakura_tsf.dll') + '" --no-wow64';
+  NativeDll := ExpandConstant('{#AppVersionedDir}\sakura_tsf.dll');
+  Wow64Dll := ExpandConstant('{#AppVersionedDir}\sakura_tsf_x86.dll');
+  if (not FileExists(NativeDll)) or (not FileExists(Wow64Dll)) or
+     (CompareText(GetSHA256OfFile(NativeDll), '{#NativeTsfSha256}') <> 0) or
+     (CompareText(GetSHA256OfFile(Wow64Dll), '{#Wow64TsfSha256}') <> 0) then
+  begin
+    SuppressibleMsgBox(
+      'Sakura Input could not verify both text service DLLs. ' +
+      'The existing registration was left unchanged.',
+      mbCriticalError, MB_OK, IDOK);
+    Abort;
+  end;
+  Parameters := '--register --dll "' + NativeDll + '" --wow64-dll "' + Wow64Dll + '"';
   Launched := Exec(RegToolPath(), Parameters, ExpandConstant('{app}'), SW_HIDE,
     ewWaitUntilTerminated, ResultCode);
   if (not Launched) or (ResultCode <> 0) then

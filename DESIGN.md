@@ -215,10 +215,10 @@ thin TSF DLL; the engine and UI live in separate per-user processes.
 Why out-of-process (all four reasons matter):
 1. **Bitness/arch.** The DLL loads into every process, so its
    architecture is dictated by the host's, not by ours. The supported
-   configuration is **Windows 11 on x86-64 with AVX + SSSE3** and nothing else
-   (§3.2): 64-bit hosts get the text service, 32-bit hosts fall back to
-   MS-IME, and ARM64 is out of scope. Keeping to one architecture is
-    what makes the engine free to assume AVX + SSSE3 everywhere and to dispatch
+   configuration is **Windows 11 on x86-64 with AVX + SSSE3** (§3.2).
+   Native and WOW64 hosts each load a matching text service DLL and
+   share the x64 engine (#511). Only the DLL and its dependencies need
+   an x86 build. The engine can assume AVX + SSSE3 everywhere and dispatch
     to AVX2 at run time. AVX-512BW+VL is an additional bench-only candidate;
     shipping remains on AVX2 until direct measurements are backed by stable
     end-to-end and cross-host evidence.
@@ -240,7 +240,7 @@ the text service's `ITfContextView` rects).
 
 | Component            | Language        | Runs in            | Responsibility                          |
 |----------------------|-----------------|--------------------|-----------------------------------------|
-| `sakura_tsf.dll`     | Rust (COM)      | every host app     | TSF glue, IPC client, zero logic         |
+| `sakura_tsf.dll` / `sakura_tsf_x86.dll` | Rust (COM) | x64 / WOW64 host | TSF glue and IPC client |
 | `sakura_engine.exe`  | Rust            | per user session   | all conversion, dictionaries, learning   |
 | `sakura_neural_worker.exe` | Rust + dynamically loaded ONNX Runtime | on demand, local child process | optional long-conversion N-best reranking only |
 | `sakura_renderer.exe`| Rust (Win32)    | per user session   | candidate window, mode indicator, engine watchdog |
@@ -320,12 +320,11 @@ storage integration ships.
 
 ### 3.2 Target platform and instruction set
 
-**Windows 11 (build 22000 or later), x86-64, AVX + SSSE3 required.** One
-architecture, one OS floor. Everything else — x86 hosts, ARM64 machines,
-Windows 10 — is an unsupported configuration rather than an untested one,
-and the difference matters: an unsupported configuration is one we
-deliberately decline to ship into, so it gets a clear refusal at install
-time instead of a subtly broken IME.
+**Windows 11 (build 22000 or later), x86-64, AVX + SSSE3 required.**
+On this OS, Cargo builds the same TSF library for x64 and i686. The x86
+library runs in WOW64 applications, including 32-bit Office. The engine,
+renderer and tools remain x64. Setup rejects 32-bit Windows, ARM64 and
+Windows 10.
 
 What the narrowing buys, in order of how much it is worth:
 
@@ -333,7 +332,7 @@ What the narrowing buys, in order of how much it is worth:
   merge of paired ARM64 and ARM64EC objects that cargo cannot produce, with
   essentially no Rust prior art. It was the largest unpriced risk in the
   plan and it is now simply out of scope.
-- **AVX + SSSE3 is a floor, not a branch.** The whole workspace is built
+- **AVX + SSSE3 is a floor, not a branch.** The x64 workspace is built
   with `-C target-feature=+avx,+ssse3` (`.cargo/config.toml`). The narrow
   ASCII pass-through scanner uses SSSE3 `pshufb`, so checking only AVX would
   be an invalid safety contract. Both features predate the Windows 11 x64
@@ -1388,7 +1387,7 @@ Memory budgets (steady state, measured in CI on the reference VM):
 
 | Metric                                        | Budget  |
 |-----------------------------------------------|---------|
-| `sakura_tsf.dll` binary size                  | ≤ 1 MB  |
+| Each TSF DLL (x64 and x86)                    | ≤ 1 MB  |
 | Engine private working set (dict mmap excluded, file-backed) | ≤ 15 MB |
 | Optional neural worker private working set / model and runtime size | Working set not yet measured and excluded from the engine budget; 2026-08-10 x64 artifacts: worker 0.39 MiB, ORT DLL 15.08 MiB, model 40.37 MiB |
 | Renderer private working set                  | ≤ 10 MB |
@@ -1482,9 +1481,9 @@ workflow). Its commands:
 ### 12.2 Install / uninstall flow
 
 Install (`[Files]` + `[Run]`, in order): check the CPU (below) → copy the
-x64 payload into `versions/<version>-<build-id>` → register the explicit
-`versions/<version>-<build-id>\sakura_tsf.dll` with
-`regtool --register --dll ... --no-wow64` → `regtool --enable-profile`.
+x64 payload and x86 TSF into `versions/<version>-<build-id>` → verify
+both DLL hashes → register `sakura_tsf.dll` and `sakura_tsf_x86.dll` with
+`regtool --register --dll ... --wow64-dll ...` → `regtool --enable-profile`.
 The final command preserves or creates the stable logon task, enables the
 signed-in user's profile, and waits for `sakura_logon.exe` to bootstrap the
 newly active engine and renderer in the current session. This is required on an
@@ -1492,7 +1491,9 @@ upgrade because `PrepareToInstall` stopped the old engine and a logon trigger
 will not fire again until the next sign-in.
 The root `sakura_regtool.exe`, `sakura_logon.exe`, and `sakura_settings.exe`
 files are stable bootstraps; the latter dispatches to the versioned settings
-payload. The active COM registration is the single version-selection pointer.
+payload. The native COM path selects the active version. The WOW64
+registration must point into the same directory. A failed pair update
+attempts to restore both previous paths before returning the error.
 
 The CPU check comes first because it is the one precondition that cannot
 be repaired after the fact. Setup calls
@@ -1503,7 +1504,7 @@ alternative — installing and letting the DLL fault on its first
 instruction inside every process that loads it — would present as the
 user's applications crashing, with nothing pointing at the IME.
 `MinVersion=10.0.22000` in `[Setup]` enforces the Windows 11 floor the
-same way, and there is no x86 or ARM64 payload to install at all.
+same way. The only x86 payload is the in-process text service.
 
 Uninstall ordering is safety-critical — a stale TSF registration
 pointing at a deleted DLL bricks text input. The latest uninstall script runs

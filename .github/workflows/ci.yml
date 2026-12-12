@@ -475,7 +475,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # rust-toolchain.toml pins the version and the single x86-64 target, so
+      # rust-toolchain.toml pins the version and both Windows targets, so
       # rustup provisions exactly what the workspace declares. The CPU line
       # matters as much as the toolchain line, and it is not a constant:
       # `windows-latest` handed this repository an EPYC 7763 (Zen 3, no
@@ -513,9 +513,18 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --features 'sakura-engine/dev-fixtures,sakura-ime-eval/engine-fixture,sakura-conversion-eval/learning-replay,sakura-conversion-eval/accuracy-gate' -- -D warnings
 
+      - name: Clippy for the WOW64 text service
+        run: cargo clippy --locked -p sakura-tsf --target i686-pc-windows-msvc --all-targets -- -D warnings
+
       - name: Self-test quiet test runner
         shell: pwsh
         run: ./ci/test-run-test-quiet.ps1
+
+      - name: Enforce release workflow policy
+        shell: pwsh
+        run: |
+          ./ci/release-workflow-policy.ps1 -SelfTest
+          ./ci/release-workflow-policy.ps1
 
       - name: Test inflection detail report validation
         shell: pwsh
@@ -528,6 +537,10 @@ jobs:
       - name: Test
         shell: pwsh
         run: ./ci/run-test-quiet.ps1 -Name 'workspace tests' -Command { cargo test --workspace --features 'sakura-engine/dev-fixtures,sakura-ime-eval/engine-fixture,sakura-conversion-eval/learning-replay,sakura-conversion-eval/accuracy-gate' }
+
+      - name: Test the WOW64 text service
+        shell: pwsh
+        run: ./ci/run-test-quiet.ps1 -Name 'WOW64 TSF tests' -Command { cargo test --locked -p sakura-tsf --target i686-pc-windows-msvc }
 
       - name: Prove workspace test runners exited
         if: always()
@@ -623,13 +636,18 @@ jobs:
       - name: Build release
         run: cargo build --workspace --release
 
+      - name: Build the WOW64 text service
+        run: cargo build --locked --release -p sakura-tsf --lib --target i686-pc-windows-msvc
+
       - name: Self-test TSF DLL size gate
         shell: pwsh
         run: ./ci/check-dll-size.ps1 -SelfTest
 
       - name: Enforce TSF DLL size budget
         shell: pwsh
-        run: ./ci/check-dll-size.ps1
+        run: |
+          ./ci/check-dll-size.ps1
+          ./ci/check-dll-size.ps1 -DllPath target/i686-pc-windows-msvc/release/sakura_tsf.dll
 
       - name: Summarize step timings
         if: always()

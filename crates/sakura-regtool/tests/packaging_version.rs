@@ -118,6 +118,66 @@ fn the_default_payload_directory_carries_the_same_version() {
     );
 }
 
+/// Both Cargo targets emit the same basename. A missing rename overwrites
+/// the native image, and a missing --wow64-dll silently skips 32-bit hosts.
+#[test]
+fn both_text_services_are_verified_and_registered_from_one_generation() {
+    let setup = read("installer/setup.iss");
+    let builder = read("scripts/build-installer.ps1");
+    let registration = setup
+        .split_once("function RegisterActivePayload(): Boolean;")
+        .expect("active payload check")
+        .1
+        .split_once("Exec(RegToolPath(), Parameters")
+        .expect("registration call")
+        .0;
+    let declared = setup
+        .lines()
+        .find(|line| line.starts_with("Filename:") && line.contains("Check: RegisterActivePayload"))
+        .expect("declarative registration");
+    assert_eq!(declared.matches("--wow64-dll").count(), 1);
+    assert!(registration.contains(
+        r#"Parameters := '--register --dll "' + NativeDll + '" --wow64-dll "' + Wow64Dll + '"';"#
+    ));
+    for (target, machine, name, dll, hash) in [
+        (
+            "x86_64",
+            "Amd64",
+            "sakura_tsf.dll",
+            "NativeDll",
+            "NativeTsfSha256",
+        ),
+        (
+            "i686",
+            "I386",
+            "sakura_tsf_x86.dll",
+            "Wow64Dll",
+            "Wow64TsfSha256",
+        ),
+    ] {
+        let source = format!(r"target\{target}-pc-windows-msvc\release\sakura_tsf.dll");
+        let copy = setup
+            .lines()
+            .find(|line| line.starts_with("Source:") && line.contains(&source))
+            .expect("required TSF source");
+        assert!(copy.contains(r#"DestDir: "{#AppVersionedDir}""#));
+        assert!(!copy.contains("skipifsourcedoesntexist"));
+        let dest = copy
+            .split_once("DestName: \"")
+            .and_then(|(_, tail)| tail.split_once('"'))
+            .map_or("sakura_tsf.dll", |(file, _)| file);
+        assert_eq!(dest, name);
+        let installed = format!(r"{{#AppVersionedDir}}\{name}");
+        assert!(declared.contains(&installed));
+        assert!(registration.contains(&format!("{dll} := ExpandConstant('{installed}')")));
+        assert!(registration.contains(&format!("GetSHA256OfFile({dll}), '{{#{hash}}}'")));
+        assert!(builder.contains(&format!(
+            "Get-TsfPayloadRecord '{source}' '{name}' {machine}"
+        )));
+        assert!(builder.contains(&format!("/d{hash}=")));
+    }
+}
+
 /// The regression guard for Issue #50 itself. Both gates are fail-closed, so a
 /// missing `\r?` costs a refused build rather than a mislabelled installer --
 /// but it refuses on a correct tree, which is worse than useless.

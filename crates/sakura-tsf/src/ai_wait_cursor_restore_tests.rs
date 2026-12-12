@@ -145,7 +145,7 @@ fn register_and_create(
     // SAFETY: called on the thread that owns `hwnd`; `rec` outlives the
     // window as described on `recording_proc`.
     unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, rec as isize);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, rec as _);
     }
     (hwnd, instance)
 }

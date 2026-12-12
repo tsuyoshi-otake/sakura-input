@@ -208,6 +208,9 @@ try {
     Invoke-Gate -Name 'workspace tests' -Arguments @('cargo', 'test', '--workspace') -CheckProcesses
     Invoke-Gate -Name 'debug workspace build for watchdog' -Arguments @('cargo', 'build', '--workspace', '--locked')
     Invoke-Gate -Name 'locked release workspace build' -Arguments @('cargo', 'build', '--workspace', '--release', '--locked')
+    Invoke-Gate -Name 'locked WOW64 text service build' -Arguments @(
+        'cargo', 'build', '--locked', '--release', '--target', 'i686-pc-windows-msvc', '-p', 'sakura-tsf', '--lib'
+    )
     Invoke-Gate -Name 'SIMD instruction-set assembly gate' -Arguments @(
         'proxy', 'pwsh', '-NoProfile', '-ExecutionPolicy', 'Bypass',
         '-File', (Join-Path $repository 'ci\check-simd-assembly.ps1')
@@ -253,9 +256,11 @@ try {
         '-File', (Join-Path $PSScriptRoot 'build-installer.ps1')
     ) -CheckProcesses
     Invoke-Assertion -Name 'release TSF DLL size budget' -Check {
-        $dll = [IO.FileInfo]::new((Join-Path $repository 'target\x86_64-pc-windows-msvc\release\sakura_tsf.dll'))
-        if (-not $dll.Exists) { throw 'release TSF DLL is missing' }
-        if ($dll.Length -gt 1MB) { throw "release TSF DLL is $($dll.Length) bytes; 1 MiB maximum" }
+        foreach ($target in 'x86_64-pc-windows-msvc', 'i686-pc-windows-msvc') {
+            $dll = [IO.FileInfo]::new((Join-Path $repository "target\$target\release\sakura_tsf.dll"))
+            if (-not $dll.Exists) { throw "$target release TSF DLL is missing" }
+            if ($dll.Length -gt 1MB) { throw "$target release TSF DLL is $($dll.Length) bytes; 1 MiB maximum" }
+        }
     }
 }
 catch {
