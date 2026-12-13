@@ -130,21 +130,41 @@ impl CandidateProjection {
 
     fn build_internal(
         raw_count: usize,
-        mut render: impl FnMut(usize, &mut FixedStr<MAX_PREEDIT_BYTES>) -> Result<(), Overflow>,
+        render: impl FnMut(usize, &mut FixedStr<MAX_PREEDIT_BYTES>) -> Result<(), Overflow>,
         allow_tail_overflow: bool,
     ) -> Result<Self, ProjectionError> {
         if raw_count > MAX_CANDIDATES {
             return Err(ProjectionError::TooManyCandidates);
         }
+        // A prediction page and most small lists fit in the minimum probe
+        // budget. Avoid clearing a full conversion table on every typed key.
+        if raw_count <= MAX_PROBES / 2 {
+            Self::project(
+                raw_count,
+                render,
+                allow_tail_overflow,
+                &mut [Slot::default(); MAX_PROBES],
+            )
+        } else {
+            Self::project(
+                raw_count,
+                render,
+                allow_tail_overflow,
+                &mut [Slot::default(); TABLE_CAPACITY],
+            )
+        }
+    }
 
+    fn project(
+        raw_count: usize,
+        mut render: impl FnMut(usize, &mut FixedStr<MAX_PREEDIT_BYTES>) -> Result<(), Overflow>,
+        allow_tail_overflow: bool,
+        slots: &mut [Slot],
+    ) -> Result<Self, ProjectionError> {
         let mut projection = Self {
             raw_count,
             ..Self::default()
         };
-        // Deduplication scratch is only needed during construction. Returning
-        // it through every projection consumer multiplied the worker stack
-        // footprint as display capacity grew. The result needs just mappings.
-        let mut slots = [Slot::default(); TABLE_CAPACITY];
 
         for raw_index in 0..raw_count {
             let mut surface = FixedStr::<MAX_PREEDIT_BYTES>::new();
@@ -159,7 +179,7 @@ impl CandidateProjection {
                 return Err(ProjectionError::EmptySurface);
             }
             let hash = stable_hash(surface.as_bytes());
-            let mut slot_index = (hash as usize) % TABLE_CAPACITY;
+            let mut slot_index = (hash as usize) % slots.len();
             let mut mapped = false;
 
             for _ in 0..MAX_PROBES {
@@ -197,7 +217,7 @@ impl CandidateProjection {
                     }
                 }
 
-                slot_index = (slot_index + 1) % TABLE_CAPACITY;
+                slot_index = (slot_index + 1) % slots.len();
             }
 
             if !mapped {

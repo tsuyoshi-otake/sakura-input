@@ -172,6 +172,7 @@ pub struct Dispatcher {
     app_profiles: Arc<[AppProfile]>,
     /// Last process-wide learning epoch observed by this pipe worker.
     observed_learning_generation: u64,
+    observed_clear_epoch: u64,
     /// One cache per connection, boxed so nested dispatcher constructors do
     /// not copy its fixed suggestion buffers through the 160 KiB pipe stack.
     prediction_cache: Box<PredictionCache>,
@@ -256,6 +257,7 @@ impl Dispatcher {
         dispatcher.shift_space_behavior = preferences.shift_space_behavior;
         dispatcher.conversion = Some(conversion);
         dispatcher.observed_learning_generation = learning.generation();
+        dispatcher.observed_clear_epoch = learning.clear_epoch();
         dispatcher.learning = Some(learning);
         dispatcher.neural_reranker_scope = preferences.neural_reranker_scope;
         dispatcher.prediction_enabled = preferences.prediction_enabled;
@@ -382,6 +384,7 @@ impl Dispatcher {
             association_enabled: true,
             app_profiles: Arc::from([]),
             observed_learning_generation: 0,
+            observed_clear_epoch: 0,
             prediction_cache: Box::new(PredictionCache::new()),
             sessions: SessionTable::new(),
             composition_fence: None,
@@ -586,6 +589,7 @@ impl Dispatcher {
             .is_some_and(|current| current != preferences.keymap_preset);
         let prediction_policy_changed = self.prediction_enabled != preferences.prediction_enabled
             || self.suggest_accept != preferences.suggest_accept
+            || self.normalizer != preferences.normalizer
             || self.app_profiles.as_ref() != profiles.as_ref();
         if let Some(current) = self.keymap_preset {
             if current != preferences.keymap_preset {
@@ -645,7 +649,7 @@ impl Dispatcher {
             }
         ) || matches!(request, Request::ProbeKey { .. });
         if !probe {
-            self.invalidate_stale_prediction_cache();
+            self.invalidate_stale_ranking_caches();
         }
         // Stamp the commit origin before the request runs so any commit it
         // produces can name its trigger (Issue #465). Probe requests never
@@ -809,12 +813,17 @@ impl Dispatcher {
             .is_some_and(Session::undo_pending)
     }
 
-    fn invalidate_stale_prediction_cache(&mut self) {
+    fn invalidate_stale_ranking_caches(&mut self) {
         let Some(learning) = self.learning.as_deref() else {
             return;
         };
         let generation = learning.generation();
         if generation != self.observed_learning_generation {
+            let clear_epoch = learning.clear_epoch();
+            if clear_epoch != self.observed_clear_epoch {
+                self.sessions.clear_commit_caches();
+                self.observed_clear_epoch = clear_epoch;
+            }
             self.prediction_cache.clear();
             self.observed_learning_generation = generation;
         }
@@ -896,13 +905,9 @@ impl Dispatcher {
         };
         match learning.clear() {
             Ok(_) => {
-                // Every per-connection suggestion cache can otherwise retain
-                // a result ranked by the just-cleared history. Clearing this
-                // dispatcher's cache makes the administrative request reach
-                // an explicit, observable terminal state for this client;
-                // other workers recompute on their next changed preedit.
-                self.prediction_cache.clear();
-                self.observed_learning_generation = learning.generation();
+                // Other connections observe the same clear before their next
+                // request. Leave in-progress composition and host undo intact.
+                self.invalidate_stale_ranking_caches();
                 Reply::Message(Response::Ok)
             }
             Err(_) => Reply::Message(Response::Error(ErrorCode::Internal)),
@@ -1457,6 +1462,13 @@ impl Dispatcher {
         out: &mut OutputBuf,
         fresh_context: bool,
     ) -> Reply {
+        if self
+            .learning
+            .as_deref()
+            .is_some_and(|learning| learning.clear_epoch() != self.observed_clear_epoch)
+        {
+            probe.clear_commit_cache();
+        }
         let normalizer = probe.normalizer;
         let services = KeyServices {
             table: &self.table,
@@ -1519,7 +1531,12 @@ impl Dispatcher {
             }
             session.disarm_commit_undo();
             let normalizer = session.normalizer;
-            match commit_pending(
+            let cache = PredictionCacheWork::Probe {
+                cache: &self.prediction_cache,
+                stale: false,
+            };
+            match commit_visible(
+                id,
                 session,
                 &self.table,
                 &normalizer,
@@ -1528,6 +1545,7 @@ impl Dispatcher {
                 self.input_history.as_deref(),
                 ExecutionPolicy::Apply,
                 CommitContext::Recover,
+                &cache,
                 &mut self.scratch,
                 out,
             ) {
@@ -1539,10 +1557,7 @@ impl Dispatcher {
                     // `commit_pending` is internally atomic (see its own docs
                     // and `commit_converted_segments`'s): a failing fallible
                     // write inside it leaves every `Session` field untouched.
-                    // `commit()` never reaches `Action::UndoCommit`'s
-                    // undo-pending path (that is a `send_key` action, and
-                    // `commit()` calls `commit_pending` directly), so there is
-                    // no transaction to reconcile here either.
+                    // An undo in progress was rejected before committing.
                     self.prediction_cache.clear_if_session(id);
                     out.clear();
                     Reply::Message(Response::Error(ErrorCode::TooLarge))
@@ -1764,10 +1779,11 @@ impl Dispatcher {
                 learning.discard_staged(session.process_unique_id());
             }
         }
-        // The undo preview may have invalidated or filled a prediction entry;
-        // every terminal outcome starts the cache from the reconciled session
-        // state, including a rejection that restored the committed document.
-        self.prediction_cache.clear_if_session(id);
+        // Applied keeps exactly the composition and rows already delivered to
+        // the host. The other outcomes retire that preview and its candidates.
+        if outcome != UndoCommitOutcome::Applied {
+            self.prediction_cache.clear_if_session(id);
+        }
         Reply::Message(Response::Ok)
     }
 }
@@ -2001,6 +2017,26 @@ impl PredictionCacheWork<'_> {
 }
 
 impl PredictionCache {
+    /// Project once, before the cache becomes visible to navigation, click,
+    /// digit, history deletion and commit. All of them then share one order.
+    fn project_rows(&mut self, normalizer: &Normalizer, mode: Mode) -> bool {
+        let candidates = self.result.candidates();
+        let Ok(projection) =
+            CandidateProjection::build_prefix(candidates.len(), |index, surface| {
+                normalizer.normalize_into(candidates[index].surface(), mode, surface)
+            })
+        else {
+            return false;
+        };
+        self.result.retain_indices(|raw| {
+            projection
+                .visible_index(raw)
+                .and_then(|i| projection.raw_index(i))
+                == Some(raw)
+        });
+        !self.result.is_empty()
+    }
+
     fn new() -> Self {
         Self {
             attempted: false,
@@ -2046,6 +2082,16 @@ impl PredictionCache {
     }
 }
 
+fn repair_suppressed(session: &Session, learning: Option<&LearningService>) -> bool {
+    if scope_is_sensitive(session.scope) || !session.scope_classified() {
+        return true;
+    }
+    if session.converting {
+        return session.conversion_repair_suppressed;
+    }
+    learning.is_some_and(|service| service.is_repair_suppressed(session.preedit.as_str()))
+}
+
 fn conversion_options(
     session: &Session,
     initial_right_id: u16,
@@ -2063,10 +2109,7 @@ fn conversion_options(
         // profile's notation style reaches the converter the same way its
         // width policy already reaches the choke point (Issue #99).
         punctuation: session.normalizer.punctuation,
-        skip_input_repair: scope_is_sensitive(session.scope)
-            || !session.scope_classified
-            || learning
-                .is_some_and(|service| service.is_repair_suppressed(session.preedit.as_str())),
+        skip_input_repair: repair_suppressed(session, learning),
         ..ConversionOptions::default()
     };
     // The recent IT ratio strengthens the shipped prior gradually and with a
@@ -2262,7 +2305,7 @@ fn session_conversion_input<'a>(
         && !session.shifted_ascii
         && session.input_method == InputMethod::Romaji
         && session.literal_policy() == LiteralPolicy::ExactOnly
-        && session.raw_provenance() == RawProvenanceState::AppendOnly
+        && session.has_raw_literal()
         && lookup_reading == session.preedit.as_str()
         && !raw.is_empty()
         && raw.is_ascii())
@@ -3479,11 +3522,22 @@ fn raw_chars_for_emitted(table: &Table, raw: &str, expected: &str, target: usize
         }
         if sink.mismatch {
             if last_reset == Some(safe_index) {
-                // Already retried from this exact checkpoint once with no
-                // verified progress in between; a deterministic replay from
-                // the same fresh state over the same raw characters would
-                // only repeat the same outcome, so stop instead of looping.
-                return index + 1;
+                // A splice after ん or っ can take away the lookahead that
+                // originally resolved it. Advance only if the table can
+                // still prove this one-key prefix against the live reading.
+                let mut prefix = MatchSink {
+                    expected,
+                    matched: safe_matched,
+                    mismatch: false,
+                };
+                if !interrupted_prefix(table, raw_bytes[safe_index], &mut prefix) {
+                    return index + 1;
+                }
+                safe_index += 1;
+                safe_matched = prefix.matched;
+                if safe_matched >= target {
+                    return safe_index;
+                }
             }
             last_reset = Some(safe_index);
             state = Input::new();
@@ -3494,7 +3548,17 @@ fn raw_chars_for_emitted(table: &Table, raw: &str, expected: &str, target: usize
         let progressed = sink.matched > matched;
         matched = sink.matched;
         if matched >= target {
-            return index + 1;
+            // The j in kan|ji made ん unambiguous but is still waiting for i.
+            // A carried t in kat|ta belongs to the following kana only once
+            // that kana actually used it. A live or discarded carry still
+            // belongs to っ (#16), even before text inserted at a moved caret.
+            let consumed = (index + 1).saturating_sub(state.pending().len());
+            if state.carry_overlap() == 0
+                || resolves_next(table, state.clone(), &raw_bytes[index + 1..], sink)
+            {
+                return consumed;
+            }
+            return consumed + state.carry_overlap();
         }
         index += 1;
         if progressed {
@@ -3503,6 +3567,44 @@ fn raw_chars_for_emitted(table: &Table, raw: &str, expected: &str, target: usize
         }
     }
     raw_bytes.len()
+}
+
+/// Only a replay interrupted by an edit needs this fallback. The original
+/// consonant can stand alone if it finalizes directly (ん), or if doubling
+/// it emits the expected unit and returns the second key as a carry (っ).
+fn interrupted_prefix(table: &Table, byte: u8, sink: &mut MatchSink<'_>) -> bool {
+    let mut state = Input::new();
+    let before = sink.matched;
+    let ch = char::from(byte);
+    if table.feed(&mut state, ch, sink).is_err() || sink.mismatch || sink.matched != before {
+        return false;
+    }
+    let mut flushed = state.clone();
+    if table.flush(&mut flushed, sink).is_ok() && !sink.mismatch && sink.matched > before {
+        return true;
+    }
+    sink.matched = before;
+    sink.mismatch = false;
+    table.feed(&mut state, ch, sink).is_ok()
+        && state.carry_overlap() == 1
+        && !sink.mismatch
+        && sink.matched > before
+}
+
+/// A pending prefix can only extend until the table emits its next unit.
+/// Compare that unit with the live preedit to distinguish kat|ta from a
+/// backspaced carry followed by independently typed text such as tt|sakura.
+fn resolves_next(table: &Table, mut state: Input, suffix: &[u8], mut sink: MatchSink<'_>) -> bool {
+    let before = sink.matched;
+    for &byte in suffix {
+        if table.feed(&mut state, char::from(byte), &mut sink).is_err() || sink.mismatch {
+            return false;
+        }
+        if sink.matched > before {
+            return true;
+        }
+    }
+    false
 }
 
 /// Compares each character [`Table::feed`] emits, live, against `expected`
@@ -3618,8 +3720,27 @@ fn remove_raw_range<const N: usize>(buf: &mut FixedStr<N>, range: core::ops::Ran
 fn raw_byte_offset_for_preedit_cursor(table: &Table, session: &Session) -> usize {
     let cursor = usize::from(session.cursor);
     let raw = session.raw_input.as_str();
-    let raw_chars = raw_chars_for_emitted(table, raw, session.preedit.as_str(), cursor);
-    session.raw_input.byte_index(raw_chars).unwrap_or(raw.len())
+    let expected = session.preedit.as_str();
+    let boundary = raw_chars_for_emitted(table, raw, expected, cursor);
+    // A newly inserted pending n in kan|ji can temporarily make the replay
+    // look like kann|ji. Preserve the independent n for the next keystroke
+    // when the resolved suffix starts immediately after it.
+    let pending = session.romaji.pending();
+    if !pending.is_empty() && session.romaji.carry_overlap() == 0 {
+        if let Some(start) = boundary.checked_sub(pending.len()) {
+            let sink = MatchSink {
+                expected,
+                matched: cursor,
+                mismatch: false,
+            };
+            if raw.as_bytes()[start..boundary].eq_ignore_ascii_case(pending.as_bytes())
+                && resolves_next(table, Input::new(), &raw.as_bytes()[boundary..], sink)
+            {
+                return start;
+            }
+        }
+    }
+    boundary
 }
 
 /// The byte range in `raw_input` that is the currently pending romaji's own
@@ -3735,27 +3856,86 @@ fn raw_range_for_next_emitted(table: &Table, session: &Session) -> Option<core::
     Some(boundary..end)
 }
 
-/// The slice of `raw_input` that produced `preedit[range]` -- a single
-/// segment's reading -- for handing to a segment's own
-/// `SegmentTransform::FullAlnum`/`HalfAlnum` render/commit instead of the
-/// whole composition's keystrokes (#16 finding D). Degenerates to the whole
-/// of `raw_input` when `range` spans all of `preedit`, which is the common
-/// single-segment F6-F10 case (`apply_transform`), so that path is
-/// unaffected.
-fn segment_raw_text<'a>(
-    table: &Table,
-    preedit: &str,
-    raw_input: &'a str,
-    range: core::ops::Range<usize>,
-) -> &'a str {
-    let start_chars = preedit.get(..range.start).map_or(0, |s| s.chars().count());
-    let end_chars = preedit
-        .get(..range.end)
-        .map_or(start_chars, |s| s.chars().count());
-    let raw_start = raw_chars_for_emitted(table, raw_input, preedit, start_chars);
-    let raw_end = raw_chars_for_emitted(table, raw_input, preedit, end_chars).max(raw_start);
-    // ASCII-only, so these character offsets are also valid byte offsets.
-    raw_input.get(raw_start..raw_end).unwrap_or("")
+/// Physical keys for F9/F10 (#16, #514). At most one replay per render or
+/// commit. A boundary inside one emission (き|ょ from kyo) stays unmapped.
+#[derive(Default)]
+struct SegmentKeys {
+    boundaries: Option<[Option<usize>; MAX_SEGMENTS + 1]>,
+}
+
+impl SegmentKeys {
+    fn get<'a>(
+        &mut self,
+        table: &Table,
+        session: &'a Session,
+        index: usize,
+        transform: SegmentTransform,
+    ) -> Option<&'a str> {
+        if !matches!(
+            transform,
+            SegmentTransform::FullAlnum | SegmentTransform::HalfAlnum
+        ) {
+            return Some("");
+        }
+        let raw = session.raw_input.as_str();
+        if raw.is_empty() {
+            return None;
+        }
+        // F9/F10 invoked from composition creates one whole-reading segment.
+        if !session.converting || session.segment_count() == 1 {
+            return Some(raw);
+        }
+        if self.boundaries.is_none() {
+            self.boundaries = Some(Self::replay(table, session)?);
+        }
+        let boundaries = self.boundaries.as_ref()?;
+        let start = (*boundaries.get(index)?)?;
+        let end = (*boundaries.get(index + 1)?)?;
+        raw.get(start..end).filter(|keys| !keys.is_empty())
+    }
+
+    fn replay(table: &Table, session: &Session) -> Option<[Option<usize>; MAX_SEGMENTS + 1]> {
+        let raw = session.raw_input.as_str().as_bytes();
+        let reading = session.preedit.as_str();
+        let mut boundaries = [None; MAX_SEGMENTS + 1];
+        boundaries[0] = Some(0);
+        // Shift-English dictionary lookup may fold the ASCII word to lowercase.
+        if session.shifted_ascii && reading.as_bytes().eq_ignore_ascii_case(raw) {
+            for index in 0..session.segment_count() {
+                boundaries[index + 1] = Some(session.segment_range(index)?.end);
+            }
+            return Some(boundaries);
+        }
+        let mut segment = 0;
+        let mut state = Input::new();
+        let mut replay = FixedStr::<MAX_PREEDIT_BYTES>::new();
+        for i in 0..=raw.len() {
+            match raw.get(i) {
+                None => table.flush(&mut state, &mut replay).ok()?,
+                Some(b'.')
+                    if i > 0
+                        && raw[i - 1].is_ascii_digit()
+                        && state.is_empty()
+                        && reading.as_bytes().get(replay.len()) == Some(&b'.') =>
+                {
+                    replay.push('.').ok()?
+                }
+                Some(&byte) => table.feed(&mut state, char::from(byte), &mut replay).ok()?,
+            }
+            while let Some(range) = session.segment_range(segment) {
+                if range.end > replay.len() {
+                    break;
+                }
+                segment += 1;
+                if range.end == replay.len() {
+                    // The j that disambiguates ん in kan|ji is still pending.
+                    // Likewise the carried t in kat|ta belongs to the next kana.
+                    boundaries[segment] = (i + 1).min(raw.len()).checked_sub(state.pending().len());
+                }
+            }
+        }
+        (replay.as_str() == reading).then_some(boundaries)
+    }
 }
 
 fn feed_character(
@@ -3826,7 +4006,12 @@ fn feed_character(
     }
 
     let mut raw_input = session.raw_input.clone();
-    if character.is_ascii() {
+    // An empty key buffer with an existing reading means that its spelling
+    // is unknown (reconversion or completion). Keep it unknown through edits
+    // so F9/F10 can never replace the whole reading with just a typed suffix.
+    if !character.is_ascii() {
+        raw_input.clear();
+    } else if fresh_composition || !raw_input.is_empty() {
         // `raw_input` must stay caret-ordered, not append-only: the new
         // keystroke lands right after whatever romaji is already pending,
         // which itself sits right after the raw source of `preedit[..cursor]`
@@ -3978,15 +4163,22 @@ fn flush_pending(
         session.romaji = romaji;
         return Ok(());
     }
-    let mut preedit = session.preedit.clone();
-    let cursor = usize::from(session.cursor);
-    let at = preedit.byte_index(cursor).unwrap_or(preedit.len());
-    preedit.insert_str(at, scratch.as_str())?;
+    if session.shifted_ascii {
+        // resync_shifted_ascii_from_raw replays the whole English buffer.
+        // Its pending suffix belongs at the end of the reading, regardless
+        // of the raw caret. Resolving it must not move that caret (#513).
+        session.preedit.push_str(scratch.as_str())?;
+    } else {
+        let at = session
+            .preedit
+            .byte_index(usize::from(session.cursor))
+            .unwrap_or(session.preedit.len());
+        session.preedit.insert_str(at, scratch.as_str())?;
+        session.cursor = session
+            .cursor
+            .saturating_add(u16::try_from(scratch.as_str().chars().count()).unwrap_or(u16::MAX));
+    }
     session.romaji = romaji;
-    session.preedit = preedit;
-    session.cursor = session
-        .cursor
-        .saturating_add(u16::try_from(scratch.as_str().chars().count()).unwrap_or(u16::MAX));
     session.invalidate_prediction();
     Ok(())
 }
@@ -4013,8 +4205,8 @@ fn apply_action(
     if let Some(offset) = action.candidate_offset() {
         return if session.converting {
             if !session.conversion_focused() && key.ch.is_some_and(|ch| ch.is_ascii_digit()) {
-                // A compact conversion list is visible, but it has not yet
-                // claimed the keyboard. Keep the first 1-9 keystroke as
+                // A compact list or a transform with no rows cannot own
+                // the keyboard. Keep the first 1-9 keystroke as
                 // literal input: accept the current conversion and feed the
                 // same digit into the next composition, exactly like an
                 // unbound character arriving while conversion is active.
@@ -4048,6 +4240,27 @@ fn apply_action(
             )
         };
     }
+    let mut switch_mode = |session: &mut Session, mode: Mode| -> Result<(), Overflow> {
+        commit_visible(
+            session_id,
+            session,
+            services.table,
+            services.normalizer,
+            services.conversion,
+            services.learning,
+            services.input_history,
+            policy,
+            CommitContext::Retire,
+            prediction_cache,
+            scratch,
+            out,
+        )?;
+        session.disarm_commit_undo();
+        session.reset_carryover();
+        session.mode = mode;
+        out.mode = Some(mode);
+        Ok(())
+    };
     match action {
         Action::ImeToggle => {
             let mode = if session.mode == Mode::Direct {
@@ -4055,33 +4268,33 @@ fn apply_action(
             } else {
                 Mode::Direct
             };
-            switch_mode(session, services, policy, scratch, mode, out)?;
+            switch_mode(session, mode)?;
         }
-        Action::ImeOn => switch_mode(session, services, policy, scratch, Mode::Hiragana, out)?,
-        Action::ImeOff => switch_mode(session, services, policy, scratch, Mode::Direct, out)?,
+        Action::ImeOn => switch_mode(session, Mode::Hiragana)?,
+        Action::ImeOff => switch_mode(session, Mode::Direct)?,
         Action::ModeHiragana => {
-            switch_mode(session, services, policy, scratch, Mode::Hiragana, out)?;
+            switch_mode(session, Mode::Hiragana)?;
         }
         Action::ModeKatakana => {
-            switch_mode(session, services, policy, scratch, Mode::Katakana, out)?;
+            switch_mode(session, Mode::Katakana)?;
         }
         Action::ModeHalfKatakana => {
-            switch_mode(session, services, policy, scratch, Mode::HalfKatakana, out)?;
+            switch_mode(session, Mode::HalfKatakana)?;
         }
         Action::ModeFullAlnum => {
-            switch_mode(session, services, policy, scratch, Mode::FullAlnum, out)?;
+            switch_mode(session, Mode::FullAlnum)?;
         }
         Action::ModeHalfAlnum => {
-            switch_mode(session, services, policy, scratch, Mode::HalfAlnum, out)?;
+            switch_mode(session, Mode::HalfAlnum)?;
         }
-        Action::ModeDirect => switch_mode(session, services, policy, scratch, Mode::Direct, out)?,
+        Action::ModeDirect => switch_mode(session, Mode::Direct)?,
         Action::ModeKanaToggle => {
             let next = if session.mode == Mode::Hiragana {
                 Mode::Katakana
             } else {
                 Mode::Hiragana
             };
-            switch_mode(session, services, policy, scratch, next, out)?;
+            switch_mode(session, next)?;
         }
         Action::ModeKanaCycle => {
             if session.is_composing() {
@@ -4106,7 +4319,7 @@ fn apply_action(
                         _ => SegmentTransform::Katakana,
                     }
                 };
-                apply_transform(session, services.table, scratch, transform, out)?;
+                apply_transform(session, services, scratch, transform, out)?;
             } else {
                 // With no input, NonConvert is the persistent input-mode
                 // cycle users expect from a Japanese keyboard.
@@ -4116,7 +4329,7 @@ fn apply_action(
                     Mode::HalfKatakana => Mode::Hiragana,
                     _ => Mode::Hiragana,
                 };
-                switch_mode(session, services, policy, scratch, next, out)?;
+                switch_mode(session, next)?;
             }
         }
         Action::ModeAlnumToggle => {
@@ -4124,7 +4337,7 @@ fn apply_action(
                 Mode::HalfAlnum | Mode::FullAlnum => Mode::Hiragana,
                 _ => Mode::HalfAlnum,
             };
-            switch_mode(session, services, policy, scratch, next, out)?;
+            switch_mode(session, next)?;
         }
         Action::ModeAlnumWidthToggle => {
             let next = match session.mode {
@@ -4132,34 +4345,22 @@ fn apply_action(
                 Mode::FullAlnum => Mode::HalfAlnum,
                 _ => Mode::HalfAlnum,
             };
-            switch_mode(session, services, policy, scratch, next, out)?;
+            switch_mode(session, next)?;
         }
-        Action::Commit => {
-            if !commit_selected_suggestion(
-                session_id,
-                session,
-                services.normalizer,
-                services.learning,
-                services.input_history,
-                policy,
-                prediction_cache,
-                scratch,
-                out,
-            )? {
-                commit_pending(
-                    session,
-                    services.table,
-                    services.normalizer,
-                    services.conversion,
-                    services.learning,
-                    services.input_history,
-                    policy,
-                    CommitContext::Recover,
-                    scratch,
-                    out,
-                )?;
-            }
-        }
+        Action::Commit => commit_visible(
+            session_id,
+            session,
+            services.table,
+            services.normalizer,
+            services.conversion,
+            services.learning,
+            services.input_history,
+            policy,
+            CommitContext::Recover,
+            prediction_cache,
+            scratch,
+            out,
+        )?,
         Action::CommitFirst => {
             if !commit_suggestion_at(
                 session_id,
@@ -4265,28 +4466,9 @@ fn apply_action(
                 out.beep = true;
             }
         }
-        Action::CandidatePageDown => {
+        Action::CandidatePageDown | Action::CandidatePageUp => {
             if session.expand_conversion() {
-                let index = session.focused_segment();
-                session.clear_segment_transform(index);
-                session.clear_selected_raw_repair();
-                let next = session
-                    .segment_selection(index)
-                    .saturating_add(CANDIDATE_PAGE_SIZE as i16);
-                session.set_segment_selection(index, next);
-            } else {
-                out.beep = true;
-            }
-        }
-        Action::CandidatePageUp => {
-            if session.expand_conversion() {
-                let index = session.focused_segment();
-                session.clear_segment_transform(index);
-                session.clear_selected_raw_repair();
-                let next = session
-                    .segment_selection(index)
-                    .saturating_sub(CANDIDATE_PAGE_SIZE as i16);
-                session.set_segment_selection(index, next);
+                session.page_conversion(action == Action::CandidatePageDown);
             } else {
                 out.beep = true;
             }
@@ -4328,46 +4510,23 @@ fn apply_action(
                 out.beep = true;
             }
         }
-        Action::SegmentPrev => {
-            session.suppress_raw_provenance();
-            session.focus_previous_segment();
-        }
-        Action::SegmentNext => {
-            session.suppress_raw_provenance();
-            session.focus_next_segment();
-        }
-        Action::SegmentHome => {
-            session.suppress_raw_provenance();
-            session.focus_first_segment();
-        }
-        Action::SegmentEnd => {
-            session.suppress_raw_provenance();
-            session.focus_last_segment();
-        }
-        Action::SegmentShrink => {
-            session.suppress_raw_provenance();
-            if !session.resize_focused_segment(false) {
+        Action::SegmentPrev => session.focus_previous_segment(),
+        Action::SegmentNext => session.focus_next_segment(),
+        Action::SegmentHome => session.focus_first_segment(),
+        Action::SegmentEnd => session.focus_last_segment(),
+        Action::SegmentShrink | Action::SegmentGrow => {
+            if !session.resize_focused_segment(action == Action::SegmentGrow) {
                 out.beep = true;
-            } else if session.host_policy().allows_persistence() {
+            } else if policy.allows_persistence()
+                && session.host_policy().allows_persistence()
+                && session.scope_classified()
+                && session.scope() == InputScope::Normal
+            {
+                // A probe edits a cloned Session but shares the learning
+                // service. Only a permitted live edit owns a durable write.
                 if let Some(learning) = services.learning {
                     learning.suppress_repair_reading(session.preedit.as_str());
                 }
-            } else {
-                // Segment editing remains local, but its repair-suppression
-                // write is explicitly rejected for renderer-owned Pad text.
-            }
-        }
-        Action::SegmentGrow => {
-            session.suppress_raw_provenance();
-            if !session.resize_focused_segment(true) {
-                out.beep = true;
-            } else if session.host_policy().allows_persistence() {
-                if let Some(learning) = services.learning {
-                    learning.suppress_repair_reading(session.preedit.as_str());
-                }
-            } else {
-                // See SegmentShrink: local segmentation is retained while the
-                // durable learning sink has an explicit rejected outcome.
             }
         }
         Action::CaretLeft => move_caret(session, services.table, scratch, CaretMove::Left)?,
@@ -4376,41 +4535,25 @@ fn apply_action(
         Action::CaretEnd => move_caret(session, services.table, scratch, CaretMove::End)?,
         Action::DeleteBack => apply_backspace(session, services.table, scratch)?,
         Action::DeleteForward => apply_delete_forward(session, services.table, scratch)?,
-        Action::TransformHiragana => apply_transform(
-            session,
-            services.table,
-            scratch,
-            SegmentTransform::Hiragana,
-            out,
-        )?,
-        Action::TransformKatakana => apply_transform(
-            session,
-            services.table,
-            scratch,
-            SegmentTransform::Katakana,
-            out,
-        )?,
+        Action::TransformHiragana => {
+            apply_transform(session, services, scratch, SegmentTransform::Hiragana, out)?
+        }
+        Action::TransformKatakana => {
+            apply_transform(session, services, scratch, SegmentTransform::Katakana, out)?
+        }
         Action::TransformHalfKatakana => apply_transform(
             session,
-            services.table,
+            services,
             scratch,
             SegmentTransform::HalfKatakana,
             out,
         )?,
-        Action::TransformFullAlnum => apply_transform(
-            session,
-            services.table,
-            scratch,
-            SegmentTransform::FullAlnum,
-            out,
-        )?,
-        Action::TransformHalfAlnum => apply_transform(
-            session,
-            services.table,
-            scratch,
-            SegmentTransform::HalfAlnum,
-            out,
-        )?,
+        Action::TransformFullAlnum => {
+            apply_transform(session, services, scratch, SegmentTransform::FullAlnum, out)?
+        }
+        Action::TransformHalfAlnum => {
+            apply_transform(session, services, scratch, SegmentTransform::HalfAlnum, out)?
+        }
         Action::UndoCommit => match session.undo_commit() {
             Some(surface) => {
                 if out.set_delete_before(surface.as_str()).is_err() {
@@ -5236,6 +5379,7 @@ fn commit_converted_segments(
     let mut raw_repair_committed = false;
     let mut next_cross_commit_bridge = None;
     let selected_raw_repair_at_start = session.has_selected_raw_repair();
+    let mut keys = SegmentKeys::default();
     for index in 0..count {
         let Some(range) = session.segment_range(index) else {
             scratch.clear();
@@ -5243,16 +5387,8 @@ fn commit_converted_segments(
         };
         let reading = &session.preedit.as_str()[range.clone()];
         let segment_output_start = scratch.len();
-        // Each segment commits only its own share of `raw_input`, not the
-        // whole composition's keystrokes -- see the identical note in
-        // `render_converted_segments` (#16 finding D).
-        let raw_segment = segment_raw_text(
-            table,
-            session.preedit.as_str(),
-            session.raw_input.as_str(),
-            range.clone(),
-        );
         let (transform, cycle) = session.segment_transform(index);
+        let raw_segment = keys.get(table, session, index, transform).ok_or(Overflow)?;
 
         if transform != SegmentTransform::None {
             let transform_reading = if matches!(
@@ -5492,6 +5628,8 @@ fn begin_conversion(
     // only for a proven append-only Romaji snapshot; pending prefixes are
     // intentionally left without a plan rather than guessed around.
     let raw_repair_plans = build_local_completion_plans(session, table);
+    let pending = (session.has_raw_literal() && !session.romaji.is_empty())
+        .then(|| (session.cursor, session.romaji.clone()));
     flush_pending(session, table, scratch)?;
     if session.preedit.is_empty() {
         out.beep = true;
@@ -5505,7 +5643,7 @@ fn begin_conversion(
     // Capture the exact source before the optional Shift-Latin preparation
     // lowercases the visible reading. All later render/commit paths reuse this
     // admission decision and surface snapshot.
-    session.stage_conversion_input(input_class, literal_policy);
+    session.stage_conversion_input(input_class, literal_policy, pending);
     let skip_dictionary_lookup = session.shifted_ascii && trigger.is_space;
     let shifted_ascii_dictionary_hit = if skip_dictionary_lookup {
         false
@@ -5535,13 +5673,13 @@ fn begin_conversion(
         }
         ShiftAsciiConvertDecision::Convert => {}
     }
-    session.begin_conversion();
+    let initial_context = session.carry_right_id();
+    let options = conversion_options(session, initial_context, learning);
+    session.begin_conversion(options.skip_input_repair);
     session.selected_candidate = initial_selection;
     let mut segments: FixedVec<ConversionSegment, MAX_SEGMENTS> = FixedVec::new();
     let mut selected_surface = FixedStr::<MAX_PREEDIT_BYTES>::new();
     let cached = session.cached_surface_fingerprint(session.preedit.as_str());
-    let initial_context = session.carry_right_id();
-    let options = conversion_options(session, initial_context, learning);
     let mut chosen_selection = initial_selection;
     let mut invalid_mapping = false;
     // Set when R1 (#481) chose the selection: `scratch` then holds the
@@ -6035,11 +6173,25 @@ fn build_reconversion(
 /// editing operations and must remain usable during dictionary reload/failure.
 fn apply_transform(
     session: &mut Session,
-    table: &Table,
+    services: &KeyServices<'_>,
     scratch: &mut FixedStr<MAX_PREEDIT_BYTES>,
     transform: SegmentTransform,
     out: &mut OutputBuf,
 ) -> Result<(), Overflow> {
+    // Refuse before discarding a selected candidate, repair or pending input.
+    // Direct kana and reconversion have no physical romaji to transform.
+    if SegmentKeys::default()
+        .get(
+            services.table,
+            session,
+            session.focused_segment(),
+            transform,
+        )
+        .is_none()
+    {
+        out.beep = true;
+        return Ok(());
+    }
     let keep_selected_repair = matches!(
         transform,
         SegmentTransform::Hiragana | SegmentTransform::Katakana | SegmentTransform::HalfKatakana
@@ -6050,7 +6202,7 @@ fn apply_transform(
         session.suppress_raw_provenance();
     }
     if !session.converting {
-        flush_pending(session, table, scratch)?;
+        flush_pending(session, services.table, scratch)?;
         if session.preedit.is_empty() {
             out.beep = true;
             return Ok(());
@@ -6067,9 +6219,31 @@ fn apply_transform(
             out.beep = true;
             return Ok(());
         }
-        session.begin_conversion();
+        session.begin_conversion(repair_suppressed(session, services.learning));
     }
     session.apply_segment_transform(transform);
+    Ok(())
+}
+
+/// Rebuild the reading from the entire edited English word. Pending romaji
+/// is a suffix of that word, independent of the visible insertion point.
+fn resync_shifted_ascii_from_raw(
+    session: &mut Session,
+    table: &Table,
+    scratch: &mut FixedStr<MAX_PREEDIT_BYTES>,
+) -> Result<(), Overflow> {
+    let raw_cursor = session.cursor;
+    let mut romaji = Input::new();
+    let mut preedit = FixedStr::<MAX_PREEDIT_BYTES>::new();
+    for character in session.raw_input.as_str().chars() {
+        scratch.clear();
+        table.feed(&mut romaji, character, scratch)?;
+        preedit.push_str(scratch.as_str())?;
+    }
+    session.romaji = romaji;
+    session.preedit = preedit;
+    session.cursor = raw_cursor.min(session.composition_end_cursor());
+    session.invalidate_prediction();
     Ok(())
 }
 
@@ -6086,27 +6260,6 @@ fn apply_transform(
 /// tracks underneath it (see `render_preedit`, `commit_pending`), so there
 /// one Backspace undoes exactly one typed letter -- the unit the user is
 /// looking at -- matching the historical behaviour this mode already had.
-fn resync_shifted_ascii_from_raw(
-    session: &mut Session,
-    table: &Table,
-    scratch: &mut FixedStr<MAX_PREEDIT_BYTES>,
-) -> Result<(), Overflow> {
-    let raw_cursor = session.cursor;
-    let mut romaji = Input::new();
-    let mut preedit = FixedStr::<MAX_PREEDIT_BYTES>::new();
-    for character in session.raw_input.as_str().chars() {
-        scratch.clear();
-        table.feed(&mut romaji, character, scratch)?;
-        preedit.push_str(scratch.as_str())?;
-    }
-    session.romaji = romaji;
-    session.preedit = preedit;
-    session.cursor = raw_cursor
-        .min(u16::try_from(session.raw_input.as_str().chars().count()).unwrap_or(u16::MAX));
-    session.invalidate_prediction();
-    Ok(())
-}
-
 fn apply_backspace(
     session: &mut Session,
     table: &Table,
@@ -6227,19 +6380,10 @@ fn move_caret(
     movement: CaretMove,
 ) -> Result<(), Overflow> {
     session.suppress_raw_provenance();
-    if session.shifted_ascii {
-        let end = u16::try_from(session.raw_input.as_str().chars().count()).unwrap_or(u16::MAX);
-        session.cursor = match movement {
-            CaretMove::Left => session.cursor.saturating_sub(1),
-            CaretMove::Right => session.cursor.saturating_add(1).min(end),
-            CaretMove::Home => 0,
-            CaretMove::End => end,
-        };
-        session.hide_suggestions();
-        return Ok(());
+    if !session.shifted_ascii {
+        flush_pending(session, table, scratch)?;
     }
-    flush_pending(session, table, scratch)?;
-    let end = u16::try_from(session.preedit.as_str().chars().count()).unwrap_or(u16::MAX);
+    let end = session.composition_end_cursor();
     session.cursor = match movement {
         CaretMove::Left => session.cursor.saturating_sub(1),
         CaretMove::Right => session.cursor.saturating_add(1).min(end),
@@ -6278,23 +6422,11 @@ fn commit_pending(
     if !session.converting && session.shifted_ascii && !session.raw_input.is_empty() {
         let surface = session.raw_input.clone();
         out.set_commit(surface.as_str())?;
-        // The recorded reading must match the unshifted path, which flushes
-        // pending romaji before recording. `table.flush` mutates the input it
-        // is given, so run it on a local clone; flushed romaji that maps to
-        // nothing passes through unchanged, so a trailing half-typed `t`
-        // still lands in the reading. If the flush or the append overflows,
-        // the commit already stands -- the record is skipped, the same
-        // priority the rest of this function gives the commit text, while the
-        // staged record and correction trail are settled like a non-learnable
-        // commit would settle them.
-        let mut romaji = session.romaji.clone();
-        scratch.clear();
-        let mut reading = session.preedit.clone();
-        if table
-            .flush(&mut romaji, scratch)
-            .and_then(|()| reading.push_str(scratch.as_str()))
-            .is_ok()
-        {
+        // Undo snapshots the session itself. Finalize its reading once so
+        // undo, learning and history all include any trailing consonant.
+        // If the reading overflows, the English commit still stands (#456).
+        if flush_pending(session, table, scratch).is_ok() {
+            let reading = session.preedit.clone();
             record_learning(
                 session,
                 learning,
@@ -6373,34 +6505,6 @@ fn commit_pending(
         }
     }
     session.reset();
-    Ok(())
-}
-
-/// Commits any pending composition, then switches to `mode`.
-fn switch_mode(
-    session: &mut Session,
-    services: &KeyServices<'_>,
-    policy: ExecutionPolicy,
-    scratch: &mut FixedStr<MAX_PREEDIT_BYTES>,
-    mode: Mode,
-    out: &mut OutputBuf,
-) -> Result<(), Overflow> {
-    commit_pending(
-        session,
-        services.table,
-        services.normalizer,
-        services.conversion,
-        services.learning,
-        services.input_history,
-        policy,
-        CommitContext::Retire,
-        scratch,
-        out,
-    )?;
-    session.disarm_commit_undo();
-    session.reset_carryover();
-    session.mode = mode;
-    out.mode = Some(mode);
     Ok(())
 }
 
@@ -6512,7 +6616,8 @@ fn refresh_prediction(
     let available = cache.has_result
         && cache.result.session() == session_id
         && cache.result.generation() == generation
-        && !cache.result.is_empty();
+        && !cache.result.is_empty()
+        && cache.project_rows(services.normalizer, session.mode);
     if !available {
         cache.has_result = false;
     }
@@ -6546,48 +6651,75 @@ fn focus_prediction_candidate(
     direction: i16,
 ) -> bool {
     if direction >= 0 && !session.suggestion_focused {
-        let first_distinct = candidates
-            .iter()
-            .position(|candidate| candidate.surface() != session.preedit.as_str())
-            .unwrap_or(0);
-        session.focus_suggestion_at(first_distinct, candidates.len())
+        // Rows are already distinct after normalization. Only the first can
+        // need skipping, and equality is against the visible composition.
+        let mut reading = FixedStr::<MAX_PREEDIT_BYTES>::new();
+        let mut top = FixedStr::<MAX_PREEDIT_BYTES>::new();
+        let skip = candidates.len() > 1
+            && session
+                .normalizer
+                .normalize_into(session.preedit.as_str(), session.mode, &mut reading)
+                .is_ok()
+            && reading.push_str(session.romaji.pending()).is_ok()
+            && session
+                .normalizer
+                .normalize_into(candidates[0].surface(), session.mode, &mut top)
+                .is_ok()
+            && reading.as_str() == top.as_str();
+        session.focus_suggestion_at(usize::from(skip), candidates.len())
     } else {
         session.focus_suggestion(direction, candidates.len())
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn commit_selected_suggestion(
+fn commit_visible(
     session_id: SessionId,
     session: &mut Session,
+    table: &Table,
     normalizer: &Normalizer,
+    conversion: Option<&ConversionService>,
     learning: Option<&LearningService>,
     input_history: Option<&InputHistoryService>,
     policy: ExecutionPolicy,
+    context: CommitContext,
     cache: &PredictionCacheWork<'_>,
     scratch: &mut FixedStr<MAX_PREEDIT_BYTES>,
     out: &mut OutputBuf,
-) -> Result<bool, Overflow> {
-    if !session.suggestion_focused {
-        return Ok(false);
+) -> Result<(), Overflow> {
+    // Enter, explicit host commit and mode changes finalize the same surface.
+    // Never trust a stale projection after a cache or generation change.
+    if session.suggestion_focused {
+        if let Some(index) = cache
+            .candidates(session_id, session.prediction_generation)
+            .and_then(|rows| session.selected_suggestion(rows.len()))
+        {
+            if commit_suggestion_at(
+                session_id,
+                session,
+                index,
+                normalizer,
+                learning,
+                input_history,
+                policy,
+                cache,
+                scratch,
+                out,
+            )? {
+                return Ok(());
+            }
+        }
+        session.hide_suggestions();
     }
-    let Some(candidates) = cache.candidates(session_id, session.prediction_generation) else {
-        session.hide_suggestions();
-        return Ok(false);
-    };
-    let Some(index) = session.selected_suggestion(candidates.len()) else {
-        session.hide_suggestions();
-        return Ok(false);
-    };
-    commit_suggestion_at(
-        session_id,
+    commit_pending(
         session,
-        index,
+        table,
         normalizer,
+        conversion,
         learning,
         input_history,
         policy,
-        cache,
+        context,
         scratch,
         out,
     )
@@ -6626,8 +6758,12 @@ fn commit_suggestion_at(
     preedit.push_str(candidate.reading())?;
     out.set_commit(scratch.as_str())?;
 
+    // Preserve the user's actual spelling for undo only when it covers the
+    // entire prediction. A completion can extend or change the typed reading.
+    if !session.romaji.is_empty() || session.preedit.as_str() != candidate.reading() {
+        session.raw_input.clear();
+    }
     session.romaji.clear();
-    session.raw_input.clear();
     session.preedit = preedit;
     session.cursor = u16::try_from(candidate.reading().chars().count()).unwrap_or(u16::MAX);
     let reading = session.preedit.clone();
@@ -6881,7 +7017,10 @@ fn render_preedit(
         match render_converted_segments(
             session, table, normalizer, conversion, learning, scratch, out,
         )? {
-            true => return Ok(()),
+            true => {
+                session.conversion_rows = out.candidate_count();
+                return Ok(());
+            }
             false => {
                 // A missing/busy/broken conversion service has a visible and
                 // recoverable terminal state: beep and return to raw preedit.
@@ -6899,9 +7038,9 @@ fn render_preedit(
     if session.shifted_ascii && !session.raw_input.is_empty() {
         out.begin_preedit();
         out.push_segment(session.raw_input.as_str(), UnderlineKind::Raw)?;
-        let end = session.raw_input.as_str().chars().count();
-        let cursor = usize::from(session.cursor).min(end);
-        out.set_cursor(u32::try_from(cursor).unwrap_or(u32::MAX));
+        out.set_cursor(u32::from(
+            session.cursor.min(session.composition_end_cursor()),
+        ));
         return Ok(());
     }
 
@@ -7211,6 +7350,7 @@ fn render_converted_segments(
     // rendering failure never leaves a normalized selection behind for a
     // conversion that was never actually redrawn.
     let mut pending_selections: [Option<i16>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+    let mut keys = SegmentKeys::default();
     let mut focused_left_context = context_right_id;
     for (index, pending_selection) in pending_selections
         .iter_mut()
@@ -7224,17 +7364,8 @@ fn render_converted_segments(
         if index == focused_segment {
             focused_left_context = context_right_id;
         }
-        // Each segment gets only its own share of `raw_input`, not the whole
-        // composition's keystrokes -- otherwise F10 on one segment of a
-        // multi-segment conversion renders every segment's raw text as that
-        // segment's surface (#16 finding D).
-        let raw_segment = segment_raw_text(
-            table,
-            session.preedit.as_str(),
-            session.raw_input.as_str(),
-            range.clone(),
-        );
         let (transform, cycle) = session.segment_transform(index);
+        let raw_segment = keys.get(table, session, index, transform).ok_or(Overflow)?;
         let underline = if index == focused_segment {
             UnderlineKind::Focused
         } else {
@@ -7425,6 +7556,10 @@ fn render_converted_segments(
 #[cfg(all(test, feature = "dev-fixtures"))]
 #[path = "dispatch_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "dev-fixtures"))]
+#[path = "segment_edit_tests.rs"]
+mod segment_edit_tests;
 
 #[cfg(all(test, feature = "dev-fixtures"))]
 #[path = "fence_host_tests.rs"]

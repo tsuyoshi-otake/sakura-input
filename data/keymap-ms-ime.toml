@@ -158,6 +158,9 @@ tab = "predict_next"
 "shift+tab" = "predict_prev"
 down = "predict_next"
 up = "predict_prev"
+# Predictions fit on one page. Keep paging keys inside the composition.
+page_down = "swallow"
+page_up = "swallow"
 enter = "commit"
 # Escape returns to the plain preedit rather than discarding it.
 escape = "cancel"
