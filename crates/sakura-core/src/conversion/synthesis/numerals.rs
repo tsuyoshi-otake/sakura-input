@@ -13,25 +13,38 @@ use super::super::{
     MAX_GENERATED_SURFACES, NONE, NO_SYSTEM_ENTRY_INDEX, NUMBER_FORM_COST,
 };
 
+enum QuantityContext {
+    Qualifier,
+    ContentWord,
+    Other,
+}
+
 impl Converter {
-    // At the start of a spoken amount に can also close the recipient
-    // phrase (彼に十万円). Preserve the particle after a lexical word,
-    // while allowing 二 after a particle (合計で二十万円).
-    fn quantity_follows_content_word(&self, start: usize) -> bool {
+    // Only consider a whole preceding word. A suffix such as the やく
+    // in けいやく is not evidence for an approximate amount.
+    fn quantity_context(&self, reading: &str, start: usize) -> QuantityContext {
         let mut index = self.ends_at[start];
         let mut best = i64::MAX;
-        let mut content = false;
+        let mut context = QuantityContext::Other;
         while index != NONE {
             let node = self.nodes[index];
             if node.best_cost < best
                 && matches!(node.surface, Surface::Dictionary { .. } | Surface::User(_))
             {
                 best = node.best_cost;
-                content = node.right_id >= 500;
+                context = if matches!(node.surface, Surface::Dictionary { repair: None, .. })
+                    && matches!(&reading[node.start..start], "やく" | "ごうけい")
+                {
+                    QuantityContext::Qualifier
+                } else if node.right_id >= 500 {
+                    QuantityContext::ContentWord
+                } else {
+                    QuantityContext::Other
+                };
             }
             index = node.next_at_end;
         }
-        content
+        context
     }
 
     /// One additional path for the complete quantity. Leave dictionary and
@@ -52,10 +65,11 @@ impl Converter {
         {
             return Ok(());
         }
-        if start > 0
-            && reading[start..].starts_with('に')
-            && self.quantity_follows_content_word(start)
-        {
+        // A lexical recipient owns に (彼に十万円). A quantity
+        // qualifier or particle allows 二 (約二十万円, 合計で二十万円).
+        let context = self.quantity_context(reading, start);
+        let starts_with_ni = reading[start..].starts_with('に');
+        if starts_with_ni && matches!(context, QuantityContext::ContentWord) {
             return Ok(());
         }
         let end = start + amount.bytes;
@@ -64,7 +78,14 @@ impl Converter {
             || NumericStyle::Kanji.write(number, &mut text).is_err()
             || text.push_str(amount.scale).is_err()
             || text.push_str(amount.unit).is_err()
-            || dictionary_exact_surface_entry(
+        {
+            return Ok(());
+        }
+        // A lexical 十万円 edge can cost more than a generated
+        // 九十万円 starting inside 約. After a quantity qualifier
+        // also admit the numeric path with the usual numeral class.
+        if !matches!(context, QuantityContext::Qualifier)
+            && dictionary_exact_surface_entry(
                 dictionary,
                 &reading[start..end],
                 text.as_str(),
@@ -89,7 +110,13 @@ impl Converter {
                 end,
                 left_id: NUMERAL,
                 right_id: COUNTER,
-                local_cost: NUMBER_FORM_COST,
+                // に can still be a particle in 合計に十万円. Use the
+                // ambiguous spoken-number cost to retain that alternative.
+                local_cost: if starts_with_ni && matches!(context, QuantityContext::Qualifier) {
+                    numeric_form_cost(&reading[start..end], number)
+                } else {
+                    NUMBER_FORM_COST
+                },
                 surface: Surface::Generated(index),
             },
         )

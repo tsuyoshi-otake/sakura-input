@@ -904,6 +904,9 @@ pub struct LearningService {
     /// this process-wide epoch to invalidate suggestions cached by a different
     /// connection without putting a shared lock on the keystroke fast path.
     generation: AtomicU64,
+    /// Successful explicit clears also invalidate session-local choices.
+    /// Ordinary learning must leave those choices alone.
+    clear_epoch: AtomicU64,
     /// Mirror of `State::staged.len()`, so the keys that settle a stage skip
     /// the shared lock when nothing is waiting.
     staged_commits: AtomicUsize,
@@ -974,6 +977,7 @@ impl LearningService {
                 staged: Vec::new(),
             }),
             generation: AtomicU64::new(0),
+            clear_epoch: AtomicU64::new(0),
             staged_commits: AtomicUsize::new(0),
             skipped_writes: AtomicU64::new(0),
             recovered_tail_bytes: AtomicU64::new(0),
@@ -998,6 +1002,7 @@ impl LearningService {
                 staged: Vec::new(),
             }),
             generation: AtomicU64::new(0),
+            clear_epoch: AtomicU64::new(0),
             staged_commits: AtomicUsize::new(0),
             skipped_writes: AtomicU64::new(0),
             recovered_tail_bytes: AtomicU64::new(receipt.recovered_tail_bytes),
@@ -1300,6 +1305,10 @@ impl LearningService {
         self.generation.load(Ordering::Acquire)
     }
 
+    pub(crate) fn clear_epoch(&self) -> u64 {
+        self.clear_epoch.load(Ordering::Acquire)
+    }
+
     pub fn preference<'a>(
         &self,
         reading: &str,
@@ -1556,6 +1565,8 @@ impl LearningService {
                 state.repair_suppress = prepared.repair_suppress;
                 state.rejections = prepared.rejections;
                 state.sequence = prepared.sequence;
+                // Publish the reset before the general cache invalidation.
+                self.clear_epoch.fetch_add(1, Ordering::Release);
                 self.generation.fetch_add(1, Ordering::Release);
                 Ok(cleared_records)
             }

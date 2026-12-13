@@ -44,8 +44,8 @@ use sakura_core::{
 };
 use sakura_proto::types::CandidatePresentation;
 use sakura_proto::{
-    FixedStr, FixedVec, InputScope, Mode, SessionId, MAX_COMMIT_BYTES, MAX_PREEDIT_BYTES,
-    MAX_SEGMENTS,
+    FixedStr, FixedVec, InputScope, Mode, SessionId, CANDIDATE_PAGE_SIZE, MAX_COMMIT_BYTES,
+    MAX_PREEDIT_BYTES, MAX_SEGMENTS,
 };
 
 /// The most sessions one connection may have live at once.
@@ -139,6 +139,9 @@ pub(crate) enum RawProvenanceState {
     #[default]
     Unset,
     AppendOnly,
+    /// After cancelling mixed input, the literal is still proven but the
+    /// rejected structural correction must not be offered all over again.
+    LiteralOnly,
     Suppressed,
 }
 
@@ -209,6 +212,9 @@ struct UndoRecord {
     surface: FixedStr<MAX_COMMIT_BYTES>,
     previous_right_id: u16,
     previous_had_carry: bool,
+    previous_ascii_space_latch: bool,
+    /// A literal or repaired commit may have no recency entry to undo.
+    cache_slot: Option<u8>,
     /// Carry state that was visible after the commit. It is retained so a
     /// host-side rejection can put the engine back at the exact pre-undo
     /// terminal state without spending the one undo record.
@@ -225,6 +231,8 @@ impl Default for UndoRecord {
             surface: FixedStr::new(),
             previous_right_id: 0,
             previous_had_carry: false,
+            previous_ascii_space_latch: false,
+            cache_slot: None,
             post_commit_right_id: 0,
             post_commit_had_carry: false,
         }
@@ -370,6 +378,9 @@ pub struct Session {
     literal_policy: LiteralPolicy,
     /// Exact surface captured before Shift-Latin lookup normalization.
     conversion_exact_surface: FixedStr<MAX_PREEDIT_BYTES>,
+    /// An unresolved trailing consonant was flushed for lookup. On cancel
+    /// it can still combine with the next typed vowel (git + a → ぎた).
+    conversion_pending: Option<(u16, romaji::Input)>,
     /// Small admission state for raw-key structural completion.
     raw_provenance: RawProvenanceState,
     /// A one-bit admission hint set from the already-performed live replay.
@@ -389,6 +400,9 @@ pub struct Session {
     pub(crate) cursor: u16,
     /// Whether the reading has entered dictionary conversion.
     pub(crate) converting: bool,
+    /// Candidate indices are meaningful only under the repair policy that
+    /// produced them. A peer's resize affects the next conversion (#514).
+    pub(crate) conversion_repair_suppressed: bool,
     /// Conversion starts compact; explicit candidate navigation, paging, or
     /// CandidateExpand exposes its page.
     /// This belongs to the session rather than the renderer so output survives
@@ -400,6 +414,8 @@ pub struct Session {
     /// of `conversion_presentation`: compact is a rendering choice, while
     /// this flag is keyboard ownership.
     conversion_focused: bool,
+    /// Size of the last successfully published list for the focused segment.
+    pub(crate) conversion_rows: usize,
     /// Monotonic identity for the preedit text used by the prediction worker.
     pub(crate) prediction_generation: u64,
     /// Suggestions may be visible without owning keyboard focus.
@@ -499,14 +515,17 @@ impl Session {
             conversion_input_class: ConversionInputClass::Ordinary,
             literal_policy: LiteralPolicy::Ranked,
             conversion_exact_surface: FixedStr::new(),
+            conversion_pending: None,
             raw_provenance: RawProvenanceState::Unset,
             raw_repair_candidate_possible: false,
             conversion_snapshot: None,
             ascii_space_latch: false,
             cursor: 0,
             converting: false,
+            conversion_repair_suppressed: false,
             conversion_presentation: CandidatePresentation::Compact,
             conversion_focused: false,
+            conversion_rows: 0,
             prediction_generation: 0,
             suggestions_visible: false,
             suggestion_focused: false,
@@ -795,7 +814,20 @@ impl Session {
         }
     }
 
+    /// English cursors count the entire visible ASCII buffer. For kana
+    /// editing the caller first resolves pending romaji into the reading.
+    pub(crate) fn composition_end_cursor(&self) -> u16 {
+        let end = if self.shifted_ascii {
+            self.raw_input.len()
+        } else {
+            self.preedit.as_str().chars().count()
+        };
+        u16::try_from(end).unwrap_or(u16::MAX)
+    }
+
     pub(crate) fn cancel_conversion(&mut self) {
+        let keep_literal =
+            self.literal_policy == LiteralPolicy::ExactOnly && self.has_raw_literal();
         // Shift-Latin lookup may have replaced the visible reading with its
         // lowercase dictionary form.  Cancellation must restore the exact
         // pre-conversion surface before dropping the staged policy.
@@ -805,15 +837,31 @@ impl Session {
                 self.romaji.clear();
             }
         }
+        if keep_literal {
+            if let Some((cursor, pending)) = self.conversion_pending.take() {
+                self.preedit.truncate_chars(usize::from(cursor));
+                self.romaji = pending;
+            }
+        }
         self.converting = false;
         self.conversion_presentation = CandidatePresentation::Compact;
         self.conversion_focused = false;
         self.invalidate_prediction();
         self.selected_candidate = 0;
         self.clear_segments();
-        self.cursor = u16::try_from(self.preedit.as_str().chars().count()).unwrap_or(u16::MAX);
+        self.cursor = self.composition_end_cursor();
         self.clear_conversion_input();
         self.clear_raw_repair_state();
+        if keep_literal {
+            self.raw_provenance = RawProvenanceState::LiteralOnly;
+        }
+    }
+
+    pub(crate) fn has_raw_literal(&self) -> bool {
+        matches!(
+            self.raw_provenance,
+            RawProvenanceState::AppendOnly | RawProvenanceState::LiteralOnly
+        )
     }
 
     pub(crate) fn raw_provenance(&self) -> RawProvenanceState {
@@ -988,6 +1036,10 @@ impl Session {
     }
 
     fn invalidate_resized_rows(&mut self, index: usize) {
+        self.conversion_rows = 0;
+        self.retype_auto_selection = None;
+        self.suppress_raw_provenance();
+        self.conversion_repair_suppressed = true;
         if let Some(ConversionSnapshot::Segments { rows, .. }) = &mut self.conversion_snapshot {
             rows[index..=index + 1].fill(RetainedSegment::default());
         }
@@ -997,9 +1049,11 @@ impl Session {
         &mut self,
         class: ConversionInputClass,
         policy: LiteralPolicy,
+        pending: Option<(u16, romaji::Input)>,
     ) {
         self.conversion_input_class = class;
         self.literal_policy = policy;
+        self.conversion_pending = pending;
         self.conversion_exact_surface.clear();
         let source = if self.shifted_ascii {
             &self.raw_input
@@ -1038,6 +1092,8 @@ impl Session {
     }
 
     fn clear_conversion_input(&mut self) {
+        self.conversion_pending = None;
+        self.conversion_repair_suppressed = false;
         self.conversion_input_class = ConversionInputClass::Ordinary;
         self.literal_policy = LiteralPolicy::Ranked;
         self.conversion_exact_surface.clear();
@@ -1058,9 +1114,10 @@ impl Session {
     /// Enters a newly begun conversion. Re-entering conversion is deliberately
     /// not folded into this helper: callers that merely move a candidate must
     /// preserve an already expanded presentation.
-    pub(crate) fn begin_conversion(&mut self) {
+    pub(crate) fn begin_conversion(&mut self, suppress_repair: bool) {
         self.retype_auto_selection = None;
         self.converting = true;
+        self.conversion_repair_suppressed = suppress_repair;
         self.conversion_presentation = CandidatePresentation::Compact;
         self.conversion_focused = false;
     }
@@ -1082,15 +1139,43 @@ impl Session {
     /// keyboard. A visible compact list is deliberately not enough: the
     /// first digit after conversion commits the current candidate and starts
     /// literal digit input, matching the prediction-list focus contract.
-    pub(crate) const fn conversion_focused(&self) -> bool {
+    pub(crate) fn conversion_focused(&self) -> bool {
+        // A transformed segment publishes no candidate rows, even when
+        // navigation previously expanded the list.
         self.conversion_focused
+            && self.segment_transform(self.focused_segment()).0 == SegmentTransform::None
     }
 
     pub(crate) const fn conversion_presentation(&self) -> CandidatePresentation {
         self.conversion_presentation
     }
 
+    /// Move by pages, preserving the numbered slot when possible. A short
+    /// last page clamps to its last row instead of wrapping to page one.
+    pub(crate) fn page_conversion(&mut self, forward: bool) {
+        let index = self.focused_segment();
+        let current = self.segment_selection(index);
+        let size = CANDIDATE_PAGE_SIZE;
+        let count = self.conversion_rows;
+        let next = if count == 0 {
+            // No list has been published (e.g. the previous render failed).
+            // Keep the signed request for the next projection to resolve.
+            let delta = if forward { size as i16 } else { -(size as i16) };
+            current.saturating_add(delta)
+        } else {
+            let selected = usize::try_from(current).unwrap_or(0).min(count - 1);
+            let pages = count.div_ceil(size);
+            let step = if forward { 1 } else { pages - 1 };
+            let page = (selected / size + step) % pages;
+            (page * size + selected % size).min(count - 1) as i16
+        };
+        self.clear_segment_transform(index);
+        self.clear_selected_raw_repair();
+        self.set_segment_selection(index, next);
+    }
+
     pub(crate) fn clear_segments(&mut self) {
+        self.conversion_rows = 0;
         self.retype_auto_selection = None;
         self.conversion_snapshot = None;
         self.focused_left_context = 0;
@@ -1178,15 +1263,23 @@ impl Session {
         (start < end && end <= self.preedit.len()).then_some(start..end)
     }
 
-    pub(crate) fn focus_previous_segment(&mut self) {
-        self.focused_segment = self.focused_segment.saturating_sub(1);
+    fn focus_segment(&mut self, index: u8) {
+        if self.focused_segment == index {
+            return;
+        }
+        self.conversion_rows = 0;
+        self.suppress_raw_provenance();
+        self.focused_segment = index;
         self.selected_candidate = self.segment_selection(self.focused_segment());
+    }
+
+    pub(crate) fn focus_previous_segment(&mut self) {
+        self.focus_segment(self.focused_segment.saturating_sub(1));
     }
 
     pub(crate) fn focus_next_segment(&mut self) {
         let last = self.segment_count().saturating_sub(1);
-        self.focused_segment = u8::try_from((self.focused_segment() + 1).min(last)).unwrap_or(0);
-        self.selected_candidate = self.segment_selection(self.focused_segment());
+        self.focus_segment(u8::try_from((self.focused_segment() + 1).min(last)).unwrap_or(0));
     }
 
     /// Jumps focus straight to the first segment (Home while converting).
@@ -1195,15 +1288,13 @@ impl Session {
     /// is the segment-navigation equivalent, filling the gap noted in issue
     /// #16 finding E ("`Action` has no variant for first/last segment").
     pub(crate) fn focus_first_segment(&mut self) {
-        self.focused_segment = 0;
-        self.selected_candidate = self.segment_selection(self.focused_segment());
+        self.focus_segment(0);
     }
 
     /// Jumps focus straight to the last segment (End while converting).
     pub(crate) fn focus_last_segment(&mut self) {
         let last = self.segment_count().saturating_sub(1);
-        self.focused_segment = u8::try_from(last).unwrap_or(0);
-        self.selected_candidate = self.segment_selection(self.focused_segment());
+        self.focus_segment(u8::try_from(last).unwrap_or(0));
     }
 
     pub(crate) fn segment_selection(&self, index: usize) -> i16 {
@@ -1426,10 +1517,10 @@ impl Session {
         ) || surface.is_empty()
         {
             self.clear_personal_context();
-            self.ascii_space_latch = false;
             return;
         }
 
+        self.undo_record.previous_ascii_space_latch = self.ascii_space_latch;
         self.ascii_space_latch = prefers_ascii_idle_space(surface);
 
         self.undo_record.reading.clear();
@@ -1456,6 +1547,7 @@ impl Session {
         self.undo_armed = true;
         self.undo_pending = false;
 
+        self.undo_record.cache_slot = add_to_cache.then_some(self.commit_cache_next);
         if add_to_cache {
             let entry = CommitCacheEntry {
                 reading_hash: text_hash(self.preedit.as_str()),
@@ -1527,7 +1619,7 @@ impl Session {
         self.raw_input = raw_input;
         self.shifted_ascii = shifted_ascii;
         self.suppress_raw_provenance();
-        self.cursor = u16::try_from(self.preedit.as_str().chars().count()).unwrap_or(u16::MAX);
+        self.cursor = self.composition_end_cursor();
         Some(surface)
     }
 
@@ -1547,12 +1639,11 @@ impl Session {
         // would have (#305).
         self.correction_trail
             .undo_applied(self.undo_record.surface.as_str());
-        if self.commit_cache_len > 0 {
-            let previous = (usize::from(self.commit_cache_next) + COMMIT_CACHE_CAPACITY - 1)
-                % COMMIT_CACHE_CAPACITY;
-            self.commit_cache_next = u8::try_from(previous).unwrap_or(0);
+        self.ascii_space_latch = self.undo_record.previous_ascii_space_latch;
+        if let Some(slot) = self.undo_record.cache_slot {
+            self.commit_cache_next = slot;
             self.commit_cache_len = self.commit_cache_len.saturating_sub(1);
-            self.commit_cache[previous] = CommitCacheEntry::default();
+            self.commit_cache[usize::from(slot)] = CommitCacheEntry::default();
         }
         self.clear_undo_record();
         true
@@ -1605,6 +1696,8 @@ impl Session {
         self.undo_record.surface.clear();
         self.undo_record.previous_right_id = 0;
         self.undo_record.previous_had_carry = false;
+        self.undo_record.previous_ascii_space_latch = false;
+        self.undo_record.cache_slot = None;
         self.undo_record.post_commit_right_id = 0;
         self.undo_record.post_commit_had_carry = false;
     }
@@ -1642,12 +1735,19 @@ impl Session {
         &self.correction_trail
     }
 
-    pub(crate) fn clear_personal_context(&mut self) {
-        self.correction_trail.clear();
-        self.reset_carryover();
+    /// Drop volatile ranking and its undo link while keeping the reading.
+    pub(crate) fn clear_commit_cache(&mut self) {
         self.commit_cache.fill(CommitCacheEntry::default());
         self.commit_cache_len = 0;
         self.commit_cache_next = 0;
+        self.undo_record.cache_slot = None;
+    }
+
+    pub(crate) fn clear_personal_context(&mut self) {
+        self.correction_trail.clear();
+        self.reset_carryover();
+        self.ascii_space_latch = false;
+        self.clear_commit_cache();
         self.disarm_commit_undo();
     }
 
@@ -1676,7 +1776,6 @@ impl Session {
     /// it is decided purely from whether `index` is still the last segment,
     /// re-read fresh from the live segment count on every call.
     pub(crate) fn resize_focused_segment(&mut self, grow: bool) -> bool {
-        self.retype_auto_selection = None;
         let index = self.focused_segment();
         if index + 1 >= self.segment_count() {
             return !grow && self.split_trailing_segment(index);
@@ -1995,6 +2094,14 @@ impl SessionTable {
     /// Every live session, in slot order.
     pub(crate) fn live_sessions(&self) -> impl Iterator<Item = &Session> {
         self.slots.iter().flatten().map(|(_, session)| session)
+    }
+
+    /// Forget local ranking on explicit learning erasure. Keep live compositions
+    /// and host undo transactions, but never let an undo revive an erased entry.
+    pub(crate) fn clear_commit_caches(&mut self) {
+        for (_, session) in self.slots.iter_mut().flatten() {
+            session.clear_commit_cache();
+        }
     }
 
     /// Removes every session, without resetting the id counter.

@@ -2131,7 +2131,16 @@ fn raw_repair_escape_restores_the_original_observed_reading() {
     );
     assert_eq!(out.preedit_text(), "なzか");
     let live = dispatcher.sessions.get(session).expect("session");
-    assert_eq!(live.raw_provenance(), RawProvenanceState::Unset);
+    assert_eq!(live.raw_provenance(), RawProvenanceState::LiteralOnly);
+    assert!(!live.raw_repair_candidate_possible());
+    send_keys(
+        &mut dispatcher,
+        session,
+        &[named_key(KeyCode::Space)],
+        &mut out,
+    );
+    assert_eq!(out.preedit_text(), "nazka");
+    assert!(!(0..out.candidate_count()).any(|i| out.candidate(i).unwrap().0 == "なぜか"));
 }
 
 #[test]
@@ -7034,7 +7043,7 @@ fn continued_typing_after_backspacing_a_carry_does_not_corrupt_raw_input() {
 /// *other* reader -- the false-GREEN risk `out.preedit_text()` alone
 /// already demonstrated twice over in this file. F10's half-width alnum
 /// surface is a real, independent consumer of `raw_input` (via
-/// `segment_raw_text`, degenerating to the whole buffer for this
+/// `SegmentKeys::get`, using the whole buffer for this
 /// single-segment case): if the Backspace fix left `raw_input` merely
 /// looking right to a direct field comparison, this would still catch
 /// it.
@@ -9698,6 +9707,16 @@ fn an_overflowing_numbered_candidate_pick_restores_the_cleared_segment_transform
     let mut dispatcher = oversized_numbered_candidate_dispatcher();
     let mut out = OutputBuf::new();
     let session = create_session(&mut dispatcher, &mut out, "editor.exe");
+    assert_eq!(
+        dispatcher.dispatch(
+            &Request::SetInputScope {
+                session,
+                scope: InputScope::Normal,
+            },
+            &mut out,
+        ),
+        Reply::Message(Response::Ok)
+    );
 
     let typed = format!("{}desu", "a".repeat(170));
     type_word(&mut dispatcher, session, &typed, &mut out);
@@ -9774,16 +9793,11 @@ fn an_overflowing_numbered_candidate_pick_restores_the_cleared_segment_transform
         .as_str()
         .to_string();
 
-    // "1" names the sole visible candidate. Clearing its F6 transform
-    // exposes the large dictionary surface and makes the stitched commit
-    // overflow while the first segment remains under F9.
-    let reply = dispatcher.dispatch(
-        &Request::SendKey {
-            session,
-            key: char_key('1'),
-        },
-        &mut out,
-    );
+    // F6 hides the numbered list, so a typed digit is now literal (#514).
+    // Exercise the explicit row override directly. Clearing F6 exposes the
+    // large surface and overflows the stitched commit while F9 remains.
+    assert_eq!(out.candidate_count(), 0);
+    let reply = dispatcher.commit_candidate(session, 0, &mut out);
     assert_eq!(reply, Reply::Message(Response::Error(ErrorCode::TooLarge)));
 
     let after = dispatcher.sessions.get(session).unwrap();
@@ -12335,6 +12349,18 @@ fn a_slow_request_leaves_a_diag_record() {
 #[path = "dispatch_correction_tests.rs"]
 mod correction;
 
+#[path = "segment_learning_tests.rs"]
+mod segment_learning_tests;
+
+#[path = "candidate_behavior_tests.rs"]
+mod candidate_behavior_tests;
+
+#[path = "undo_context_tests.rs"]
+mod undo_context_tests;
+
+#[path = "undo_prediction_tests.rs"]
+mod undo_prediction_tests;
+
 /// Supply the selected whole path directly so this regression is independent
 /// of the dictionary's search budget. The local fixture offers 言った and
 /// 行った, in an order that changes after 医者, but never 往った.
@@ -12371,7 +12397,7 @@ fn issue_506_missing_row(last: &str) -> (Dispatcher, SessionId) {
             ..ConversionSegment::default()
         },
     ];
-    session.begin_conversion();
+    session.begin_conversion(false);
     assert!(session.set_segments(&segments));
     let selections = initial_segment_selections(
         session,

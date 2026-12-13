@@ -2086,6 +2086,18 @@ fn counter_and_calendar_number_readings_keep_their_strong_forms() {
 #[ignore = "needs the built system dictionary in artifacts/release"]
 fn issue_505_quantity_paths_keep_registered_words_and_system_candidates() {
     let conversion = open_conversion();
+    // #515. The two interpretations differ in amount, not just spelling.
+    conversion
+        .with_candidates(
+            "ごうけいにじゅうまんえん",
+            ConversionOptions::default(),
+            |candidates| {
+                for surface in ["合計二十万円", "合計に十万円"] {
+                    assert!(candidates.iter().any(|c| c.text() == surface), "{surface}");
+                }
+            },
+        )
+        .unwrap();
     conversion
         .with_candidates("7ねんご", ConversionOptions::default(), |candidates| {
             for form in ["7年後", "７年後", "七年後"] {
@@ -2165,6 +2177,26 @@ fn issue_505_quantity_and_phrase_selection_survives_commit() {
         ("すうひゃくまんえんいじょう", "数百万円以上"),
         ("すうせんまんこ", "数千万個"),
         ("じゅうまんえんのよさん", "十万円の予算"),
+        // #515. The amount starts after the qualifier, even when its
+        // first mora could be the particle に or the qualifier ends in く.
+        ("やくじゅうまんえん", "約十万円"),
+        ("やくにじゅうまんえん", "約二十万円"),
+        ("ごうけいじゅうまんえん", "合計十万円"),
+        ("ごうけいにじゅうまんえん", "合計二十万円"),
+        ("やくじゅうまんえんのよさん", "約十万円の予算"),
+        ("やくにじゅうまんえんのよさん", "約二十万円の予算"),
+        ("ごうけいじゅうまんえんのよさん", "合計十万円の予算"),
+        ("ごうけいにじゅうまんえんのよさん", "合計二十万円の予算"),
+        ("やくじゅうまんえんです", "約十万円です"),
+        ("やくにじゅうまんえんです", "約二十万円です"),
+        ("ごうけいじゅうまんえんです", "合計十万円です"),
+        ("ごうけいにじゅうまんえんです", "合計二十万円です"),
+        ("やくきゅうじゅうまんえん", "約九十万円"),
+        ("よさんはやくにじゅうまんえん", "予算は約二十万円"),
+        ("けいやくにじゅうまんえんかかる", "契約に十万円かかる"),
+        ("かれにじゅうまんえん", "彼に十万円"),
+        ("かれににじゅうまんえん", "彼に二十万円"),
+        ("ごうけいでにじゅうまんえん", "合計で二十万円"),
         ("じゅうおくえんのよさん", "十億円の予算"),
         ("すうひゃくおくにん", "数百億人"),
         ("すうひゃくまんにん", "数百万人"),

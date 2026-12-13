@@ -560,6 +560,46 @@ fn atok_predicting_f10_is_bound_to_transform_half_alnum() {
 }
 
 #[test]
+fn prediction_focus_keeps_page_keys_inside_the_composition() {
+    for preset in Preset::ALL {
+        let map = KeyMap::preset(preset).expect("preset compiles");
+        for (code, paging) in [
+            (KeyCode::PageUp, Action::CandidatePageUp),
+            (KeyCode::PageDown, Action::CandidatePageDown),
+        ] {
+            let input = key(code, Modifiers::NONE);
+            for state in [State::Composing, State::Predicting] {
+                assert_eq!(
+                    map.lookup(state, &input),
+                    Some(Action::Swallow),
+                    "{preset:?} {state:?} {code:?}"
+                );
+            }
+            assert_eq!(map.lookup(State::Converting, &input), Some(paging));
+            assert_eq!(map.lookup(State::Idle, &input), None);
+        }
+    }
+}
+
+#[test]
+fn atok_prediction_focus_preserves_the_composing_caret_shortcuts() {
+    let atok = KeyMap::preset(Preset::Atok).expect("preset compiles");
+    let ms = ms_ime();
+    for (letter, action) in [('a', Action::CaretHome), ('e', Action::CaretEnd)] {
+        let input = ch(letter, Modifiers::CTRL);
+        for state in [State::Composing, State::Predicting] {
+            assert_eq!(
+                atok.lookup(state, &input),
+                Some(action),
+                "{state:?} ctrl+{letter}"
+            );
+            assert_eq!(ms.lookup(state, &input), None);
+        }
+        assert_eq!(atok.lookup(State::Idle, &input), None);
+    }
+}
+
+#[test]
 fn both_presets_bind_prediction_numbers_and_history_deletion() {
     // Both shipped presets let a focused suggestion list be committed by its
     // numbered slot and let a bad learned entry be deleted from the keyboard

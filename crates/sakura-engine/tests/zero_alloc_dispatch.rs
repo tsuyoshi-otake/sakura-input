@@ -374,6 +374,55 @@ fn conversion_into_reused_candidate_buffers_allocates_nothing() {
 }
 
 #[test]
+fn split_alphanumeric_render_and_commit_replay_keys_without_allocating() {
+    let mut dispatcher = Dispatcher::new_with_conversion(conversion_service()).unwrap();
+    let mut out = OutputBuf::new();
+    let Reply::Message(Response::SessionCreated { session, .. }) = dispatcher.dispatch(
+        &Request::CreateSession {
+            process_name: "segment-alloc.exe".into(),
+        },
+        &mut out,
+    ) else {
+        panic!("expected SessionCreated");
+    };
+    for ch in "kanji".chars() {
+        let request = Request::SendKey {
+            session,
+            key: char_key(ch),
+        };
+        assert_eq!(dispatcher.dispatch(&request, &mut out), Reply::Output);
+    }
+    let observed = allocations(|| {
+        for (code, modifiers) in [
+            (KeyCode::F6, Modifiers::NONE),
+            (KeyCode::Left, Modifiers::SHIFT),
+            (KeyCode::F9, Modifiers::NONE),
+            (KeyCode::Right, Modifiers::NONE),
+            (KeyCode::F10, Modifiers::NONE),
+            (KeyCode::Enter, Modifiers::NONE),
+        ] {
+            let key = KeyInput {
+                code,
+                ch: None,
+                modifiers,
+                repeat: false,
+                test_only: false,
+            };
+            assert_eq!(
+                dispatcher.dispatch(&Request::SendKey { session, key }, &mut out),
+                Reply::Output
+            );
+            assert!(out.consumed && !out.beep);
+            if code == KeyCode::F10 {
+                assert_eq!(out.preedit_text(), "ｋａｎji");
+            }
+        }
+    });
+    assert_eq!(out.commit_text(), Some("ｋａｎji"));
+    assert_eq!(observed, 0, "segment transform allocated");
+}
+
+#[test]
 fn cross_commit_bridge_conversion_allocates_nothing() {
     // The ordinary input-repair subsystem owns separate per-query allocations
     // today. Disable it here so this test isolates the optional bridge and

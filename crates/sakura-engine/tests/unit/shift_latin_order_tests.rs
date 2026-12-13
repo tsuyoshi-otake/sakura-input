@@ -3,13 +3,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use sakura_core::keymap::{KeyMap, Preset, State};
+use sakura_core::Preferences;
 use sakura_proto::{
-    ErrorCode, KeyCode, KeyInput, Modifiers, OutputBuf, Request, Response, SessionId,
-    MAX_PREEDIT_BYTES,
+    ErrorCode, InputScope, KeyCode, KeyInput, Modifiers, OutputBuf, Request, Response, SessionId,
+    UndoCommitOutcome, MAX_PREEDIT_BYTES,
 };
 
 use crate::dictionary::ConversionService;
 use crate::dispatch::{Dispatcher, Reply};
+use crate::learning::LearningService;
 use sakura_oracles::shift_latin_oracle::{
     apply, apply_all, atomic_conditions, DomainEvent, OracleState,
 };
@@ -175,7 +177,7 @@ fn production_replay_on(dispatcher: &mut Dispatcher, events: &[DomainEvent]) -> 
     visible
 }
 
-fn english_conversion_dispatcher() -> Dispatcher {
+fn english_conversion_fixture() -> Arc<ConversionService> {
     let source = concat!(
         "# license: MIT\nreading\tsurface\tleft_id\tright_id\tword_cost\tprediction_cost\tflags\tannotation\n",
         "claude\tClaude\t0\t0\t100\t100\tit\tfixture\n",
@@ -194,10 +196,177 @@ fn english_conversion_dispatcher() -> Dispatcher {
             .expect("image")
             .into_boxed_slice(),
     );
-    let conversion = Arc::new(
-        ConversionService::from_static_bytes(image).expect("shift-latin conversion fixture"),
+    Arc::new(ConversionService::from_static_bytes(image).expect("shift-latin conversion fixture"))
+}
+
+fn english_conversion_dispatcher() -> Dispatcher {
+    Dispatcher::new_with_conversion(english_conversion_fixture()).expect("shipped defaults")
+}
+
+// #513: English edits use the displayed ASCII caret even when the kana
+// reading has a different length or ends in an unresolved consonant.
+fn with_english_input(word: &str, check: impl Fn(&mut Dispatcher, SessionId, &mut OutputBuf)) {
+    let conversion = english_conversion_fixture();
+    for keymap_preset in [Preset::MsIme, Preset::Atok] {
+        let mut dispatcher = Dispatcher::new_with_configuration(
+            Arc::clone(&conversion),
+            Arc::new(LearningService::memory()),
+            Preferences {
+                keymap_preset,
+                ..Preferences::default()
+            },
+        )
+        .expect("configured dispatcher");
+        let mut out = OutputBuf::new();
+        let session = create_session(&mut dispatcher, &mut out);
+        assert_eq!(
+            dispatcher.dispatch(
+                &Request::SetInputScope {
+                    session,
+                    scope: InputScope::Normal,
+                },
+                &mut out,
+            ),
+            Reply::Message(Response::Ok)
+        );
+        for ch in word.chars() {
+            let key = if ch.is_ascii_uppercase() {
+                shifted_char_key(ch)
+            } else {
+                char_key(ch)
+            };
+            send(&mut dispatcher, session, key, &mut out);
+        }
+        assert_eq!(out.preedit_text(), word, "{keymap_preset:?}");
+        check(&mut dispatcher, session, &mut out);
+    }
+}
+
+fn commit_english(d: &mut Dispatcher, session: SessionId, out: &mut OutputBuf, expected: &str) {
+    assert_eq!(out.preedit_text(), expected);
+    send(d, session, named_key(KeyCode::Enter, Modifiers::NONE), out);
+    assert_eq!(out.commit_text(), Some(expected));
+    assert!(out.preedit_text().is_empty());
+}
+
+fn undo_english(d: &mut Dispatcher, session: SessionId, out: &mut OutputBuf, word: &str) {
+    commit_english(d, session, out, word);
+    let key = named_key(KeyCode::Backspace, Modifiers::CTRL);
+    assert_eq!(
+        d.dispatch(
+            &Request::ProbeKey {
+                session,
+                scope: InputScope::Normal,
+                fresh_context: false,
+                key: KeyInput {
+                    test_only: true,
+                    ..key
+                },
+            },
+            out,
+        ),
+        Reply::Output
     );
-    Dispatcher::new_with_conversion(conversion).expect("shipped defaults")
+    assert!(out.consumed, "the host must not receive Ctrl+Backspace");
+    send(d, session, key, out);
+    assert!(out.consumed);
+    assert_eq!(out.delete_before(), word);
+    assert_eq!(out.preedit_text(), word);
+    assert_eq!(out.to_output().preedit.unwrap().cursor as usize, word.len());
+    assert_eq!(
+        d.dispatch(
+            &Request::UndoCommit {
+                session,
+                outcome: UndoCommitOutcome::Applied,
+            },
+            out,
+        ),
+        Reply::Message(Response::Ok)
+    );
+}
+
+#[test]
+fn shift_english_home_preserves_the_whole_word_for_f9_and_f10() {
+    for (code, expected) in [(KeyCode::F10, "github"), (KeyCode::F9, "ｇｉｔｈｕｂ")] {
+        with_english_input("GitHub", |d, session, out| {
+            send(d, session, named_key(KeyCode::Home, Modifiers::NONE), out);
+            assert_eq!(out.to_output().preedit.unwrap().cursor, 0);
+            send(d, session, named_key(code, Modifiers::NONE), out);
+            commit_english(d, session, out, expected);
+        });
+    }
+}
+
+#[test]
+fn shift_english_home_keeps_pending_romaji_at_the_end_of_the_reading() {
+    with_english_input("Git", |d, session, out| {
+        send(d, session, named_key(KeyCode::Home, Modifiers::NONE), out);
+        send(d, session, named_key(KeyCode::F7, Modifiers::NONE), out);
+        commit_english(d, session, out, "ギt");
+    });
+}
+
+#[test]
+fn shift_english_dictionary_lookup_keeps_the_original_keys_for_f10() {
+    with_english_input("Openai", |d, session, out| {
+        send(d, session, named_key(KeyCode::Henkan, Modifiers::NONE), out);
+        assert_eq!(out.preedit_text(), "OpenAI");
+        send(d, session, named_key(KeyCode::F10, Modifiers::NONE), out);
+        commit_english(d, session, out, "openai");
+    });
+}
+
+#[test]
+fn shift_english_undo_keeps_the_final_consonant_for_f10() {
+    with_english_input("GitHub", |d, session, out| {
+        undo_english(d, session, out, "GitHub");
+        send(d, session, named_key(KeyCode::F10, Modifiers::NONE), out);
+        commit_english(d, session, out, "github");
+    });
+}
+
+#[test]
+fn shift_english_undo_restores_the_complete_reading_for_f6() {
+    with_english_input("Git", |d, session, out| {
+        undo_english(d, session, out, "Git");
+        send(d, session, named_key(KeyCode::F6, Modifiers::NONE), out);
+        commit_english(d, session, out, "ぎt");
+    });
+}
+
+#[test]
+fn shift_english_undo_claims_a_single_pending_consonant() {
+    with_english_input("K", |d, session, out| {
+        undo_english(d, session, out, "K");
+        send(d, session, char_key('a'), out);
+        commit_english(d, session, out, "Ka");
+    });
+}
+
+#[test]
+fn shift_english_space_splits_at_the_visible_caret() {
+    with_english_input("GitHub", |d, session, out| {
+        for _ in 0..3 {
+            send(d, session, named_key(KeyCode::Left, Modifiers::NONE), out);
+        }
+        assert_eq!(out.to_output().preedit.unwrap().cursor, 3);
+        send(d, session, named_key(KeyCode::Space, Modifiers::NONE), out);
+        assert_eq!(out.to_output().preedit.unwrap().cursor, 4);
+        commit_english(d, session, out, "Git Hub");
+    });
+}
+
+#[test]
+fn shift_english_cancel_transform_restores_the_visible_end() {
+    with_english_input("Openai", |d, session, out| {
+        send(d, session, named_key(KeyCode::F10, Modifiers::NONE), out);
+        assert_eq!(out.preedit_text(), "openai");
+        send(d, session, named_key(KeyCode::Escape, Modifiers::NONE), out);
+        assert_eq!(out.preedit_text(), "Openai");
+        assert_eq!(out.to_output().preedit.unwrap().cursor, 6);
+        send(d, session, char_key('x'), out);
+        commit_english(d, session, out, "Openaix");
+    });
 }
 
 fn assert_oracle_and_production(events: &[DomainEvent], expected_composing: &str) {

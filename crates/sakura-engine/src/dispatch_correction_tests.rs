@@ -907,14 +907,16 @@ fn issue_487_any_change_to_the_conversion_forgets_the_auto_selection() {
             s.restore_segment_transform(0, SegmentTransform::None, 0);
         }),
         ("resize", |s| {
-            s.resize_focused_segment(false);
+            assert!(!s.resize_focused_segment(true));
+            assert!(s.commits_retype_auto_selection(SECOND));
+            assert!(s.resize_focused_segment(false));
         }),
         ("segments", |s| {
             s.set_segments(&[]);
         }),
         ("cancel", Session::cancel_conversion),
         ("reset", Session::reset),
-        ("new conversion", Session::begin_conversion),
+        ("new conversion", |s| s.begin_conversion(false)),
     ];
     let mut session = Session::new("editor.exe");
     session.mark_retype_auto_selection(SECOND);
@@ -925,6 +927,11 @@ fn issue_487_any_change_to_the_conversion_forgets_the_auto_selection() {
     );
     for (name, change) in changes {
         let mut session = Session::new("editor.exe");
+        session.preedit.push_str(READING).unwrap();
+        assert!(session.set_segments(&[ConversionSegment {
+            reading_end: READING.len() as u16,
+            ..ConversionSegment::default()
+        }]));
         session.mark_retype_auto_selection(SECOND);
         assert!(session.commits_retype_auto_selection(SECOND), "{name}");
         assert!(!session.commits_retype_auto_selection(FIRST), "{name}");

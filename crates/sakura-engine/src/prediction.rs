@@ -182,6 +182,21 @@ impl PredictionResult {
         self.len == 0
     }
 
+    /// Compact the connection's copy in rank order, keeping the complete
+    /// identity (including history and detail keys) of each retained row.
+    pub(crate) fn retain_indices(&mut self, mut keep: impl FnMut(usize) -> bool) {
+        let mut next = 0;
+        for index in 0..self.len {
+            if keep(index) {
+                if index != next {
+                    self.candidates.swap(index, next);
+                }
+                next += 1;
+            }
+        }
+        self.len = next;
+    }
+
     fn contains_surface(&self, surface: &str) -> bool {
         self.candidates()
             .iter()
