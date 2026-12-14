@@ -32,6 +32,8 @@ use std::path::PathBuf;
 use sakura_core::{ConversionOptions, Converter, Dictionary};
 use sakura_engine::replay_eval::{ReplayCommit, ReplayLearning, ReplayTrail};
 
+#[path = "learning_replay/feedback.rs"]
+mod feedback;
 #[path = "learning_replay/space.rs"]
 mod space;
 
@@ -395,6 +397,7 @@ struct SessionReplay {
 
 #[derive(Debug, Default)]
 struct Replay {
+    feedback: feedback::Counts,
     space: space::Audit,
     history_rows: usize,
     history_days: usize,
@@ -421,6 +424,7 @@ fn replay(
     initial_engine: Option<(u32, u32, u32)>,
 ) -> Result<Replay, String> {
     let mut result = Replay {
+        feedback: feedback::measure(rows, learning),
         history_rows: rows.len(),
         ..Replay::default()
     };
@@ -889,6 +893,7 @@ impl Replay {
             line(name, value);
         }
         self.space.report(&mut line);
+        self.feedback.report(&mut line);
         let r1_off_correct = self
             .conversions
             .iter()
@@ -1198,6 +1203,70 @@ mod tests {
         // Learned during the history window: never seeded.
         text.push_str(&format!("9\t{DAY}\t3\t2\tかな\t加奈\n"));
         text
+    }
+
+    #[test]
+    fn issue_498_counts_edits_without_inventing_corrections() {
+        let mut h = History::new();
+        for session in 1..=6 {
+            h.convert(session, "かな", "仮名");
+            h.commit(session, "かな", "仮名", session as u16, 1);
+            match session {
+                1 => h.backspace(session),
+                2 | 3 => {
+                    h.commit(session, "の", "の", 0, 0);
+                    h.backspace(session);
+                    if session == 2 {
+                        h.backspace(session);
+                    }
+                }
+                4 => {
+                    h.arrow(session);
+                    h.backspace(session);
+                }
+                5 => {
+                    h.backspace(session);
+                    h.backspace(session);
+                }
+                _ => {
+                    h.key(session, 5, 2, (0, 1), ("", "かな"), 2, "undo_commit");
+                    h.backspace(session);
+                }
+            }
+        }
+        let result = run(
+            &h,
+            &format!("1\t{DAY}\t2\t1\tかな\t仮名\n#reject\t2\t{DAY}\t1\t1\tかな\t仮名\n"),
+        );
+        let report = result.report();
+        assert!(report.contains("edit-partial\t2\n"));
+        assert!(report.contains("edit-immediate\tunique 1 retained 0\n"));
+        assert!(report.contains("edit-after-commit\tunique 1 retained 1\n"));
+        assert!(report.contains("space-partial-retypes\t0\n"));
+        assert!(!report.contains("仮名"));
+    }
+
+    #[test]
+    fn issue_498_mixed_ascii_separates_direct_cancel_and_expiry() {
+        let mut h = History::new();
+        for session in 1..=4 {
+            h.convert(session, "あx", "ax");
+            if session == 2 {
+                h.key(session, 5, 0, (2, 1), ("ax", "あx"), 0, "cancel");
+            }
+            h.commit(session, "あx", "ax", 0, 0);
+            h.backspace(session);
+            if session == 3 {
+                h.sequence += 5001;
+            }
+            h.backspace(if session == 4 { 7 } else { session });
+        }
+        h.convert(5, "usb", "USB");
+        h.commit(5, "usb", "USB", 0, 0);
+        let report = run(&h, "").report();
+        assert!(report.contains("mixed-ascii-direct\tcommits 1 erased 1\n"));
+        assert!(report.contains("mixed-ascii-space\tcommits 3 erased 1\n"));
+        assert!(report.contains("edit-partial\t1\n"));
     }
 
     fn run(history: &History, learning: &str) -> Replay {

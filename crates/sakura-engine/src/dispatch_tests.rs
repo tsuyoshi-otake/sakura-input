@@ -14,6 +14,131 @@ use sakura_proto::types::CandidatePresentation;
 use sakura_proto::{CandidateKind, KeyCode, Modifiers, CANDIDATE_PAGE_SIZE};
 
 #[test]
+fn issue_498_final_particle_only_protects_the_same_stem() {
+    assert!(protect_final_particle(
+        "はれよ",
+        "晴れよ",
+        Some(430),
+        "晴れ夜",
+        Some(1851)
+    ));
+    for (reading, first, right, other, noun) in [
+        ("はれね", "晴れね", 423, "腫れ根", 1851),
+        ("はれね", "晴れね", 423, "晴れ根元", 1851),
+        ("はれね", "晴れね", 423, "晴れネ", 1851),
+        ("はれね", "晴れね", 423, "晴れ根", 1852),
+        ("はれね", "晴れね", 1851, "晴れ根", 1851),
+        ("ね", "ね", 423, "根", 1851),
+        ("はれの", "晴れね", 423, "晴れ根", 1851),
+    ] {
+        assert!(!protect_final_particle(
+            reading,
+            first,
+            Some(right),
+            other,
+            Some(noun)
+        ));
+    }
+}
+
+#[test]
+fn issue_498_keeps_particle_on_space_but_noun_selectable_on_down() {
+    let entries = dictc_core::parse_entries(
+        "particle.tsv",
+        concat!(
+            "# license: MIT\n",
+            "reading\tsurface\tleft_id\tright_id\tword_cost\tprediction_cost\tflags\tannotation\n",
+            "はれね\t晴れね\t0\t423\t1\t1\t\t\n",
+            "はれね\t晴れ根\t0\t1851\t200\t200\t\t\n"
+        ),
+    )
+    .unwrap();
+    let matrix = dictc_core::parse_connection(
+        "particle-matrix.tsv",
+        "# license: MIT\nclasses\t1852\ndefault\t0\n",
+        false,
+    )
+    .unwrap();
+    let image = Box::leak(
+        dictc_core::compile(&entries, &matrix)
+            .unwrap()
+            .into_boxed_slice(),
+    );
+    let service = Arc::new(ConversionService::from_static_bytes(image).unwrap());
+    service
+        .with_candidates("はれね", ConversionOptions::default(), |rows| {
+            assert_eq!(rows[0].text(), "晴れね");
+            let noun = rows.iter().position(|x| x.text() == "晴れ根").unwrap();
+            for (exact, general, cache) in [
+                (Some(noun), None, None),
+                (None, Some(noun), None),
+                (None, None, Some((text_hash("晴れ根"), 9))),
+            ] {
+                let learned = LearningPreference { exact, general };
+                assert_eq!(
+                    preferred_candidate_index(rows, "はれね", 0, cache, learned, rows.len(), None),
+                    0
+                );
+            }
+            let mut trail = CorrectionTrail::default();
+            trail.commit("はれね", "晴れね", 0, 423);
+            for _ in 0..3 {
+                trail.erase();
+            }
+            let rejected = trail.retype_rejections("はれね");
+            assert!(rejected.is_some());
+            assert_eq!(
+                preferred_candidate_index(
+                    rows,
+                    "はれね",
+                    0,
+                    None,
+                    LearningPreference {
+                        exact: Some(noun),
+                        general: None
+                    },
+                    rows.len(),
+                    rejected
+                ),
+                noun
+            );
+        })
+        .unwrap();
+    let mut dispatcher = Dispatcher::new_with_conversion(service).unwrap();
+    let mut out = OutputBuf::new();
+    let session = create_session(&mut dispatcher, &mut out, "particle.exe");
+    for expected in ["晴れ根", "晴れね"] {
+        type_word(&mut dispatcher, session, "harene", &mut out);
+        dispatcher.dispatch(
+            &Request::SendKey {
+                session,
+                key: named_key(KeyCode::Space),
+            },
+            &mut out,
+        );
+        assert_eq!(out.preedit_text(), "晴れね");
+        if expected == "晴れ根" {
+            dispatcher.dispatch(
+                &Request::SendKey {
+                    session,
+                    key: named_key(KeyCode::Down),
+                },
+                &mut out,
+            );
+        }
+        assert_eq!(out.preedit_text(), expected);
+        dispatcher.dispatch(
+            &Request::SendKey {
+                session,
+                key: named_key(KeyCode::Enter),
+            },
+            &mut out,
+        );
+        assert_eq!(out.commit_text(), Some(expected));
+    }
+}
+
+#[test]
 fn runtime_configuration_changes_the_production_keymap_and_policies() {
     let mut dispatcher = Dispatcher::new().expect("built-in dispatcher");
     let preferences = Preferences {
