@@ -2482,6 +2482,29 @@ pub(crate) fn preferred_candidate_index(
     if requested == 0 {
         let direct_limit = direct_limit.min(candidates.len());
         let direct = &candidates[..direct_limit];
+        // Apply the same initial-selection rule to both learned preferences
+        // and the session cache. Explicit navigation and retypes take priority.
+        let initial = |index: usize| {
+            if index != 0
+                && rejected.is_none()
+                && direct[index].evidence_class() != CandidateEvidence::ExactUser
+                && (!direct[index].was_cross_commit_rescored()
+                    || direct[0].was_cross_commit_rescored())
+                && direct.first().is_some_and(|first| {
+                    protect_final_particle(
+                        reading,
+                        first.text(),
+                        first.segments().last().map(|s| s.right_id),
+                        direct[index].text(),
+                        direct[index].segments().last().map(|s| s.right_id),
+                    )
+                })
+            {
+                0
+            } else {
+                index
+            }
+        };
         if let Some(index) = learned
             .exact
             .filter(|index| *index < direct.len())
@@ -2489,7 +2512,7 @@ pub(crate) fn preferred_candidate_index(
             .filter(|index| direct[*index].text() != reading)
             .filter(|index| !rejected.is_some_and(|r| r.contains(direct[*index].text())))
         {
-            return index;
+            return initial(index);
         }
         if let Some((surface_hash, surface_len)) = cached {
             if let Some(index) = direct.iter().enumerate().position(|(index, candidate)| {
@@ -2499,7 +2522,7 @@ pub(crate) fn preferred_candidate_index(
                     && candidate_preference_matches_context(direct, index)
                     && !rejected.is_some_and(|r| r.contains(candidate.text()))
             }) {
-                return index;
+                return initial(index);
             }
         }
         if let Some(index) = learned
@@ -2509,7 +2532,7 @@ pub(crate) fn preferred_candidate_index(
             .filter(|index| direct[*index].text() != reading)
             .filter(|index| !rejected.is_some_and(|r| r.contains(direct[*index].text())))
         {
-            return index;
+            return initial(index);
         }
         // Issue #448 / owner decision 2026-11-14: when the first row is the
         // reading itself and every edge in it lives in the dictionary's
@@ -2533,6 +2556,29 @@ pub(crate) fn preferred_candidate_index(
         }
     }
     requested.rem_euclid(candidates.len() as i16) as usize
+}
+
+// #498. The pinned Mozc right classes distinguish a final particle
+// from an ordinary noun. Do not generalize this to arbitrary homophones.
+fn protect_final_particle(
+    reading: &str,
+    first: &str,
+    first_right: Option<u16>,
+    preferred: &str,
+    preferred_right: Option<u16>,
+) -> bool {
+    let ending = match (first_right, preferred_right) {
+        (Some(423), Some(1851)) => 'ね',
+        (Some(430), Some(1851)) => 'よ',
+        _ => return false,
+    };
+    reading.ends_with(ending)
+        && first.strip_suffix(ending).is_some_and(|stem| {
+            !stem.is_empty()
+                && preferred.strip_prefix(stem).is_some_and(|tail| {
+                    matches!(tail.chars().next(), Some('一'..='鿿')) && tail.len() == 3
+                })
+        })
 }
 
 /// Connection classes below this bound hold the system dictionary's
