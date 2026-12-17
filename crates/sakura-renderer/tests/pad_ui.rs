@@ -853,33 +853,30 @@ fn v4_draft_survives_forced_exit_and_can_be_deferred_then_restored() {
     wait_for_renderer_window(renderer.pid(), PAD_CLASS, true);
     select_memo_named(pad, DRAFT_TITLE);
     assert_eq!(text_of(control(pad, BODY_ID)), DRAFT_BODY);
+    // load_v4 takes the same exclusive writer lock as publication. Observe
+    // draft cleanup without competing for that lock, then prove the restored
+    // primary is durable without giving the renderer a shutdown save.
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let published = store.load_v4().expect("read restored primary").document;
-        if published.generation > confirmed.generation {
-            assert_eq!(
-                published.find(2).unwrap().plain_content(),
-                Some((DRAFT_TITLE, DRAFT_BODY))
-            );
-            assert_eq!(
-                published.find(1).unwrap().protected_envelope(),
-                confirmed.find(1).unwrap().protected_envelope()
-            );
-            break;
-        }
+    while draft_path.try_exists().expect("check staged draft") {
         assert!(
             Instant::now() < deadline,
             "accepted draft was not published"
         );
         sleep(Duration::from_millis(30));
     }
-    assert!(
-        !draft_path.exists(),
-        "successful publication must clear the staged draft"
-    );
+    renderer.kill_and_confirm_exit();
     drop(heartbeat);
     engine.stop();
-    renderer.wait_for_exit();
+    let published = store.load_v4().expect("read restored primary").document;
+    assert!(published.generation > confirmed.generation);
+    assert_eq!(
+        published.find(2).unwrap().plain_content(),
+        Some((DRAFT_TITLE, DRAFT_BODY))
+    );
+    assert_eq!(
+        published.find(1).unwrap().protected_envelope(),
+        confirmed.find(1).unwrap().protected_envelope()
+    );
 }
 
 /// A whole-Pad draft must not be offered before its v3 envelope authenticates.
