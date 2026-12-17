@@ -2214,25 +2214,19 @@ fn v4_memo_can_add_whole_pad_protection_after_cancelled_attempt() {
     set_text(pad, BODY_ID, "v4 actor resumed");
     notify(pad, TITLE_ID, EN_CHANGE as u16);
     notify(pad, BODY_ID, EN_CHANGE as u16);
-    let deadline = Instant::now() + PATIENT;
-    loop {
-        if store.load_v4().is_ok_and(|loaded| {
-            loaded.document.memos.iter().any(|memo| {
-                memo.plain_content() == Some(("plain memo after cancel", "v4 actor resumed"))
-            })
-        }) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "v4 actor did not resume after cancellation (status {:?}, generation {:?}, rows {})",
-            text_of(control(pad, STATUS_ID)),
-            store.load_v4().map(|v| v.document.generation),
-            row_count(list_of(pad))
-        );
-        sleep(Duration::from_millis(30));
-    }
+    // Wait for this edit to reach the list, then for its save completion.
+    // Polling load_v4 here would take the writer lock away from the actor.
+    wait_for_named_row(list_of(pad), "plain memo after cancel");
+    wait_for_text(
+        control(pad, STATUS_ID),
+        "v4 save after cancel",
+        str::is_empty,
+    );
     let expected = store.load_v4().unwrap().document;
+    assert!(expected.generation > source.generation);
+    assert!(expected.memos.iter().any(|memo| {
+        memo.plain_content() == Some(("plain memo after cancel", "v4 actor resumed"))
+    }));
     click_until_control(pad, OPEN_PAD_PROTECTION, ENROLL_PASSWORD_ID);
     set_text(pad, ENROLL_PASSWORD_ID, PAD_PASSWORD);
     set_text(pad, ENROLL_CONFIRM_PASSWORD_ID, PAD_PASSWORD);
@@ -3273,21 +3267,25 @@ fn select_memo_named(pad: HWND, title: &str) {
     });
 }
 
-fn select_row_named(pad: HWND, title: &str) {
-    let list = list_of(pad);
+fn wait_for_named_row(list: HWND, title: &str) -> usize {
     let deadline = Instant::now() + PATIENT;
-    let index = loop {
+    loop {
         if let Some(index) =
             (0..row_count(list).max(0) as usize).find(|&index| list_text(list, index) == title)
         {
-            break index;
+            return index;
         }
         assert!(
             Instant::now() < deadline,
             "memo row {title:?} did not appear"
         );
         sleep(Duration::from_millis(30));
-    };
+    }
+}
+
+fn select_row_named(pad: HWND, title: &str) {
+    let list = list_of(pad);
+    let index = wait_for_named_row(list, title);
     // SAFETY: the list belongs to this isolated Pad; the command carries
     // only an integer row index and the notification has no pointer payload.
     unsafe {
