@@ -23,12 +23,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
-    BCryptGenRandom, BCryptGetProperty, BCryptHashData, BCryptOpenAlgorithmProvider,
-    CryptProtectData, CryptUnprotectData, BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE,
-    BCRYPT_HASH_LENGTH, BCRYPT_OBJECT_LENGTH, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS,
-    BCRYPT_SHA256_ALGORITHM, BCRYPT_USE_SYSTEM_PREFERRED_RNG, CRYPTPROTECT_UI_FORBIDDEN,
-    CRYPT_INTEGER_BLOB,
+    BCryptGetProperty, BCryptHashData, BCryptOpenAlgorithmProvider, CryptProtectData,
+    CryptUnprotectData, BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_HASH_LENGTH,
+    BCRYPT_OBJECT_LENGTH, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCRYPT_SHA256_ALGORITHM,
+    CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
+#[cfg(test)]
+use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows::Win32::Storage::FileSystem::{
     MoveFileExW, ReplaceFileW, MOVEFILE_WRITE_THROUGH, REPLACE_FILE_FLAGS,
 };
@@ -240,6 +241,7 @@ impl PadMemo {
         }
     }
 
+    #[cfg(test)]
     pub fn protect_with_envelope(&mut self, envelope: Vec<u8>) -> Result<(), StorageError> {
         if self.tombstone || self.protected_envelope().is_some() {
             return Err(StorageError::InvalidFormat);
@@ -1531,6 +1533,7 @@ impl PadStore {
     /// atomically publish it while retaining one protected recovery copy.
     pub fn write_protected<F>(
         &self,
+        transfer_memo: Option<u64>,
         expected: &PadDocument,
         next: &PadDocument,
         encrypted_v3: &[u8],
@@ -1539,11 +1542,14 @@ impl PadStore {
     where
         F: FnMut(&Path) -> Result<([u8; VAULT_ID_LEN], PadDocument), StorageError>,
     {
-        self.write_protected_with_hook(expected, next, encrypted_v3, open_v3, |_| Ok(()))
+        self.write_protected_with_hook(transfer_memo, expected, next, encrypted_v3, open_v3, |_| {
+            Ok(())
+        })
     }
 
     fn write_protected_with_hook<F, H>(
         &self,
+        transfer_memo: Option<u64>,
         expected: &PadDocument,
         next: &PadDocument,
         encrypted_v3: &[u8],
@@ -1578,6 +1584,35 @@ impl PadStore {
         if loaded.document != *expected {
             return Err(StorageError::StaleProtectedDocument);
         }
+        // Ordinary saves must never strip an inner envelope. A confirmed
+        // transfer is scoped to one memo in this exact authenticated vault
+        // generation. Everything else, including identity and sync metadata,
+        // must match the previous snapshot.
+        if let Some(id) = transfer_memo {
+            let before = expected.find(id).ok_or(StorageError::InvalidFormat)?;
+            let after = next.find(id).ok_or(StorageError::InvalidFormat)?;
+            if before.protected_envelope().is_none()
+                || before.tombstone
+                || after.plain_content().is_none()
+                || after.tombstone
+                || expected.generation.checked_add(1) != Some(next.generation)
+                || expected.sort != next.sort
+                || expected.memos.len() != next.memos.len()
+                || expected.memos.iter().zip(&next.memos).any(|(old, new)| {
+                    if old.id == id {
+                        old.id != new.id
+                            || old.created_ms != new.created_ms
+                            || old.updated_ms != new.updated_ms
+                            || old.order != new.order
+                            || old.remote_sha != new.remote_sha
+                    } else {
+                        old != new
+                    }
+                })
+            {
+                return Err(StorageError::InvalidFormat);
+            }
+        }
         let mut protects_plain = false;
         for before in &expected.memos {
             let after = next.find(before.id).ok_or(StorageError::InvalidFormat)?;
@@ -1587,6 +1622,7 @@ impl PadStore {
             if before.protected_envelope().is_some()
                 && !after.tombstone
                 && after.protected_envelope().is_none()
+                && transfer_memo != Some(before.id)
             {
                 return Err(StorageError::InvalidFormat);
             }
@@ -2147,6 +2183,7 @@ impl PadStore {
     /// before sealing any memo; `verify` must authenticate every sealed memo.
     /// The legacy backup and temp are retired before v4 replaces the primary,
     /// so an older reader cannot downgrade through its fallback copies.
+    #[cfg(test)]
     pub fn migrate_to_v4<P, V>(
         &self,
         expected: &PadDocument,
@@ -2160,6 +2197,7 @@ impl PadStore {
         self.migrate_to_v4_with_hook(expected, prepare, &mut verify, |_| Ok(()))
     }
 
+    #[cfg(test)]
     fn migrate_to_v4_with_hook<P, V, H>(
         &self,
         expected: &PadDocument,
@@ -2710,6 +2748,7 @@ fn pause_after_draft_for_test_at(path: &Path, budget: Duration) -> Result<(), St
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum V4MigrationPoint {
     BackupStaged,
@@ -2721,6 +2760,7 @@ enum V4MigrationPoint {
     MarkerPublished,
 }
 
+#[cfg(test)]
 fn verify_v4<V>(document: &PadDocument, verify: &mut V) -> Result<(), StorageError>
 where
     V: FnMut([u8; 16], u64, &[u8]) -> Result<(), StorageError>,
@@ -4403,6 +4443,7 @@ mod tests {
         let (directory, store, old) = migrated_store();
         let next = one("draft title", "draft body", 2);
         let interrupted = store.write_protected_with_hook(
+            None,
             &old,
             &next,
             b"new encrypted payload",
@@ -4438,7 +4479,7 @@ mod tests {
         // durable draft remains. The encrypted candidate is reverified.
         fs::write(&store.protected_temp, b"torn ordinary temp").unwrap();
         store
-            .write_protected(&old, &next, b"new encrypted payload", |path| {
+            .write_protected(None, &old, &next, b"new encrypted payload", |path| {
                 open_protected_test(&old, &next, path)
             })
             .unwrap();
@@ -4526,6 +4567,7 @@ mod tests {
         let next = one("next", "body", 2);
         let mut held_draft = None;
         let result = store.write_protected_with_hook(
+            None,
             &old,
             &next,
             b"new encrypted payload",
@@ -4652,7 +4694,7 @@ mod tests {
             Err(StorageError::ProtectedVerification)
         ));
         assert!(matches!(
-            store.write_protected(&old, &next, b"new encrypted payload", |path| {
+            store.write_protected(None, &old, &next, b"new encrypted payload", |path| {
                 let (_, document) = open_protected_test(&old, &next, path)?;
                 Ok(([9; VAULT_ID_LEN], document))
             }),
@@ -4759,14 +4801,14 @@ mod tests {
         let next = one("later", "second", 2);
         let stale = one("stale", "first", 1);
         assert!(matches!(
-            store.write_protected(&stale, &next, b"new encrypted payload", |path| {
+            store.write_protected(None, &stale, &next, b"new encrypted payload", |path| {
                 open_protected_test(&old, &next, path)
             }),
             Err(StorageError::StaleProtectedDocument)
         ));
         assert!(!store.protected_temp.exists());
         assert!(matches!(
-            store.write_protected(&old, &next, b"new encrypted payload", |path| {
+            store.write_protected(None, &old, &next, b"new encrypted payload", |path| {
                 let (id, document) = open_protected_test(&old, &next, path)?;
                 Ok((
                     if path == store.protected_temp.as_path() {
@@ -4789,7 +4831,7 @@ mod tests {
         fs::remove_file(&store.protected_temp).unwrap();
         assert_eq!(
             store
-                .write_protected(&old, &next, b"new encrypted payload", |path| {
+                .write_protected(None, &old, &next, b"new encrypted payload", |path| {
                     open_protected_test(&old, &next, path)
                 })
                 .unwrap(),
@@ -4809,7 +4851,7 @@ mod tests {
         assert!(matches!(store.load(), Err(StorageError::ProtectedCutover)));
         fs::write(&store.protected_path, b"corrupt primary").unwrap();
         assert!(matches!(
-            store.write_protected(&old, &next, b"new encrypted payload", |path| {
+            store.write_protected(None, &old, &next, b"new encrypted payload", |path| {
                 open_protected_test(&old, &next, path)
             }),
             Err(StorageError::ProtectedVerification)
@@ -4827,6 +4869,7 @@ mod tests {
             let (directory, store, old) = migrated_store();
             let next = one("later", "second", 2);
             let result = store.write_protected_with_hook(
+                None,
                 &old,
                 &next,
                 b"new encrypted payload",
@@ -4874,6 +4917,7 @@ mod tests {
         let finish = Arc::clone(&release);
         let writer = thread::spawn(move || {
             thread_store.write_protected_with_hook(
+                None,
                 &thread_old,
                 &thread_next,
                 b"new encrypted payload",
@@ -4892,7 +4936,7 @@ mod tests {
             .load_protected(|path| open_protected_test(&old, &next, path))
             .is_err());
         assert!(store
-            .write_protected(&old, &next, b"new encrypted payload", |path| {
+            .write_protected(None, &old, &next, b"new encrypted payload", |path| {
                 open_protected_test(&old, &next, path)
             })
             .is_err());
@@ -4947,7 +4991,7 @@ mod tests {
             }
         };
         store
-            .write_protected(&old, &first, b"new encrypted payload", open_first)
+            .write_protected(None, &old, &first, b"new encrypted payload", open_first)
             .unwrap();
         assert_eq!(
             read_protected_memo_floor(&store.protected_memo_floor).unwrap(),
@@ -4982,16 +5026,13 @@ mod tests {
         second.generation = 3;
         second.memos[1].protect_with_envelope(vec![2; 32]).unwrap();
         store
-            .write_protected(
-                &first,
-                &second,
-                b"third encrypted payload",
-                |path| match fs::read(path)?.as_slice() {
+            .write_protected(None, &first, &second, b"third encrypted payload", |path| {
+                match fs::read(path)?.as_slice() {
                     b"new encrypted payload" => Ok((TEST_VAULT_ID, first.clone())),
                     b"third encrypted payload" => Ok((TEST_VAULT_ID, second.clone())),
                     _ => Err(StorageError::ProtectedVerification),
-                },
-            )
+                }
+            })
             .unwrap();
         assert_eq!(
             read_protected_memo_floor(&store.protected_memo_floor).unwrap(),
@@ -5005,16 +5046,13 @@ mod tests {
         later.generation = 4;
         later.sort = PadSort::Created;
         store
-            .write_protected(
-                &second,
-                &later,
-                b"fourth encrypted payload",
-                |path| match fs::read(path)?.as_slice() {
+            .write_protected(None, &second, &later, b"fourth encrypted payload", |path| {
+                match fs::read(path)?.as_slice() {
                     b"third encrypted payload" => Ok((TEST_VAULT_ID, second.clone())),
                     b"fourth encrypted payload" => Ok((TEST_VAULT_ID, later.clone())),
                     _ => Err(StorageError::ProtectedVerification),
-                },
-            )
+                }
+            })
             .unwrap();
         assert_eq!(
             store
@@ -5038,6 +5076,68 @@ mod tests {
     }
 
     #[test]
+    fn memo_transfer_only_changes_one_envelope_in_the_exact_whole_pad_snapshot() {
+        let (directory, store, old) = migrated_store();
+        let mut legacy = old.clone();
+        legacy.document_id = TEST_VAULT_ID;
+        legacy.generation += 1;
+        legacy.memos.push(PadMemo::new(2, "second", "body", 2));
+        for memo in &mut legacy.memos {
+            memo.protect_with_envelope(vec![memo.id as u8; 32]).unwrap();
+        }
+        store
+            .write_protected(None, &old, &legacy, b"new encrypted payload", |path| {
+                open_protected_test(&old, &legacy, path)
+            })
+            .unwrap();
+        let mut next = legacy.clone();
+        next.generation += 1;
+        next.memos[0].content = old.memos[0].content.clone();
+        let write = |id, candidate: &PadDocument| {
+            store.write_protected(id, &legacy, candidate, b"transferred vault", |path| {
+                match fs::read(path)?.as_slice() {
+                    b"new encrypted payload" => Ok((TEST_VAULT_ID, legacy.clone())),
+                    b"transferred vault" => Ok((TEST_VAULT_ID, candidate.clone())),
+                    _ => Err(StorageError::ProtectedVerification),
+                }
+            })
+        };
+        for id in [None, Some(2), Some(3)] {
+            assert!(matches!(write(id, &next), Err(StorageError::InvalidFormat)));
+        }
+        let mut extra = next.clone();
+        extra.memos[1].content = old.memos[0].content.clone();
+        assert!(matches!(
+            write(Some(1), &extra),
+            Err(StorageError::InvalidFormat)
+        ));
+        let mut renamed = next.clone();
+        renamed.memos[0].order += 1;
+        assert!(matches!(
+            write(Some(1), &renamed),
+            Err(StorageError::InvalidFormat)
+        ));
+        assert_eq!(
+            fs::read(&store.protected_path).unwrap(),
+            b"new encrypted payload"
+        );
+        assert_eq!(write(Some(1), &next).unwrap(), WriteOutcome::Replaced);
+        assert!(matches!(
+            write(Some(1), &next),
+            Err(StorageError::StaleProtectedDocument)
+        ));
+        assert_eq!(
+            fs::read(&store.protected_path).unwrap(),
+            b"transferred vault"
+        );
+        assert_eq!(
+            fs::read(&store.protected_backup).unwrap(),
+            b"new encrypted payload"
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn v3_memo_protection_interruption_after_floor_recovers_only_new_copy() {
         for point in [
             ProtectedWritePoint::RecoveryStaged,
@@ -5050,6 +5150,7 @@ mod tests {
             next.generation += 1;
             next.memos[0].protect_with_envelope(vec![4; 32]).unwrap();
             let result = store.write_protected_with_hook(
+                None,
                 &old,
                 &next,
                 b"new encrypted payload",
@@ -5705,13 +5806,17 @@ mod tests {
             .protect_with_envelope(b"second independent envelope".to_vec())
             .unwrap();
         store
-            .write_protected(&expected, &next, b"updated whole-pad ciphertext", |path| {
-                match fs::read(path)?.as_slice() {
+            .write_protected(
+                None,
+                &expected,
+                &next,
+                b"updated whole-pad ciphertext",
+                |path| match fs::read(path)?.as_slice() {
                     b"new whole-pad ciphertext" => Ok((TEST_VAULT_ID, expected.clone())),
                     b"updated whole-pad ciphertext" => Ok((TEST_VAULT_ID, next.clone())),
                     _ => Err(StorageError::ProtectedVerification),
-                }
-            })
+                },
+            )
             .unwrap();
         assert_eq!(next.document_id, expected.document_id);
         assert_eq!(
@@ -5970,6 +6075,7 @@ mod tests {
         let next = one("new", "saved after password change", 2);
         store
             .write_protected(
+                None,
                 &document,
                 &next,
                 b"updated rotated envelope",
@@ -6104,7 +6210,7 @@ mod tests {
             .edit("after recovery", "old password remains active", 3)
             .unwrap();
         store
-            .write_protected(&document, &next, b"new encrypted payload", |path| {
+            .write_protected(None, &document, &next, b"new encrypted payload", |path| {
                 open_protected_test(&document, &next, path)
             })
             .unwrap();

@@ -87,6 +87,8 @@ fn delete_overlay_style() -> WINDOW_STYLE {
 struct Layout {
     width: i32,
     height: i32,
+    /// Choose a side of the caret using the tallest page seen while visible.
+    placement_height: i32,
     row_height: i32,
     footer_height: i32,
     padding: i32,
@@ -132,6 +134,7 @@ struct PaintState {
     detail: Option<CandidateDetail>,
     layout: Option<PopupLayout>,
     candidate_layout: Option<Layout>,
+    layout_dpi: u32,
     revision: u64,
     delete_history: SyncSender<HistoryDeleteRequest>,
     commit_candidate: SyncSender<CandidateCommitRequest>,
@@ -224,6 +227,7 @@ impl CandidateWindow {
             detail: None,
             layout: None,
             candidate_layout: None,
+            layout_dpi: 0,
             revision: 0,
             delete_history,
             commit_candidate,
@@ -262,7 +266,14 @@ impl CandidateWindow {
         }
 
         let current_dpi = dpi(self.window);
-        let candidate_layout = layout(candidates, current_dpi);
+        let work = monitor_work_area(anchor);
+        let candidate_layout = stable_layout(
+            layout(candidates, current_dpi),
+            self.state
+                .candidate_layout
+                .filter(|_| self.state.visible && self.state.layout_dpi == current_dpi),
+            work.right.saturating_sub(work.left),
+        );
         // Details are optional and strictly source-backed by the protocol. A
         // malformed value is deliberately omitted rather than partially drawn.
         let detail = ui
@@ -270,7 +281,6 @@ impl CandidateWindow {
             .as_ref()
             .filter(|detail| detail.validate().is_ok());
         let surface = selected_surface(candidates).unwrap_or("");
-        let work = monitor_work_area(anchor);
         let detail_layout = detail.map(|detail| {
             detail_layout(
                 surface,
@@ -295,6 +305,7 @@ impl CandidateWindow {
         self.state.detail = detail.cloned();
         self.state.layout = Some(placed.layout);
         self.state.candidate_layout = Some(candidate_layout);
+        self.state.layout_dpi = current_dpi;
         self.state.revision = ui.revision;
         self.state.visible = true;
         self.state.accessibility.update(candidates, detail);
@@ -631,15 +642,33 @@ fn popup_placement(
     detail_layout: Option<DetailLayout>,
     work: RECT,
 ) -> PopupPlacement {
-    let candidates = place_candidates(
-        anchor,
-        document,
-        candidate_layout.width,
-        candidate_layout.height,
-        work,
-        candidate_layout.gap,
-        candidate_layout.detour,
-    );
+    let place_page = |height| {
+        place_candidates(
+            anchor,
+            document,
+            candidate_layout.width,
+            height,
+            work,
+            candidate_layout.gap,
+            candidate_layout.detour,
+        )
+    };
+    let mut candidates = place_page(candidate_layout.placement_height);
+    if candidate_layout.placement_height > candidate_layout.height {
+        // A short last page should stay above the text if the full page had
+        // to go there. Never reserve blank rows or compromise text clearance.
+        if covers_composition(candidates, anchor)
+            || covers_document(candidates, document)
+            || candidates.top < work.top
+            || candidates.bottom > work.bottom
+        {
+            candidates = place_page(candidate_layout.height);
+        } else if candidates.bottom <= anchor.top {
+            candidates.top = candidates.bottom.saturating_sub(candidate_layout.height);
+        } else {
+            candidates.bottom = candidates.top.saturating_add(candidate_layout.height);
+        }
+    }
     // An auxiliary pane is never worth covering the editable area either --
     // but only while the list itself managed to clear it. Once the list had
     // to fall back and cover the box, suppressing the detail as well would
@@ -874,7 +903,8 @@ fn refresh_delete_overlay_for_dpi(state: &mut PaintState) -> bool {
         hide_delete_overlay(state.delete_overlay);
         return false;
     };
-    let layout = layout(candidates, dpi(state.display_window));
+    state.layout_dpi = dpi(state.display_window);
+    let layout = layout(candidates, state.layout_dpi);
     popup.candidates.right = popup.candidates.left.saturating_add(layout.width);
     popup.candidates.bottom = popup.candidates.top.saturating_add(layout.height);
     let targets = candidate_row_targets(candidates, popup, layout);
@@ -1309,7 +1339,7 @@ fn draw_delete_overlay(
     palette: Palette,
 ) {
     for target in history_delete_targets(candidates, popup, layout) {
-        let selected = target.candidate_index == usize::from(candidates.selected);
+        let selected = highlighted(candidates, target.candidate_index);
         fill_color(
             dc,
             &target.hit,
@@ -1325,6 +1355,18 @@ fn draw_delete_overlay(
             palette.action,
             layout.history_delete_stroke,
         );
+    }
+}
+
+fn highlighted(candidates: &CandidateList, index: usize) -> bool {
+    !candidates.is_suggestion_preview() && index == usize::from(candidates.selected)
+}
+
+fn footer_label(candidates: &CandidateList) -> &'static str {
+    match candidates.kind {
+        CandidateKind::Conversion => "変換中",
+        CandidateKind::Suggestion if candidates.is_suggestion_preview() => "予測・未選択",
+        CandidateKind::Suggestion => "予測・選択中",
     }
 }
 
@@ -1378,7 +1420,7 @@ fn draw(
                     .saturating_mul((row_index as i32).saturating_add(1)),
             ),
         };
-        let selected = global_index == usize::from(candidates.selected);
+        let selected = highlighted(candidates, global_index);
         fill_color(
             dc,
             &row,
@@ -1403,7 +1445,11 @@ fn draw(
         };
         text(
             dc,
-            number_label(global_index.saturating_sub(page.start)),
+            if candidates.is_suggestion_preview() {
+                ""
+            } else {
+                number_label(global_index.saturating_sub(page.start))
+            },
             number_rect,
             if selected {
                 palette.selected_ink
@@ -1464,13 +1510,12 @@ fn draw(
     // If selecting the support font fails, the already selected valid font is
     // retained for the footer rather than continuing with an invalid object.
     let _ = select_font(dc, support_font);
-    let label = match candidates.kind {
-        CandidateKind::Conversion => "変換",
-        CandidateKind::Suggestion => "予測",
-    };
+    let label = footer_label(candidates);
     let label_rect = RECT {
         left: footer.left.saturating_add(layout.padding),
-        right: footer.left.saturating_add(layout.width / 2),
+        right: footer
+            .left
+            .saturating_add(footer.right.saturating_sub(footer.left) / 2),
         ..footer
     };
     text(dc, label, label_rect, palette.annotation, DT_LEFT);
@@ -1537,6 +1582,17 @@ fn draw(
     }
 }
 
+/// A shorter spelling must not pull the right edge back toward the caret.
+/// Retain only geometry while visible. Hit targets and height always follow
+/// the actual rows, and a monitor change must not carry an oversized width.
+fn stable_layout(mut next: Layout, previous: Option<Layout>, work_width: i32) -> Layout {
+    if let Some(previous) = previous {
+        next.width = next.width.max(previous.width.min(work_width));
+        next.placement_height = next.height.max(previous.placement_height);
+    }
+    next
+}
+
 fn layout(candidates: &CandidateList, dpi: u32) -> Layout {
     // Size from the complete current page even when compact presentation only
     // paints the selected row. Selection changes must never make the popup or
@@ -1568,14 +1624,14 @@ fn layout(candidates: &CandidateList, dpi: u32) -> Layout {
         .saturating_add(annotation_width_96);
     let width_96 = content_width_96.clamp(MIN_WIDTH_96, MAX_WIDTH_96);
     let rows = i32::try_from(candidates.visible_range().len()).unwrap_or(i32::MAX);
+    // Round the rows and footer separately, as in draw, even at fractional DPI.
+    let height = scaled(ROW_HEIGHT_96, dpi)
+        .saturating_mul(rows)
+        .saturating_add(scaled(FOOTER_HEIGHT_96, dpi));
     Layout {
         width: scaled(width_96, dpi),
-        // Build the total from the separately rounded rows and footer used by
-        // `draw`. Rounding the aggregate can otherwise leave an unpainted gap
-        // between the last row and footer at non-integral DPI scales.
-        height: scaled(ROW_HEIGHT_96, dpi)
-            .saturating_mul(rows)
-            .saturating_add(scaled(FOOTER_HEIGHT_96, dpi)),
+        height,
+        placement_height: height,
         row_height: scaled(ROW_HEIGHT_96, dpi),
         footer_height: scaled(FOOTER_HEIGHT_96, dpi),
         padding: scaled(PADDING_96, dpi),

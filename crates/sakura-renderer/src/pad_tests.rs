@@ -69,6 +69,60 @@ fn width_of(rect: RECT) -> i32 {
     rect.right.saturating_sub(rect.left)
 }
 
+#[test]
+fn compact_auth_controls_fit_and_do_not_overlap_at_fractional_dpi() {
+    for dpi in [96, 120, 144, 168, 192] {
+        for form in [
+            Form::Unlock,
+            Form::UnlockKey,
+            Form::Enroll,
+            Form::EnrollKey,
+            Form::Legacy,
+            Form::LegacyKey,
+            Form::Recovery,
+            Form::Check,
+        ] {
+            let area = client(pad_auth_ui::WIDTH, form.height(), dpi);
+            let plan = form.layout(area, dpi);
+            let mut visible = vec![
+                plan.badge,
+                plan.title,
+                plan.message,
+                plan.primary,
+                plan.method,
+            ];
+            if !matches!(form, Form::Unlock | Form::UnlockKey) {
+                visible.push(plan.secondary);
+            }
+            if form == Form::Enroll {
+                visible.push(plan.label);
+            }
+            if matches!(form, Form::Legacy | Form::LegacyKey | Form::Enroll) {
+                visible.push(plan.confirm_label);
+            }
+            for frame in [plan.input, plan.confirm] {
+                if !is_empty(frame) {
+                    let edit = pad_auth_ui::edit(frame, dpi);
+                    assert!(!is_empty(edit) && contains(frame, edit));
+                    visible.push(frame);
+                }
+            }
+            for (index, &control) in visible.iter().enumerate() {
+                assert!(
+                    !is_empty(control) && contains(area, control),
+                    "{form:?} at {dpi} DPI"
+                );
+                for &other in &visible[..index] {
+                    assert!(
+                        !overlaps(control, other),
+                        "{form:?} at {dpi} DPI: {control:?} vs {other:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn client(width_96: i32, height_96: i32, dpi: u32) -> RECT {
     RECT {
         left: 0,
@@ -135,7 +189,7 @@ fn a_long_reading_widens_the_status_slot_but_never_starves_the_title() {
                 // One device pixel of reading: something to say, and a
                 // slot no narrower than the one a time and a save state
                 // were sized for.
-                let resting = layout(area, dpi, pane, 1);
+                let resting = layout(area, dpi, pane, 1, true);
                 let Some(resting_status) = resting.status else {
                     continue;
                 };
@@ -146,7 +200,7 @@ fn a_long_reading_widens_the_status_slot_but_never_starves_the_title() {
                 );
 
                 let sentence = scaled(220, dpi);
-                let widened = layout(area, dpi, pane, sentence);
+                let widened = layout(area, dpi, pane, sentence, true);
                 let status = widened.status.expect("the slot does not disappear");
                 assert!(
                     width_of(status) >= width_of(resting_status),
@@ -170,7 +224,7 @@ fn a_long_reading_widens_the_status_slot_but_never_starves_the_title() {
 
                 // Asking for more than the window holds is answered with
                 // what the title can spare, not with the title's own room.
-                let greedy = layout(area, dpi, pane, 4_000);
+                let greedy = layout(area, dpi, pane, 4_000, true);
                 let title = greedy.title.expect("the two-pane row always has a title");
                 assert!(
                     width_of(title) >= scaled(TITLE_MIN_96, dpi),
@@ -196,12 +250,12 @@ fn a_silent_row_gives_its_slot_back_to_the_name() {
         for width in [360, 519, 520, 640, 1280] {
             for pane in [PadPane::List, PadPane::Editor] {
                 let area = client(width, 520, dpi);
-                let silent = layout(area, dpi, pane, 0);
+                let silent = layout(area, dpi, pane, 0, true);
                 assert!(
                     silent.status.is_none(),
                     "an empty reading keeps no slot at {width} @ {dpi} ({pane:?})"
                 );
-                let speaking = layout(area, dpi, pane, 1);
+                let speaking = layout(area, dpi, pane, 1, true);
                 if let (Some(silent_title), Some(speaking_title)) = (silent.title, speaking.title) {
                     assert!(
                         width_of(silent_title) >= width_of(speaking_title),
@@ -235,15 +289,15 @@ fn the_two_pane_shape_begins_exactly_at_the_breakpoint() {
     for dpi in DPIS {
         for pane in [PadPane::List, PadPane::Editor] {
             assert!(
-                !layout(client(519, 400, dpi), dpi, pane, 0).wide,
+                !layout(client(519, 400, dpi), dpi, pane, 0, true).wide,
                 "519 logical px at {dpi} DPI must stay one pane"
             );
             assert!(
-                layout(client(520, 400, dpi), dpi, pane, 0).wide,
+                layout(client(520, 400, dpi), dpi, pane, 0, true).wide,
                 "520 logical px at {dpi} DPI must be two panes"
             );
             assert!(
-                layout(client(521, 400, dpi), dpi, pane, 0).wide,
+                layout(client(521, 400, dpi), dpi, pane, 0, true).wide,
                 "521 logical px at {dpi} DPI must be two panes"
             );
         }
@@ -259,7 +313,7 @@ fn no_two_controls_overlap_at_any_dpi_or_width() {
             for height in [360, 520, 900] {
                 for pane in [PadPane::List, PadPane::Editor] {
                     for want in wants(dpi) {
-                        let plan = layout(client(width, height, dpi), dpi, pane, want);
+                        let plan = layout(client(width, height, dpi), dpi, pane, want, true);
                         let placed = leaves(&plan);
                         for (index, (name, rect)) in placed.iter().enumerate() {
                             assert!(
@@ -289,7 +343,7 @@ fn every_control_stays_inside_the_client_area() {
             for pane in [PadPane::List, PadPane::Editor] {
                 for want in wants(dpi) {
                     let area = client(width, 520, dpi);
-                    let plan = layout(area, dpi, pane, want);
+                    let plan = layout(area, dpi, pane, want, true);
                     for (name, rect) in leaves(&plan) {
                         assert!(
                             contains(area, rect),
@@ -311,7 +365,7 @@ fn every_control_stays_inside_the_client_area() {
 #[test]
 fn each_shape_shows_exactly_the_panes_it_promises() {
     for dpi in DPIS {
-        let narrow_list = layout(client(500, 520, dpi), dpi, PadPane::List, 0);
+        let narrow_list = layout(client(500, 520, dpi), dpi, PadPane::List, 0, true);
         assert!(narrow_list.header.is_some() && narrow_list.menu.is_some());
         assert!(narrow_list.search.is_some() && narrow_list.list.is_some());
         assert!(narrow_list.title.is_none() && narrow_list.body.is_none());
@@ -321,7 +375,7 @@ fn each_shape_shows_exactly_the_panes_it_promises() {
             "with no memo open the header says which list this is"
         );
 
-        let narrow_editor = layout(client(500, 520, dpi), dpi, PadPane::Editor, 0);
+        let narrow_editor = layout(client(500, 520, dpi), dpi, PadPane::Editor, 0, true);
         assert!(narrow_editor.header.is_some() && narrow_editor.menu.is_some());
         assert!(narrow_editor.search.is_none() && narrow_editor.list.is_none());
         assert!(narrow_editor.title.is_some() && narrow_editor.body.is_some());
@@ -331,19 +385,19 @@ fn each_shape_shows_exactly_the_panes_it_promises() {
         );
 
         assert!(
-            layout(client(500, 520, dpi), dpi, PadPane::Editor, 1)
+            layout(client(500, 520, dpi), dpi, PadPane::Editor, 1, true)
                 .status
                 .is_some(),
             "the folded editor has somewhere to report from"
         );
-        let roomy = layout(client(1280, 520, dpi), dpi, PadPane::Editor, 1);
+        let roomy = layout(client(1280, 520, dpi), dpi, PadPane::Editor, 1, true);
         assert!(
             roomy.status.is_some() && roomy.count.is_some(),
             "given room, the editor's row carries both readings"
         );
 
         for pane in [PadPane::List, PadPane::Editor] {
-            let wide = layout(client(720, 520, dpi), dpi, pane, 0);
+            let wide = layout(client(720, 520, dpi), dpi, pane, 0, true);
             assert!(wide.menu.is_none(), "a resident list needs no toggle");
             assert!(
                 wide.header.is_none() && wide.header_title.is_none(),
@@ -404,7 +458,10 @@ fn overflow_and_memo_lock_use_distinct_icons_and_hints() {
         button_face(OVERFLOW_ID, false).map(|face| face.icon),
         Some(PadIcon::More)
     );
-    assert_eq!(hint(MEMO_PROTECT_ID), Some("このメモだけを保護または解除"));
+    assert_eq!(
+        hint(MEMO_PROTECT_ID),
+        Some("旧形式のメモを解除・ロック、または Pad 全体の保護へ移行")
+    );
     assert_eq!(
         hint(OVERFLOW_ID),
         Some("GitHub 同期と Pad 全体の設定を開く")
@@ -420,7 +477,7 @@ fn overflow_and_memo_lock_use_distinct_icons_and_hints() {
 #[test]
 fn copying_and_deleting_follow_the_memo_between_the_shapes() {
     for dpi in DPIS {
-        let wide = layout(client(720, 520, dpi), dpi, PadPane::List, 0);
+        let wide = layout(client(720, 520, dpi), dpi, PadPane::List, 0, true);
         let meta = wide.meta.expect("the two-pane editor carries a first row");
         assert!(contains(meta, wide.copy));
         assert!(contains(meta, wide.delete));
@@ -429,7 +486,7 @@ fn copying_and_deleting_follow_the_memo_between_the_shapes() {
             "the bar belongs to the list column in the two-pane shape"
         );
 
-        let narrow = layout(client(500, 520, dpi), dpi, PadPane::Editor, 0);
+        let narrow = layout(client(500, 520, dpi), dpi, PadPane::Editor, 0, true);
         assert!(contains(narrow.bottom, narrow.copy));
         assert!(contains(narrow.bottom, narrow.delete));
         assert!(
@@ -440,14 +497,28 @@ fn copying_and_deleting_follow_the_memo_between_the_shapes() {
 }
 
 #[test]
+fn ordinary_memos_have_no_lock_button_and_reclaim_its_title_space() {
+    for dpi in DPIS {
+        for width in [490, 830] {
+            let area = client(width, 520, dpi);
+            let normal = layout(area, dpi, PadPane::Editor, 0, false);
+            let legacy = layout(area, dpi, PadPane::Editor, 0, true);
+            assert!(is_empty(normal.memo_protect));
+            assert!(!is_empty(legacy.memo_protect));
+            assert!(normal.title.unwrap().right > legacy.title.unwrap().right);
+        }
+    }
+}
+
+#[test]
 fn overflow_stays_in_list_bar_and_memo_lock_stays_with_editor() {
     for dpi in DPIS {
-        let wide = layout(client(760, 520, dpi), dpi, PadPane::Editor, 0);
+        let wide = layout(client(760, 520, dpi), dpi, PadPane::Editor, 0, true);
         assert!(contains(wide.bottom, wide.overflow));
         assert!(contains(wide.meta.expect("editor head"), wide.memo_protect));
         assert!(wide.memo_protect.right <= wide.copy.left);
 
-        let list = layout(client(500, 520, dpi), dpi, PadPane::List, 0);
+        let list = layout(client(500, 520, dpi), dpi, PadPane::List, 0, true);
         assert!(contains(list.bottom, list.overflow));
         assert_eq!(
             list.overflow.right,
@@ -458,7 +529,7 @@ fn overflow_stays_in_list_bar_and_memo_lock_stays_with_editor() {
         assert!(is_empty(list.copy));
         assert!(is_empty(list.delete));
 
-        let editor = layout(client(500, 520, dpi), dpi, PadPane::Editor, 0);
+        let editor = layout(client(500, 520, dpi), dpi, PadPane::Editor, 0, true);
         assert!(editor.menu.is_some(), "menu returns to the list's overflow");
         assert!(contains(
             editor.header.expect("folded editor header"),
@@ -496,7 +567,7 @@ fn every_band_contains_the_controls_it_owns() {
     for dpi in DPIS {
         for width in [480, 520, 1280] {
             for pane in [PadPane::List, PadPane::Editor] {
-                let plan = layout(client(width, 520, dpi), dpi, pane, 0);
+                let plan = layout(client(width, 520, dpi), dpi, pane, 0, true);
                 // The header exists only in the folded shape, and whatever
                 // it holds belongs to it.
                 for (name, rect) in [("menu", plan.menu), ("header_title", plan.header_title)] {
@@ -571,7 +642,7 @@ fn no_control_covers_the_rules_the_pad_paints() {
                     right: scaled(width, dpi),
                     bottom: scaled(600, dpi),
                 };
-                let plan = layout(client, dpi, pane, 0);
+                let plan = layout(client, dpi, pane, 0, true);
                 for (band, occupants) in [
                     (
                         plan.header,
@@ -640,7 +711,7 @@ fn paper_covers_the_editor_and_stops_at_the_chrome() {
     for dpi in DPIS {
         for width in [360, 519, 520, 640, 900] {
             for pane in [PadPane::List, PadPane::Editor] {
-                let plan = layout(client(width, 420, dpi), dpi, pane, 0);
+                let plan = layout(client(width, 420, dpi), dpi, pane, 0, true);
                 let Some(paper) = plan.paper else {
                     assert!(
                         plan.body.is_none(),
@@ -709,7 +780,7 @@ fn a_degenerate_client_produces_empty_rectangles_not_inverted_ones() {
     ] {
         for dpi in DPIS {
             for pane in [PadPane::List, PadPane::Editor] {
-                let plan = layout(area, dpi, pane, 0);
+                let plan = layout(area, dpi, pane, 0, true);
                 for (name, rect) in leaves(&plan) {
                     assert!(
                         rect.right >= rect.left && rect.bottom >= rect.top,
@@ -775,7 +846,7 @@ fn memo_copy_of_open_memo_is_protected() {
         dirty: false,
         revision: 0,
     };
-    match memo_copy(Some(&open), None) {
+    match memo_copy(Some(&open), None, false) {
         MemoCopy::Copy { markdown, privacy } => {
             assert_eq!(privacy, ClipboardPrivacy::Protected);
             assert_eq!(markdown.as_str(), "# 秘密\n\n本文");
@@ -790,7 +861,7 @@ fn memo_copy_of_open_memo_is_protected() {
         dirty: false,
         revision: 0,
     };
-    match memo_copy(Some(&blank_title), None) {
+    match memo_copy(Some(&blank_title), None, false) {
         MemoCopy::Copy { markdown, privacy } => {
             assert_eq!(privacy, ClipboardPrivacy::Protected);
             assert_eq!(markdown.as_str(), "本文");
@@ -803,7 +874,7 @@ fn memo_copy_of_open_memo_is_protected() {
 #[test]
 fn memo_copy_of_plain_memo_is_normal() {
     let memo = PadMemo::new(3, "題名", "内容", 0);
-    match memo_copy(None, Some(&memo)) {
+    match memo_copy(None, Some(&memo), false) {
         MemoCopy::Copy { markdown, privacy } => {
             assert_eq!(privacy, ClipboardPrivacy::Normal);
             assert_eq!(markdown.as_str(), "# 題名\n\n内容");
@@ -811,13 +882,23 @@ fn memo_copy_of_plain_memo_is_normal() {
         _ => panic!("a plain memo must produce a copy"),
     }
     let blank_title = PadMemo::new(4, "", "内容", 0);
-    match memo_copy(None, Some(&blank_title)) {
+    match memo_copy(None, Some(&blank_title), false) {
         MemoCopy::Copy { markdown, privacy } => {
             assert_eq!(privacy, ClipboardPrivacy::Normal);
             assert_eq!(markdown.as_str(), "内容");
         }
         _ => panic!("a plain memo must produce a copy"),
     }
+}
+
+#[test]
+fn whole_pad_memo_copy_uses_protected_clipboard_even_after_migration() {
+    let memo = PadMemo::new(1, "題名", "本文", 0);
+    let MemoCopy::Copy { privacy, markdown } = memo_copy(None, Some(&memo), true) else {
+        panic!("whole-Pad copy");
+    };
+    assert_eq!(privacy, ClipboardPrivacy::Protected);
+    assert_eq!(markdown.as_str(), "# 題名\n\n本文");
 }
 
 /// K4: a protected memo that is not open copies nothing, and no memo at all
@@ -828,8 +909,8 @@ fn memo_copy_of_locked_protected_memo_needs_unlock() {
     memo.protect_with_envelope(vec![1; 32])
         .expect("protect the memo");
     assert!(matches!(
-        memo_copy(None, Some(&memo)),
+        memo_copy(None, Some(&memo), false),
         MemoCopy::NeedsUnlock
     ));
-    assert!(matches!(memo_copy(None, None), MemoCopy::Missing));
+    assert!(matches!(memo_copy(None, None, false), MemoCopy::Missing));
 }

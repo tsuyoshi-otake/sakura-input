@@ -181,7 +181,8 @@ unsafe extern "system" {
 #[ignore = "real renderer process; requires an interactive Windows desktop"]
 fn selected_detail_is_fresh_complete_and_noninteractive_over_an_owned_pipe() {
     let app_data = IsolatedAppData::new("candidate-detail-uia");
-    let initial = state(1, 0, None, anchor(120, 120));
+    let mut initial = state(1, 0, None, anchor(120, 120));
+    initial.candidates.as_mut().unwrap().presentation = CandidatePresentation::Compact;
     let mut engine = FixtureEngine::new(initial);
     let renderer_path = PathBuf::from(env!("CARGO_BIN_EXE_sakura_renderer"));
     let renderer = Command::new(&renderer_path)
@@ -213,7 +214,27 @@ fn selected_detail_is_fresh_complete_and_noninteractive_over_an_owned_pipe() {
             .expect("candidate popup UIA element")
     };
     assert_noninteractive_popup(popup, &element);
+    let preview = wait_for_name(&element, "preview, no selection");
+    assert!(!preview.contains("(selected)"));
+    assert!(preview.contains("Candidate 9 of 18"));
     let initial_rect = window_rect(popup);
+    let probe = candidate_appearance_probe(popup);
+    if !probe.high_contrast_enabled {
+        wait_for_candidate_selected_color(popup, COLORREF(0x0035_3535), "passive preview", probe);
+    }
+    // Same items and same index. Only the presentation changes on first Tab.
+    engine.publish(state(2, 0, None, anchor(120, 120)));
+    let focused = wait_for_name(&element, "selected 1 of 18");
+    assert!(focused.contains("Candidate 1 of 18 (selected)"));
+    assert_eq!(window_rect(popup), initial_rect);
+    // UIA is published before the paint message. Wait for the actual repaint,
+    // including on a high-contrast desktop with a custom highlight.
+    wait_for_candidate_selected_color(
+        popup,
+        expected_candidate_selected(AppearanceTheme::Dark, probe),
+        "first Tab",
+        probe,
+    );
     let mut monitor_info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -232,7 +253,7 @@ fn selected_detail_is_fresh_complete_and_noninteractive_over_an_owned_pipe() {
     // Complete source-backed preview: UIA must include the complete text and
     // must not claim there is more source text when the flag is false.
     let full = detail("complete-definition", false, 0);
-    engine.publish(state(2, 0, Some(full), anchor(120, 120)));
+    engine.publish(state(3, 0, Some(full), anchor(120, 120)));
     let full_name = wait_for_name(&element, "complete-definition");
     assert!(!full_name.contains("Definition continues."));
     let short_detail_rect = wait_for_wider_window(popup, initial_rect.right - initial_rect.left);
@@ -246,7 +267,7 @@ fn selected_detail_is_fresh_complete_and_noninteractive_over_an_owned_pipe() {
     // retains the original 880-character UIA payload.
     let long_definition = format!("long-complete-definition-{}", "x".repeat(160));
     engine.publish(state(
-        3,
+        4,
         0,
         Some(detail(&long_definition, false, 0)),
         anchor(120, 120),
@@ -266,7 +287,7 @@ fn selected_detail_is_fresh_complete_and_noninteractive_over_an_owned_pipe() {
 
     let oversized_definition = format!("oversized-complete-definition-{}", "x".repeat(880));
     engine.publish(state(
-        4,
+        5,
         0,
         Some(detail(&oversized_definition, false, 0)),
         anchor(120, 120),
@@ -281,7 +302,7 @@ fn selected_detail_is_fresh_complete_and_noninteractive_over_an_owned_pipe() {
 
     // An update for a different selected candidate with no detail must clear
     // the prior detail rather than leave the old text associated with B.
-    engine.publish(state(5, 1, None, anchor(120, 120)));
+    engine.publish(state(6, 1, None, anchor(120, 120)));
     let cleared_name = wait_for_name(&element, "selected 2 of 18");
     assert!(
         !cleared_name.contains("Detail for selected candidate"),
@@ -291,7 +312,7 @@ fn selected_detail_is_fresh_complete_and_noninteractive_over_an_owned_pipe() {
 
     // A truncated wire preview must keep the explicit continuation marker.
     let truncated = detail("preview-definition", true, 0b1111);
-    engine.publish(state(6, 1, Some(truncated), anchor(120, 120)));
+    engine.publish(state(7, 1, Some(truncated), anchor(120, 120)));
     let truncated_name = wait_for_name(&element, "preview-definition");
     assert!(truncated_name.contains("Definition continues."));
 

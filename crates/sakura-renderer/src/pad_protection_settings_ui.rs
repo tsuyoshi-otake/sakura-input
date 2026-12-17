@@ -7,12 +7,20 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Once;
 
+use crate::pad_auth_ui::{self, Button};
+use crate::theme::{fill_color, font, font_weighted, palette, scaled, select_font};
+use sakura_proto::AppearanceTheme;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SelectObject, SetBkColor,
+    SetTextColor, HBRUSH, HDC, HFONT, PAINTSTRUCT,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, GetSysColorBrush, MonitorFromWindow, COLOR_WINDOW, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::Controls::EM_SETLIMITTEXT;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -24,8 +32,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsDialogMessageW, IsWindow, LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
     BS_DEFPUSHBUTTON, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HMENU, IDC_ARROW, MSG, SW_SHOW,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_NCDESTROY, WNDCLASSW, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_NCDESTROY, WNDCLASSW, WS_CAPTION, WS_CHILD,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, BS_OWNERDRAW, EN_KILLFOCUS, EN_SETFOCUS, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
+    WM_DRAWITEM, WM_PAINT, WM_SETFONT, WS_CLIPCHILDREN,
 };
 use zeroize::Zeroizing;
 
@@ -38,8 +50,8 @@ const ACCEPT_ID: u16 = 404;
 const CANCEL_ID: u16 = 405;
 const MAX_PASSWORD_UTF16_UNITS: usize = 256;
 const MAX_PASSWORD_BYTES: usize = 1024;
-const WIDTH: i32 = 510;
-const HEIGHT: i32 = 350;
+const WIDTH: i32 = 428;
+const HEIGHT: i32 = 314;
 const CHOOSER_WIDTH: i32 = 480;
 const CHOOSER_HEIGHT: i32 = 195;
 const CHOOSE_PASSWORD_ID: u16 = 411;
@@ -266,8 +278,13 @@ pub struct PasswordChange {
     pub new_password: Zeroizing<String>,
 }
 
-#[derive(Default)]
 struct DialogState {
+    dpi: u32,
+    theme: AppearanceTheme,
+    small: HFONT,
+    heading: HFONT,
+    surface: HBRUSH,
+    paper: HBRUSH,
     old: HWND,
     new: HWND,
     confirm: HWND,
@@ -275,9 +292,28 @@ struct DialogState {
     result: Option<PasswordChange>,
 }
 
+impl Drop for DialogState {
+    fn drop(&mut self) {
+        // SAFETY: all four objects are owned by this modal call. The dialog
+        // and its children have been destroyed before the state is dropped.
+        unsafe {
+            for font in [self.small, self.heading] {
+                if !font.is_invalid() {
+                    let _ = DeleteObject(font.into());
+                }
+            }
+            for brush in [self.surface, self.paper] {
+                if !brush.is_invalid() {
+                    let _ = DeleteObject(brush.into());
+                }
+            }
+        }
+    }
+}
+
 /// Prompt for the current and replacement passwords. `None` means Cancel,
 /// Esc, shutdown, or inability to create the native dialog. No change is made.
-pub fn prompt_password_change(parent: HWND) -> Option<PasswordChange> {
+pub fn prompt_password_change(parent: HWND, theme: AppearanceTheme) -> Option<PasswordChange> {
     static REGISTER: Once = Once::new();
     REGISTER.call_once(|| {
         // SAFETY: the static class name and callback live for the process.
@@ -302,8 +338,8 @@ pub fn prompt_password_change(parent: HWND) -> Option<PasswordChange> {
         CreateWindowExW(
             Default::default(),
             CLASS,
-            windows::core::w!("Sakura Pad · パスワード変更"),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            windows::core::w!("Sakura Pad"),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
             x,
             y,
             width,
@@ -315,7 +351,29 @@ pub fn prompt_password_change(parent: HWND) -> Option<PasswordChange> {
         )
     }
     .ok()?;
-    let mut state = DialogState::default();
+    crate::pad_caption::hide_icon(dialog);
+    crate::pad_caption::dress(dialog, theme);
+    let colors = palette(theme);
+    // SAFETY: owned by the state until the modal dialog has closed.
+    let (surface, paper) = unsafe {
+        (
+            CreateSolidBrush(colors.surface),
+            CreateSolidBrush(colors.paper),
+        )
+    };
+    let mut state = DialogState {
+        theme,
+        dpi: dpi as u32,
+        surface,
+        paper,
+        small: font(scale(14)),
+        heading: font_weighted(scale(16), 600),
+        old: HWND::default(),
+        new: HWND::default(),
+        confirm: HWND::default(),
+        status: HWND::default(),
+        result: None,
+    };
     // SAFETY: the stack state remains live through the nested message loop;
     // WM_NCDESTROY removes the pointer before it can be dropped.
     unsafe {
@@ -444,105 +502,74 @@ fn create_controls(
     state: &mut DialogState,
     scale: impl Fn(i32) -> i32,
 ) -> windows::core::Result<()> {
-    child(
-        dialog,
-        windows::core::w!("STATIC"),
-        windows::core::w!("Sakura Pad 全体の解除パスワードを変更します。"),
-        24,
-        18,
-        460,
-        24,
-        0,
-        0,
-        &scale,
+    let label = |value, x, y, width, height, font: HFONT| -> windows::core::Result<HWND> {
+        let hwnd = child(
+            dialog,
+            windows::core::w!("STATIC"),
+            value,
+            x,
+            y,
+            width,
+            height,
+            0,
+            0,
+            &scale,
+        )?;
+        // SAFETY: state owns this font until all labels are destroyed.
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
+        }
+        Ok(hwnd)
+    };
+    label(
+        windows::core::w!("パスワードの変更"),
+        66,
+        22,
+        300,
+        26,
+        state.heading,
     )?;
-    child(
-        dialog,
-        windows::core::w!("STATIC"),
-        windows::core::w!("変更後は新しいパスワードで Pad 全体を開きます。"),
-        24,
-        43,
-        460,
-        24,
-        0,
-        0,
-        &scale,
-    )?;
-    child(
-        dialog,
-        windows::core::w!("STATIC"),
-        windows::core::w!("現在のパスワード"),
-        24,
-        85,
-        155,
-        24,
-        0,
-        0,
-        &scale,
-    )?;
-    state.old = password_edit(dialog, OLD_ID, 85, &scale)?;
-    child(
-        dialog,
-        windows::core::w!("STATIC"),
-        windows::core::w!("新しいパスワード"),
-        24,
-        130,
-        155,
-        24,
-        0,
-        0,
-        &scale,
-    )?;
-    state.new = password_edit(dialog, NEW_ID, 130, &scale)?;
-    child(
-        dialog,
-        windows::core::w!("STATIC"),
-        windows::core::w!("新しいパスワード（確認）"),
-        24,
-        175,
-        180,
-        24,
-        0,
-        0,
-        &scale,
-    )?;
-    state.confirm = password_edit(dialog, CONFIRM_ID, 175, &scale)?;
-    state.status = child(
-        dialog,
-        windows::core::w!("STATIC"),
-        windows::core::w!(""),
-        24,
-        225,
-        460,
-        30,
-        0,
-        0,
-        &scale,
-    )?;
-    child(
-        dialog,
-        windows::core::w!("BUTTON"),
-        windows::core::w!("変更する"),
-        270,
-        270,
-        100,
-        32,
-        ACCEPT_ID,
-        WS_TABSTOP.0 as i32 | BS_DEFPUSHBUTTON,
-        &scale,
-    )?;
-    child(
-        dialog,
-        windows::core::w!("BUTTON"),
-        windows::core::w!("キャンセル"),
-        382,
-        270,
-        100,
-        32,
-        CANCEL_ID,
-        WS_TABSTOP.0 as i32,
-        &scale,
-    )?;
+    let mut edits = [HWND::default(); 3];
+    for (i, (id, caption)) in [
+        (OLD_ID, windows::core::w!("現在のパスワード")),
+        (NEW_ID, windows::core::w!("新しいパスワード")),
+        (CONFIRM_ID, windows::core::w!("もう一度入力")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = 60 + i as i32 * 46;
+        label(caption, 24, y + 8, 124, 24, state.small)?;
+        edits[i] = password_edit(dialog, id, y, &scale)?;
+        // SAFETY: state owns the font until the native edits are gone.
+        unsafe {
+            let _ = SendMessageW(
+                edits[i],
+                WM_SETFONT,
+                Some(WPARAM(state.heading.0 as usize)),
+                None,
+            );
+        }
+    }
+    [state.old, state.new, state.confirm] = edits;
+    state.status = label(windows::core::w!(""), 24, 194, 380, 34, state.small)?;
+    for (caption, id, left) in [
+        (windows::core::w!("変更する"), ACCEPT_ID, 276),
+        (windows::core::w!("キャンセル"), CANCEL_ID, 148),
+    ] {
+        child(
+            dialog,
+            windows::core::w!("BUTTON"),
+            caption,
+            left,
+            230,
+            118,
+            36,
+            id,
+            WS_TABSTOP.0 as i32 | BS_OWNERDRAW,
+            &scale,
+        )?;
+    }
     Ok(())
 }
 
@@ -556,12 +583,12 @@ fn password_edit(
         dialog,
         windows::core::w!("EDIT"),
         windows::core::w!(""),
-        205,
-        y - 3,
-        278,
-        28,
+        158,
+        y + 7,
+        226,
+        22,
         id,
-        WS_TABSTOP.0 as i32 | WS_BORDER.0 as i32 | ES_AUTOHSCROLL | ES_PASSWORD,
+        WS_TABSTOP.0 as i32 | ES_AUTOHSCROLL | ES_PASSWORD,
         scale,
     )?;
     // SAFETY: the live edit accepts ordinary paste, bounded to the Pad UI's
@@ -618,6 +645,86 @@ extern "system" fn procedure(dialog: HWND, message: u32, w: WPARAM, l: LPARAM) -
     // in WM_NCDESTROY. Creation messages safely use DefWindowProcW.
     let state = unsafe { GetWindowLongPtrW(dialog, GWLP_USERDATA) as *mut DialogState };
     match message {
+        WM_PAINT if !state.is_null() => {
+            // SAFETY: the dialog owns the paint cycle and all three edits.
+            unsafe {
+                let state = &*state;
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(dialog, &mut ps);
+                let mut client = RECT::default();
+                let _ = GetClientRect(dialog, &mut client);
+                let colors = palette(state.theme);
+                fill_color(dc, &client, colors.surface);
+                let rect = |x, y, w, h| RECT {
+                    left: scaled(x, state.dpi),
+                    top: scaled(y, state.dpi),
+                    right: scaled(x + w, state.dpi),
+                    bottom: scaled(y + h, state.dpi),
+                };
+                pad_auth_ui::badge(dc, rect(24, 16, 32, 32), colors, state.dpi);
+                let focus = GetFocus();
+                for (i, edit) in [state.old, state.new, state.confirm]
+                    .into_iter()
+                    .enumerate()
+                {
+                    pad_auth_ui::field(
+                        dc,
+                        rect(148, 60 + i as i32 * 46, 246, 36),
+                        edit == focus,
+                        colors,
+                        state.dpi,
+                    );
+                }
+                let _ = EndPaint(dialog, &ps);
+            }
+            return LRESULT(0);
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT if !state.is_null() => {
+            // SAFETY: these brushes live until all child controls are gone.
+            unsafe {
+                let state = &*state;
+                let colors = palette(state.theme);
+                let dc = HDC(w.0 as *mut c_void);
+                let field = message == WM_CTLCOLOREDIT;
+                let _ = SetBkColor(dc, if field { colors.paper } else { colors.surface });
+                let _ = SetTextColor(
+                    dc,
+                    if l.0 == state.status.0 as isize {
+                        colors.danger
+                    } else {
+                        colors.ink
+                    },
+                );
+                return LRESULT(if field { state.paper } else { state.surface }.0 as isize);
+            }
+        }
+        WM_DRAWITEM if !state.is_null() && l.0 != 0 => {
+            // SAFETY: the dialog has just two owner-drawn pushbuttons.
+            unsafe {
+                let state = &*state;
+                let item = &*(l.0 as *const DRAWITEMSTRUCT);
+                let (label, kind, font) = if item.CtlID == ACCEPT_ID as u32 {
+                    ("変更する", Button::Primary, state.heading)
+                } else {
+                    ("キャンセル", Button::Secondary, state.small)
+                };
+                let old = select_font(item.hDC, font);
+                pad_auth_ui::button(item, label, kind, palette(state.theme), state.dpi);
+                if let Some(old) = old {
+                    let _ = SelectObject(item.hDC, old);
+                }
+            }
+            return LRESULT(1);
+        }
+        WM_COMMAND
+            if !state.is_null() && matches!((w.0 >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) =>
+        {
+            // SAFETY: only the nonsecret frame around the native edit changes.
+            unsafe {
+                let _ = InvalidateRect(Some(dialog), None, false);
+            }
+            return LRESULT(0);
+        }
         WM_COMMAND if !state.is_null() => match (w.0 & 0xffff) as u16 {
             ACCEPT_ID | 1 => {
                 // SAFETY: this modal call exclusively owns the live state.

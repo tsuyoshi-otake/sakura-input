@@ -17,7 +17,6 @@
 //! the two Sakura-owned windows cannot drift into two products.
 
 use std::cell::Cell;
-use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -34,11 +33,10 @@ use sakura_proto::PadIdleLockTimeout;
 use windows::core::{Result, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleBitmap, CreateCompatibleDC, CreatePatternBrush, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, GetDC, InvalidateRect, RedrawWindow,
-    ReleaseDC, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_END_ELLIPSIS,
-    DT_LEFT, DT_RIGHT, HBRUSH, HDC, HFONT, OPAQUE, PAINTSTRUCT, PS_SOLID, RDW_ALLCHILDREN,
-    RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, TRANSPARENT,
+    BeginPaint, CreateCompatibleBitmap, CreateCompatibleDC, CreatePatternBrush, CreateSolidBrush,
+    DeleteDC, DeleteObject, EndPaint, GetDC, InvalidateRect, RedrawWindow, ReleaseDC, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, HBRUSH, HDC, HFONT,
+    OPAQUE, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, TRANSPARENT,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
@@ -75,14 +73,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT, WM_GETMINMAXINFO, WM_GETTEXTLENGTH,
     WM_KEYDOWN, WM_KILLFOCUS, WM_MEASUREITEM, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS,
     WM_SETFONT, WM_SETTEXT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_THEMECHANGED,
-    WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WNDPROC, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WTS_SESSION_LOCK,
+    WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WTS_SESSION_LOCK,
 };
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::memo_protection::{
     classify_envelope, MemoEnvelopeFormat, MemoError, MemoProtectionSession,
 };
+use crate::pad_auth_ui::{self, Button as AuthButton, Form};
 use crate::pad_caption;
 use crate::pad_clipboard::{copy_to_clipboard, ClipboardPrivacy};
 use crate::pad_crypto_client::PadCryptoCancellation;
@@ -97,16 +96,17 @@ use crate::pad_protection::{
 use crate::pad_protection_settings_ui::{self, ProtectionSettingsAction};
 use crate::pad_rail;
 use crate::pad_storage::{
-    now_ms, MemoPayloadV1, PadDocument, PadMemo, PadStore, SaveStatus, StorageError, StorageWorker,
-    MAX_BODY_UTF16_UNITS, MAX_MEMOS, MAX_TITLE_UTF16_UNITS, SHUTDOWN_FLUSH_BUDGET,
+    now_ms, MemoPayloadV1, PadDocument, PadMemo, PadMemoContent, PadStore, SaveStatus,
+    StorageError, StorageWorker, MAX_BODY_UTF16_UNITS, MAX_MEMOS, MAX_TITLE_UTF16_UNITS,
+    SHUTDOWN_FLUSH_BUDGET,
 };
 use crate::pad_tooltip::Tooltips;
 use crate::pad_totp_store::{EnrollmentStatus, PadTotpStore, TotpScope};
 use crate::pad_totp_ui;
 use crate::pad_webauthn::{Cancellation as HardwareCancellation, WebAuthnError};
 use crate::theme::{
-    fill_color, font, font_weighted, palette, scaled, select_font, text, text_width, Palette,
-    BODY_FONT_96, GAP_96, PADDING_96, SUPPORT_FONT_96,
+    fill_color, font, font_weighted, palette, rounded_box, scaled, select_font, text, text_width,
+    Palette, BODY_FONT_96, GAP_96, PADDING_96, SUPPORT_FONT_96,
 };
 
 pub const PAD_CLASS: PCWSTR = windows::core::w!("SakuraInputPad");
@@ -240,47 +240,6 @@ fn memo_totp_store(
         .map_err(|_| totp_unavailable())
 }
 
-fn authenticate_memo_for_setting(
-    window: HWND,
-    document_id: [u8; 16],
-    memo_id: u64,
-    envelope: Vec<u8>,
-    auth: MemoSettingAuth,
-) -> std::result::Result<(), &'static str> {
-    let mut session = MemoProtectionSession::new(document_id, memo_id, Duration::from_secs(15))
-        .map_err(|_| "このメモを認証できません")?;
-    let mut clear = if let Some(cancel) = auth.cancellation.as_ref() {
-        let derived = pad_hardware::derive_for_envelope(
-            window,
-            document_id,
-            memo_id,
-            &envelope,
-            Duration::from_secs(120),
-            cancel,
-        )
-        .map_err(|_| "セキュリティキーで認証できません")?;
-        if derived.requires_password {
-            session.unlock_with_password_and_prf(
-                auth.password,
-                &derived.credential_id,
-                derived.prf,
-                SecretBytes::new(envelope),
-            )
-        } else {
-            session.unlock_with_prf(
-                &derived.credential_id,
-                derived.prf,
-                SecretBytes::new(envelope),
-            )
-        }
-    } else {
-        session.unlock(auth.password, SecretBytes::new(envelope))
-    }
-    .map_err(|_| "このメモを認証できません")?;
-    clear.as_mut_slice().zeroize();
-    Ok(())
-}
-
 fn current_unix_seconds() -> std::result::Result<u64, ProtectionError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -370,6 +329,7 @@ const LOCK_STATUS_ID: u16 = 120;
 const LOCK_PASSWORD_LABEL_ID: u16 = 121;
 const SETTINGS_MENU_ID: u16 = 133;
 const GIT_SYNC_MENU_ID: u16 = 134;
+const PAD_PROTECTION_MENU_ID: u16 = 135;
 const SETTINGS_PAD_ARGUMENT: &str = "--pad";
 
 /// The installed renderer lives at `<root>/versions/<generation>/sakura_renderer.exe`.
@@ -427,9 +387,6 @@ enum EnrollPhase {
     Prompt,
     Running,
     PadRecoveryPrompt,
-    MemoProtectPrompt,
-    MemoProtectRunning,
-    MemoRecoveryPrompt,
     MemoUnlockPrompt,
     MemoUnlockRunning,
 }
@@ -572,9 +529,9 @@ impl ProtectionMethod {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Password => "保護方法: パスワード（変更）",
-            Self::SecurityKey => "保護方法: セキュリティキー（変更）",
-            Self::PasswordAndKey => "保護方法: パスワード + キー（変更）",
+            Self::Password => "パスワード（変更）",
+            Self::SecurityKey => "セキュリティキー（変更）",
+            Self::PasswordAndKey => "パスワード＋キー（変更）",
         }
     }
 }
@@ -604,9 +561,6 @@ impl Drop for OpenMemo {
 }
 
 enum MemoTaskResult {
-    RecoveryReady(Zeroizing<String>),
-    Created(std::result::Result<PadDocument, MemoCreateFailure>),
-    Prepared(std::result::Result<PadDocument, MemoError>),
     Unlocked(
         std::result::Result<
             (MemoProtectionSession, Zeroizing<String>, Zeroizing<String>),
@@ -614,28 +568,6 @@ enum MemoTaskResult {
         >,
     ),
     Resealed(std::result::Result<(MemoProtectionSession, Vec<u8>), MemoError>),
-    TotpStatus(std::result::Result<EnrollmentStatus, &'static str>),
-    TotpPrepared(std::result::Result<Zeroizing<String>, &'static str>),
-    TotpFinished(std::result::Result<&'static str, &'static str>),
-}
-
-struct MemoSettingAuth {
-    password: SecretBytes,
-    cancellation: Option<Arc<HardwareCancellation>>,
-}
-
-enum MemoTotpJob {
-    Status,
-    Begin(MemoSettingAuth),
-    Confirm(Zeroizing<String>),
-    Cancel,
-    Disable(MemoSettingAuth, Zeroizing<String>),
-}
-
-struct MemoCreateFailure {
-    message: String,
-    cutover_started: bool,
-    legacy_exact: bool,
 }
 
 struct MemoTaskCompletion {
@@ -643,76 +575,6 @@ struct MemoTaskCompletion {
     memo_id: u64,
     revision: u64,
     result: MemoTaskResult,
-}
-
-fn await_memo_recovery_confirmation(
-    sender: &Sender<MemoTaskCompletion>,
-    confirmation: &Receiver<bool>,
-    raw_window: isize,
-    epoch: u64,
-    memo_id: u64,
-    key: Zeroizing<String>,
-) -> bool {
-    if sender
-        .send(MemoTaskCompletion {
-            epoch,
-            memo_id,
-            revision: 0,
-            result: MemoTaskResult::RecoveryReady(key),
-        })
-        .is_err()
-    {
-        return false;
-    }
-    // SAFETY: the UI receiver verifies the epoch and selected memo before
-    // displaying the key. A destroyed HWND only makes posting fail.
-    unsafe {
-        let _ = PostMessageW(
-            Some(HWND(raw_window as *mut c_void)),
-            WM_PAD_MEMO_FINISHED,
-            WPARAM(0),
-            LPARAM(0),
-        );
-    }
-    confirmation
-        .recv_timeout(Duration::from_secs(600))
-        .is_ok_and(|approved| approved)
-}
-
-#[derive(Clone, Copy)]
-struct MemoHardwareScope {
-    parent: HWND,
-    document_id: [u8; 16],
-    memo_id: u64,
-}
-
-fn create_memo_envelope(
-    session: &mut MemoProtectionSession,
-    scope: MemoHardwareScope,
-    method: ProtectionMethod,
-    password: SecretBytes,
-    payload: SecretBytes,
-    cancellation: Option<&HardwareCancellation>,
-) -> std::result::Result<(SecretBytes, Zeroizing<String>), MemoError> {
-    match method {
-        ProtectionMethod::Password => session.create_with_recovery(password, payload),
-        ProtectionMethod::SecurityKey | ProtectionMethod::PasswordAndKey => {
-            let cancellation = cancellation.ok_or(MemoError::Unavailable)?;
-            let (credential_id, prf) = pad_hardware::register_and_derive(
-                scope.parent,
-                scope.document_id,
-                scope.memo_id,
-                Duration::from_secs(120),
-                cancellation,
-            )
-            .map_err(|_| MemoError::Unavailable)?;
-            if method == ProtectionMethod::SecurityKey {
-                session.create_with_prf(&credential_id, prf, payload)
-            } else {
-                session.create_with_password_and_prf(password, &credential_id, prf, payload)
-            }
-        }
-    }
 }
 
 struct EnrollCompletion {
@@ -829,7 +691,13 @@ fn is_empty(rect: RECT) -> bool {
 /// `status_want` is how wide the status reading is asking to be, in device
 /// pixels; zero asks for the resting width. The slot is never given so much
 /// that the title falls below its own minimum.
-pub(crate) fn layout(client: RECT, dpi: u32, pane: PadPane, status_want: i32) -> PadLayout {
+pub(crate) fn layout(
+    client: RECT,
+    dpi: u32,
+    pane: PadPane,
+    status_want: i32,
+    legacy_memo: bool,
+) -> PadLayout {
     let dpi = dpi.max(96);
     let pad = scaled(PADDING_96, dpi);
     let gap = scaled(GAP_96, dpi);
@@ -992,13 +860,22 @@ pub(crate) fn layout(client: RECT, dpi: u32, pane: PadPane, status_want: i32) ->
             };
             let delete = meta_glyph(meta.right.saturating_sub(pad));
             let copy = meta_glyph(delete.left.saturating_sub(gap));
-            let memo_protect = meta_glyph(copy.left.saturating_sub(gap));
+            let memo_protect = if legacy_memo {
+                meta_glyph(copy.left.saturating_sub(gap))
+            } else {
+                RECT::default()
+            };
             // The title is the heading of the row and the two readings beside it
             // are supports. A narrow editor column drops the supports — the length
             // before the time, because when a memo last changed is the more useful
             // of the two — rather than squeezing the heading into a stub.
             let text_left = meta.left.saturating_add(pad);
-            let right_edge = memo_protect.left.saturating_sub(gap);
+            let right_edge = (if legacy_memo {
+                memo_protect.left
+            } else {
+                copy.left
+            })
+            .saturating_sub(gap);
             let title_min = scaled(TITLE_MIN_96, dpi);
             let status_width = scaled(STATUS_WIDTH_96, dpi);
             let count_width = scaled(COUNT_WIDTH_96, dpi);
@@ -1077,7 +954,7 @@ pub(crate) fn layout(client: RECT, dpi: u32, pane: PadPane, status_want: i32) ->
             )
         } else {
             let band = header.unwrap_or(content);
-            let memo_protect = if shows_editor {
+            let memo_protect = if shows_editor && legacy_memo {
                 let glyph_top = centred(band, glyph);
                 within(
                     RECT {
@@ -1094,7 +971,7 @@ pub(crate) fn layout(client: RECT, dpi: u32, pane: PadPane, status_want: i32) ->
             let text_left = menu.map_or(band.left.saturating_add(pad), |menu| {
                 menu.right.saturating_add(gap)
             });
-            let text_right = if shows_editor {
+            let text_right = if shows_editor && legacy_memo {
                 memo_protect.left.saturating_sub(gap)
             } else {
                 band.right.saturating_sub(pad)
@@ -1516,6 +1393,8 @@ impl std::fmt::Debug for UnlockCompletion {
 #[allow(missing_debug_implementations)]
 struct PadState {
     locked: bool,
+    editor_size: Option<(i32, i32, u32)>,
+    last_auth_form: Option<Form>,
     v4_mode: bool,
     idle_lock_timeout: PadIdleLockTimeout,
     idle_lock_deadline: Option<Instant>,
@@ -1547,14 +1426,11 @@ struct PadState {
     memo_recovery: Option<MemoDraft>,
     memo_task_epoch: u64,
     memo_task_result: Option<Receiver<MemoTaskCompletion>>,
-    memo_recovery_confirmation: Option<Sender<bool>>,
     memo_unlock_with_recovery: bool,
-    memo_protection_method: ProtectionMethod,
     memo_cancel: Option<PadCryptoCancellation>,
     memo_hardware_cancel: Option<Arc<HardwareCancellation>>,
     memo_save_pending: Option<u64>,
-    memo_protect_pending: Option<PadDocument>,
-    mask_after_memo_protect: bool,
+    memo_transfer_pending: Option<PadDocument>,
     protected_clipboard_sequence: Option<u32>,
     menu: HWND,
     header_title: HWND,
@@ -1744,6 +1620,8 @@ impl PadWindow {
         };
         let mut state = Box::new(PadState {
             locked,
+            editor_size: None,
+            last_auth_form: None,
             v4_mode,
             idle_lock_timeout: PadIdleLockTimeout::default(),
             idle_lock_deadline: None,
@@ -1775,14 +1653,11 @@ impl PadWindow {
             memo_recovery: None,
             memo_task_epoch: 0,
             memo_task_result: None,
-            memo_recovery_confirmation: None,
             memo_unlock_with_recovery: false,
-            memo_protection_method: ProtectionMethod::Password,
             memo_cancel: None,
             memo_hardware_cancel: None,
             memo_save_pending: None,
-            memo_protect_pending: None,
-            mask_after_memo_protect: false,
+            memo_transfer_pending: None,
             protected_clipboard_sequence: None,
             menu: HWND::default(),
             header_title: HWND::default(),
@@ -1862,6 +1737,7 @@ impl PadWindow {
         // of window, and it is corrected here rather than at the first resize
         // so that the opening frame is already the right shape.
         resize_to_logical(hwnd);
+        state.fit_auth(hwnd);
         // SAFETY: hwnd is the live Pad window created above; USER32 owns the
         // session notification registration until Drop unregisters it.
         if let Err(error) = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }
@@ -1982,16 +1858,12 @@ impl PadWindow {
                 self.state.enroll_phase,
                 EnrollPhase::Prompt
                     | EnrollPhase::PadRecoveryPrompt
-                    | EnrollPhase::MemoProtectPrompt
-                    | EnrollPhase::MemoRecoveryPrompt
                     | EnrollPhase::MemoUnlockPrompt
             ) {
                 self.state.enroll_controls[2]
             } else if matches!(
                 self.state.enroll_phase,
-                EnrollPhase::Running
-                    | EnrollPhase::MemoProtectRunning
-                    | EnrollPhase::MemoUnlockRunning
+                EnrollPhase::Running | EnrollPhase::MemoUnlockRunning
             ) {
                 self.state.enroll_controls[0]
             } else if self.state.pane == PadPane::Editor || is_wide(self.hwnd) {
@@ -2520,27 +2392,51 @@ pub fn dialog_navigation(message: &MSG) -> bool {
         // SAFETY: this Pad-class top-level HWND owns the state pointer until
         // WM_NCDESTROY; a null pointer is treated as an uninitialized Pad.
         let state_ptr = unsafe { GetWindowLongPtrW(root, GWLP_USERDATA) as *const PadState };
-        if !state_ptr.is_null()
-            // SAFETY: the pointer is read only for this phase check before
-            // the synchronous command can mutate the state.
-            && unsafe {
-                matches!(
+        if !state_ptr.is_null() {
+            // SAFETY: copy the mode and focused control ID before dispatch.
+            let (locked, phase, id) = unsafe {
+                (
+                    (*state_ptr).locked,
                     (*state_ptr).enroll_phase,
-                    EnrollPhase::PadRecoveryPrompt | EnrollPhase::MemoRecoveryPrompt
+                    GetDlgCtrlID(message.hwnd) as u16,
                 )
-            }
-        {
-            let id = if message.wParam.0 == VK_RETURN.0 as usize {
-                ENROLL_SUBMIT_ID
-            } else {
-                ENROLL_CANCEL_ID
             };
-            // SAFETY: the live Pad processes this command synchronously and
-            // owns both the prompt and its current keyboard focus.
-            unsafe {
-                let _ = SendMessageW(root, WM_COMMAND, Some(WPARAM(id as usize)), None);
+            let enter = message.wParam.0 == VK_RETURN.0 as usize;
+            let command = match (locked, phase, enter, id) {
+                (true, _, true, LOCK_PASSWORD_ID | LOCK_UNLOCK_ID) => Some(LOCK_UNLOCK_ID),
+                (false, EnrollPhase::Prompt, true, ENROLL_PASSWORD_ID) => {
+                    // SAFETY: both live password edits belong to this prompt.
+                    unsafe {
+                        let _ = SetFocus(Some((*state_ptr).enroll_controls[4]));
+                    }
+                    return true;
+                }
+                (
+                    false,
+                    EnrollPhase::Prompt
+                    | EnrollPhase::MemoUnlockPrompt
+                    | EnrollPhase::PadRecoveryPrompt,
+                    true,
+                    ENROLL_PASSWORD_ID | ENROLL_CONFIRM_PASSWORD_ID | ENROLL_SUBMIT_ID,
+                ) => Some(ENROLL_SUBMIT_ID),
+                (
+                    false,
+                    EnrollPhase::Prompt
+                    | EnrollPhase::MemoUnlockPrompt
+                    | EnrollPhase::PadRecoveryPrompt,
+                    false,
+                    _,
+                ) => Some(ENROLL_CANCEL_ID),
+                _ => None,
+            };
+            if let Some(id) = command {
+                // SAFETY: the live Pad processes this command synchronously and
+                // owns both the prompt and its current keyboard focus.
+                unsafe {
+                    let _ = SendMessageW(root, WM_COMMAND, Some(WPARAM(id as usize)), None);
+                }
+                return true;
             }
-            return true;
         }
     }
     if select_all(message) {
@@ -2664,22 +2560,22 @@ fn create_controls(state: &mut PadState, parent: HWND) -> Result<()> {
         // too late for the first accessible frame.
         state.lock_headline = create_child(
             windows::core::w!("STATIC"),
-            windows::core::w!("Sakura Pad はロックされています"),
+            windows::core::w!("Sakura Pad のロック解除"),
             STATIC_CENTERED_ELLIPSIS,
             parent,
             LOCK_HEADLINE_ID,
         )?;
         state.lock_password_label = create_child(
             windows::core::w!("BUTTON"),
-            windows::core::w!("復旧キーに切替"),
-            WS_TABSTOP.0 as i32,
+            windows::core::w!("復旧キーを使う"),
+            WS_TABSTOP.0 as i32 | BS_OWNERDRAW,
             parent,
             LOCK_PASSWORD_LABEL_ID,
         )?;
         state.lock_password = create_child(
             windows::core::w!("EDIT"),
             windows::core::w!(""),
-            WS_TABSTOP.0 as i32 | WS_BORDER.0 as i32 | ES_LEFT | ES_AUTOHSCROLL | ES_PASSWORD,
+            WS_TABSTOP.0 as i32 | ES_LEFT | ES_AUTOHSCROLL | ES_PASSWORD,
             parent,
             LOCK_PASSWORD_ID,
         )?;
@@ -2696,7 +2592,7 @@ fn create_controls(state: &mut PadState, parent: HWND) -> Result<()> {
         state.lock_unlock = create_child(
             windows::core::w!("BUTTON"),
             windows::core::w!("解除"),
-            WS_TABSTOP.0 as i32,
+            WS_TABSTOP.0 as i32 | BS_OWNERDRAW,
             parent,
             LOCK_UNLOCK_ID,
         )?;
@@ -2704,23 +2600,15 @@ fn create_controls(state: &mut PadState, parent: HWND) -> Result<()> {
             windows::core::w!("STATIC"),
             if key_only {
                 windows::core::w!("セキュリティキーに触れて解除してください")
+            } else if state.pad_hardware_hint.is_some() {
+                windows::core::w!("パスワードを入力し、セキュリティキーに触れてください")
             } else {
-                windows::core::w!("解除情報を入力してください")
+                windows::core::w!("パスワードを入力してください")
             },
-            STATIC_CENTERED_ELLIPSIS,
+            0,
             parent,
             LOCK_STATUS_ID,
         )?;
-        let method_label = if state.pad_hardware_hint.is_some() {
-            if key_only {
-                "セキュリティキーで解除 · 復旧キーに切替"
-            } else {
-                "パスワード + キーで解除 · 復旧キーに切替"
-            }
-        } else {
-            "パスワードで解除 · 復旧キーに切替"
-        };
-        set_control_text(state.lock_password_label, method_label);
         if key_only {
             // SAFETY: the edit is a live child of this locked Pad; a key-only
             // credential has no password text for UI Automation to expose.
@@ -2750,7 +2638,7 @@ fn create_controls(state: &mut PadState, parent: HWND) -> Result<()> {
     state.overflow = button(windows::core::w!("その他"), OVERFLOW_ID)?;
     state.copy = button(windows::core::w!("Markdown としてコピー"), COPY_ID)?;
     state.delete = button(windows::core::w!("削除"), DELETE_ID)?;
-    state.memo_protect = button(windows::core::w!("このメモの保護と解除"), MEMO_PROTECT_ID)?;
+    state.memo_protect = button(windows::core::w!("旧形式のメモを解除"), MEMO_PROTECT_ID)?;
 
     // The pointer gets a sentence for each drawn face. The window text above
     // stays the short name, because that is what a screen reader announces
@@ -2932,7 +2820,7 @@ fn is_wide(window: HWND) -> bool {
     if unsafe { GetClientRect(window, &mut client) }.is_err() {
         return false;
     }
-    layout(client, dpi_of(window), PadPane::List, 0).wide
+    layout(client, dpi_of(window), PadPane::List, 0, false).wide
 }
 
 fn set_control_text(window: HWND, value: &str) {
@@ -3003,12 +2891,11 @@ enum MemoCopy {
 
 /// Decides the copy for Pad's copy button.
 ///
-/// An open memo is always a protected memo in the unlocked state, so its copy
-/// is [`ClipboardPrivacy::Protected`]; a plain memo in the list is
-/// [`ClipboardPrivacy::Normal`]. A protected memo that is not open needs an
-/// unlock, and an absent memo copies nothing. The text shape is unchanged:
+/// Both an unlocked legacy memo and any memo in a whole-Pad vault require
+/// protected clipboard handling. A locked memo never supplies text.
+/// The text shape is unchanged:
 /// `# {title}\n\n{body}`, or the body alone when the title is blank.
-fn memo_copy(open: Option<&OpenMemo>, active: Option<&PadMemo>) -> MemoCopy {
+fn memo_copy(open: Option<&OpenMemo>, active: Option<&PadMemo>, whole_pad: bool) -> MemoCopy {
     if let Some(open) = open {
         let markdown = if open.title.trim().is_empty() {
             (*open.body).clone()
@@ -3033,8 +2920,102 @@ fn memo_copy(open: Option<&OpenMemo>, active: Option<&PadMemo>) -> MemoCopy {
     };
     MemoCopy::Copy {
         markdown: Zeroizing::new(markdown),
-        privacy: ClipboardPrivacy::Normal,
+        privacy: if whole_pad {
+            ClipboardPrivacy::Protected
+        } else {
+            ClipboardPrivacy::Normal
+        },
     }
+}
+
+impl PadState {
+    fn auth_form(&self) -> Option<Form> {
+        if self.locked {
+            let key = self
+                .pad_hardware_hint
+                .as_ref()
+                .is_some_and(|hint| !hint.requires_password)
+                && !self.pad_unlock_with_recovery;
+            return Some(if key { Form::UnlockKey } else { Form::Unlock });
+        }
+        match self.enroll_phase {
+            EnrollPhase::None => None,
+            EnrollPhase::MemoUnlockPrompt | EnrollPhase::MemoUnlockRunning => {
+                let key = !self.memo_unlock_with_recovery
+                    && self
+                        .document
+                        .find(self.active)
+                        .and_then(PadMemo::protected_envelope)
+                        .is_some_and(|bytes| classify_envelope(bytes) == MemoEnvelopeFormat::PrfV3);
+                Some(if key { Form::LegacyKey } else { Form::Legacy })
+            }
+            EnrollPhase::PadRecoveryPrompt => Some(
+                if matches!(
+                    self.recovery_copy_check,
+                    Some(RecoveryCopyCheck::Awaiting(_))
+                ) {
+                    Form::Check
+                } else {
+                    Form::Recovery
+                },
+            ),
+            EnrollPhase::Running => self.last_auth_form,
+            EnrollPhase::Prompt => Some(if self.pad_protection_method.uses_password() {
+                Form::Enroll
+            } else {
+                Form::EnrollKey
+            }),
+        }
+    }
+
+    /// Only a mode transition resizes the top-level window. WM_SIZE itself
+    /// places children without overwriting the user's previous editor size.
+    fn fit_auth(&mut self, window: HWND) {
+        let form = self.auth_form();
+        if form != self.last_auth_form {
+            let dpi = dpi_of(window);
+            let mut bounds = RECT::default();
+            // SAFETY: the Pad owns this live window and stack rectangle.
+            if self.editor_size.is_none() && unsafe { GetWindowRect(window, &mut bounds) }.is_ok() {
+                self.editor_size =
+                    Some((bounds.right - bounds.left, bounds.bottom - bounds.top, dpi));
+            }
+            self.last_auth_form = form;
+            if let Some(form) = form {
+                let (width, height) = auth_window_size(form, dpi);
+                pad_auth_ui::resize(window, width, height);
+            } else if let Some((width, height, from)) = self.editor_size.take() {
+                let rescale = |pixels: i32| {
+                    ((pixels as i64 * dpi as i64 + from as i64 / 2) / from as i64) as i32
+                };
+                pad_auth_ui::resize(window, rescale(width), rescale(height));
+            }
+        }
+        update_layout(self, window);
+        // SAFETY: field outlines belong to the live parent, not the EDIT.
+        unsafe {
+            let _ = InvalidateRect(Some(window), None, false);
+        }
+    }
+}
+
+fn auth_window_size(form: Form, dpi: u32) -> (i32, i32) {
+    let mut bounds = RECT {
+        right: scaled(pad_auth_ui::WIDTH, dpi),
+        bottom: scaled(form.height(), dpi),
+        ..Default::default()
+    };
+    // SAFETY: this is the Pad's actual top-level style and an owned RECT.
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(
+            &mut bounds,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            false,
+            WINDOW_EX_STYLE::default(),
+            dpi,
+        );
+    }
+    (bounds.right - bounds.left, bounds.bottom - bounds.top)
 }
 
 fn update_layout(state: &PadState, window: HWND) {
@@ -3044,150 +3025,57 @@ fn update_layout(state: &PadState, window: HWND) {
         return;
     }
     let dpi = dpi_of(window);
-    if state.locked {
-        let width = (client.right - client.left).max(0);
-        let center = client.left + width / 2;
-        let field_width = scaled(320, dpi).min((width - scaled(32, dpi)).max(1));
-        let left = center - field_width / 2;
-        let top = client.top + ((client.bottom - client.top - scaled(180, dpi)) / 2).max(0);
-        let height = scaled(30, dpi);
-        let placements = [
-            (
-                state.lock_headline,
-                RECT {
-                    left,
-                    top,
-                    right: left + field_width,
-                    bottom: top + height,
-                },
-            ),
-            (
-                state.lock_password_label,
-                RECT {
-                    left,
-                    top: top + scaled(38, dpi),
-                    right: left + field_width,
-                    bottom: top + scaled(38, dpi) + height,
-                },
-            ),
-            (
-                state.lock_password,
-                RECT {
-                    left,
-                    top: top + scaled(70, dpi),
-                    right: left + field_width,
-                    bottom: top + scaled(70, dpi) + height,
-                },
-            ),
-            (
-                state.lock_unlock,
-                RECT {
-                    left,
-                    top: top + scaled(110, dpi),
-                    right: left + field_width,
-                    bottom: top + scaled(110, dpi) + height,
-                },
-            ),
-            (
-                state.lock_status,
-                RECT {
-                    left,
-                    top: top + scaled(150, dpi),
-                    right: left + field_width,
-                    bottom: top + scaled(150, dpi) + height,
-                },
-            ),
-        ];
-        // SAFETY: all lock controls are live children of this window.
-        unsafe {
-            for (child, rect) in placements {
-                let _ = SetWindowPos(
-                    child,
-                    None,
-                    rect.left,
-                    rect.top,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
-        }
-        return;
-    }
-    if state.enroll_phase != EnrollPhase::None {
-        let width = (client.right - client.left).max(0);
-        let height = (client.bottom - client.top).max(0);
-        let recovery = matches!(
-            state.enroll_phase,
-            EnrollPhase::PadRecoveryPrompt | EnrollPhase::MemoRecoveryPrompt
-        );
-        let recovery_check = recovery
-            && matches!(
-                state.recovery_copy_check,
-                Some(RecoveryCopyCheck::Awaiting(_))
-            );
-        let field_width =
-            scaled(if recovery { 440 } else { 360 }, dpi).min((width - scaled(32, dpi)).max(1));
-        let left = client.left + (width - field_width) / 2;
-        let top = client.top
-            + ((height
-                - scaled(
-                    if recovery_check {
-                        220
-                    } else if recovery {
-                        320
-                    } else {
-                        326
-                    },
-                    dpi,
-                ))
-                / 2)
-            .max(0);
-        let line = scaled(30, dpi);
-        let offsets = if recovery_check {
-            [0, 40, 72, 0, 0, 120, 120, 170, 0]
-        } else if recovery {
-            [0, 42, 72, 0, 0, 210, 210, 258, 0]
-        } else {
-            [0, 40, 100, 140, 170, 220, 220, 268, 70]
-        };
-        for (index, child) in state.enroll_controls.iter().enumerate() {
+    if let Some(form) = state.auth_form() {
+        let plan = form.layout(client, dpi);
+        let place = |child: HWND, rect: RECT| {
             if child.is_invalid() {
-                continue;
+                return;
             }
-            let y = top + scaled(offsets[index], dpi);
-            let control_height = if recovery && !recovery_check && index == 2 {
-                scaled(104, dpi)
-            } else {
-                line
-            };
-            let (x, w) = match index {
-                5 => (left, (field_width - scaled(8, dpi)) / 2),
-                6 => (
-                    left + (field_width + scaled(8, dpi)) / 2,
-                    (field_width - scaled(8, dpi)) / 2,
-                ),
-                _ => (left, field_width),
-            };
-            // SAFETY: child is a live Pad child in the current layout and the
-            // coordinates are bounded by the computed Pad client rectangle.
+            // SAFETY: these live controls belong to the active Pad prompt.
+            // A mode-specific hidden field is shown only by its mode switch.
             unsafe {
-                let _ = SetWindowPos(
-                    *child,
-                    None,
-                    x,
-                    y,
-                    w.max(1),
-                    control_height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                if is_empty(rect) {
+                    let _ = ShowWindow(child, SW_HIDE);
+                } else {
+                    let _ = SetWindowPos(
+                        child,
+                        None,
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        };
+        if state.locked {
+            place(state.lock_headline, plan.title);
+            place(state.lock_password_label, plan.method);
+            place(state.lock_password, pad_auth_ui::edit(plan.input, dpi));
+            place(state.lock_unlock, plan.primary);
+            place(state.lock_status, plan.message);
+        } else {
+            let rects = [
+                plan.title,
+                plan.method,
+                pad_auth_ui::edit(plan.input, dpi),
+                plan.confirm_label,
+                pad_auth_ui::edit(plan.confirm, dpi),
+                plan.primary,
+                plan.secondary,
+                plan.message,
+                plan.label,
+            ];
+            for (child, rect) in state.enroll_controls.iter().copied().zip(rects) {
+                place(child, rect);
             }
         }
         return;
     }
     let want = state.status_want();
     state.status_slot.set(want);
-    let plan = layout(client, dpi, state.pane, want);
+    let plan = layout(client, dpi, state.pane, want, state.active_is_legacy());
     let field = |frame: Option<RECT>| frame.map(|frame| field_child(frame, dpi));
     let placements: [(HWND, Option<RECT>); 16] = [
         (state.menu, plan.menu),
@@ -3251,15 +3139,38 @@ fn paint(window: HWND, state: &PadState) {
     if unsafe { GetClientRect(window, &mut client) }.is_ok() {
         let dpi = dpi_of(window);
         let colors = palette(state.theme);
-        if state.locked || state.enroll_phase != EnrollPhase::None {
+        if let Some(form) = state.auth_form() {
             fill_color(dc, &client, colors.surface);
+            let plan = form.layout(client, dpi);
+            pad_auth_ui::badge(dc, plan.badge, colors, dpi);
+            // SAFETY: only inspect this UI thread's current focus handle.
+            let focus = unsafe { GetFocus() };
+            let first = if state.locked {
+                state.lock_password
+            } else {
+                state.enroll_controls[2]
+            };
+            pad_auth_ui::field(dc, plan.input, focus == first, colors, dpi);
+            pad_auth_ui::field(
+                dc,
+                plan.confirm,
+                focus == state.enroll_controls[4],
+                colors,
+                dpi,
+            );
             // SAFETY: BeginPaint above always pairs with EndPaint.
             unsafe {
                 let _ = EndPaint(window, &ps);
             }
             return;
         }
-        let plan = layout(client, dpi, state.pane, state.status_want());
+        let plan = layout(
+            client,
+            dpi,
+            state.pane,
+            state.status_want(),
+            state.active_is_legacy(),
+        );
         let border = scaled(BORDER_96, dpi).max(1);
         fill_color(dc, &client, colors.surface);
         // The writing surface, under the controls standing on it. The ruled
@@ -3499,86 +3410,6 @@ mod placeholder_tests;
 fn rule(dc: HDC, rect: RECT, color: COLORREF) {
     if !is_empty(rect) {
         fill_color(dc, &rect, color);
-    }
-}
-
-fn draw_frame(dc: HDC, rect: RECT, color: COLORREF, thickness: i32) {
-    if is_empty(rect) {
-        return;
-    }
-    for edge in [
-        RECT {
-            bottom: rect.top.saturating_add(thickness),
-            ..rect
-        },
-        RECT {
-            top: rect.bottom.saturating_sub(thickness),
-            ..rect
-        },
-        RECT {
-            right: rect.left.saturating_add(thickness),
-            ..rect
-        },
-        RECT {
-            left: rect.right.saturating_sub(thickness),
-            ..rect
-        },
-    ] {
-        fill_color(dc, &edge, color);
-    }
-}
-
-/// A filled rounded rectangle, outlined when `frame` says so.
-///
-/// `RoundRect` outlines with whatever pen the DC holds, so a box with no
-/// outline still needs one and uses its own fill color for it.
-fn rounded_box(
-    dc: HDC,
-    rect: RECT,
-    fill: COLORREF,
-    frame: Option<COLORREF>,
-    thickness: i32,
-    radius: i32,
-) {
-    if is_empty(rect) {
-        return;
-    }
-    // SAFETY: both objects are created here, selected here, and restored and
-    // deleted on every path, so the DC leaves with the objects it arrived
-    // with.
-    unsafe {
-        let pen = CreatePen(PS_SOLID, thickness, frame.unwrap_or(fill));
-        let brush = CreateSolidBrush(fill);
-        if pen.is_invalid() || brush.is_invalid() {
-            if !pen.is_invalid() {
-                let _ = DeleteObject(pen.into());
-            }
-            if !brush.is_invalid() {
-                let _ = DeleteObject(brush.into());
-            }
-            // Square corners are the wrong shape. An unpainted control is not
-            // a shape at all, so the pad falls back to the square one.
-            fill_color(dc, &rect, fill);
-            if let Some(frame) = frame {
-                draw_frame(dc, rect, frame, thickness);
-            }
-            return;
-        }
-        let previous_pen = SelectObject(dc, pen.into());
-        let previous_brush = SelectObject(dc, brush.into());
-        let _ = RoundRect(
-            dc,
-            rect.left,
-            rect.top,
-            rect.right,
-            rect.bottom,
-            radius * 2,
-            radius * 2,
-        );
-        SelectObject(dc, previous_brush);
-        SelectObject(dc, previous_pen);
-        let _ = DeleteObject(brush.into());
-        let _ = DeleteObject(pen.into());
     }
 }
 
@@ -3868,7 +3699,7 @@ fn hint(id: u16) -> Option<&'static str> {
         OVERFLOW_ID => "GitHub 同期と Pad 全体の設定を開く",
         COPY_ID => "このメモを Markdown としてコピー",
         DELETE_ID => "このメモを削除",
-        MEMO_PROTECT_ID => "このメモだけを保護または解除",
+        MEMO_PROTECT_ID => "旧形式のメモを解除・ロック、または Pad 全体の保護へ移行",
         _ => return None,
     })
 }
@@ -3893,6 +3724,7 @@ impl PadState {
                 self.notify("GitHub 未設定".to_owned());
                 self.update_status();
             }
+            PAD_PROTECTION_MENU_ID => self.open_pad_protection(),
             SETTINGS_MENU_ID => self.open_settings(),
             _ => {}
         }
@@ -3908,7 +3740,7 @@ impl PadState {
             self.update_status();
             return;
         };
-        // SAFETY: `menu` is live and owned here; both item labels have static
+        // SAFETY: `menu` is live and owned here; the item labels have static
         // NUL-terminated storage and their distinct IDs fit a menu command.
         let items = unsafe {
             AppendMenuW(
@@ -3917,6 +3749,14 @@ impl PadState {
                 GIT_SYNC_MENU_ID as usize,
                 windows::core::w!("GitHub と同期"),
             )
+            .and_then(|_| {
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    PAD_PROTECTION_MENU_ID as usize,
+                    windows::core::w!("Pad 全体の保護設定"),
+                )
+            })
             .and_then(|_| {
                 AppendMenuW(
                     menu,
@@ -4023,6 +3863,30 @@ impl PadState {
         })
     }
 
+    fn whole_pad_protected(&self) -> bool {
+        self.protected_session_seen && !self.v4_mode
+    }
+
+    fn active_is_legacy(&self) -> bool {
+        self.document
+            .find(self.active)
+            .is_some_and(|memo| !memo.tombstone && memo.protected_envelope().is_some())
+    }
+
+    fn open_pad_protection(&mut self) {
+        if self.locked
+            || self.enroll_phase != EnrollPhase::None
+            || self.memo_transfer_pending.is_some()
+        {
+            return;
+        }
+        if self.whole_pad_protected() {
+            self.show_security_settings(self.window);
+        } else {
+            self.show_enroll_prompt(self.window);
+        }
+    }
+
     fn show_security_settings(&mut self, window: HWND) {
         if self.locked
             || self.v4_mode
@@ -4043,7 +3907,8 @@ impl PadState {
                     self.update_status();
                     return;
                 }
-                let Some(change) = pad_protection_settings_ui::prompt_password_change(window)
+                let Some(change) =
+                    pad_protection_settings_ui::prompt_password_change(window, self.theme)
                 else {
                     self.set_status("パスワード変更を中止しました".to_owned());
                     self.update_status();
@@ -4394,173 +4259,123 @@ impl PadState {
             let _ = ShowWindow(window, SW_HIDE);
         }
     }
-    fn prompt_memo_setting_auth(&mut self, window: HWND) -> Option<MemoSettingAuth> {
-        let envelope = self.document.find(self.active)?.protected_envelope()?;
-        let format = classify_envelope(envelope);
-        if format == MemoEnvelopeFormat::Unknown {
-            self.set_status("メモの暗号形式を確認できません".to_owned());
-            return None;
-        }
-        let hardware = matches!(
-            format,
-            MemoEnvelopeFormat::PrfV3 | MemoEnvelopeFormat::PasswordAndPrfV3
-        );
-        let password = if format != MemoEnvelopeFormat::PrfV3 {
-            let value = pad_totp_ui::prompt_password(window, "このメモの設定を変更")?;
-            SecretBytes::new(value.as_bytes().to_vec())
-        } else {
-            SecretBytes::new(Vec::new())
-        };
-        let cancellation = if hardware {
-            match HardwareCancellation::new() {
-                Ok(cancel) => Some(Arc::new(cancel)),
-                Err(_) => {
-                    self.set_status("セキュリティキーを利用できません".to_owned());
-                    return None;
-                }
+
+    fn finish_legacy_edit(&mut self, window: HWND) {
+        let epoch = self.memo_task_epoch;
+        let id = self.active;
+        if self.whole_pad_protected() {
+            // SAFETY: the prompt belongs to this live Pad. MessageBoxW pumps
+            // messages, so a session lock or memo change revokes this choice.
+            let choice = unsafe {
+                MessageBoxW(
+                    Some(window),
+                    windows::core::w!("このメモを Pad 全体の保護に移しますか？\n\n移行後は Pad を開ける人がこのメモを読めます。メモ専用のパスワードや確認コードは不要になります。\n\n「いいえ」でメモを再ロックします。"),
+                    windows::core::w!("旧形式のメモを移行"),
+                    MB_YESNOCANCEL | MB_DEFBUTTON2,
+                )
+            };
+            if self.locked
+                || self.memo_task_epoch != epoch
+                || self.active != id
+                || self.enroll_phase != EnrollPhase::None
+                || !self.whole_pad_protected()
+                || self.memo_open.as_ref().is_none_or(|open| open.id != id)
+            {
+                return;
             }
-        } else {
-            None
-        };
-        Some(MemoSettingAuth {
-            password,
-            cancellation,
-        })
+            if choice == IDYES {
+                self.transfer_open_memo(window);
+                return;
+            }
+            if choice != IDNO {
+                return;
+            }
+        }
+        if self.close_open_memo(window) {
+            self.set_status("このメモをロックしました".to_owned());
+        }
+        self.update_status();
     }
 
-    fn start_memo_totp_job(&mut self, window: HWND, job: MemoTotpJob) {
+    fn transfer_open_memo(&mut self, window: HWND) {
         if self.locked
-            || self.enroll_phase != EnrollPhase::None
-            || self.memo_task_result.is_some()
-            || self
-                .memo_open
-                .as_ref()
-                .is_none_or(|open| open.id != self.active)
+            || !self.whole_pad_protected()
+            || self.save_blocked
+            || self.memo_transfer_pending.is_some()
+            || self.security_result.is_some()
+            || self.memo_recovery.is_some()
+            || !self.active_is_legacy()
         {
+            self.set_status("保存状態を確認できないため移行を中止しました".to_owned());
+            self.update_status();
+            return;
+        }
+        self.capture_controls();
+        if self.memo_open.as_ref().is_some_and(|open| open.dirty) {
+            self.start_memo_reseal(window);
+        }
+        let Some(open) = self.memo_open.as_ref().filter(|open| {
+            open.id == self.active
+                && open.session.is_some()
+                && !open.dirty
+                && self.memo_task_result.is_none()
+                && self.memo_save_pending.is_none()
+        }) else {
+            self.set_status("保存が完了してから移行してください".to_owned());
+            self.update_status();
+            return;
+        };
+        let mut next = self.document.clone();
+        let Some(generation) = next.generation.checked_add(1) else {
+            self.set_status("保存世代の上限に達したため移行できません".to_owned());
+            self.update_status();
+            return;
+        };
+        next.generation = generation;
+        let memo = next.find_mut(open.id).expect("checked active legacy memo");
+        memo.content = PadMemoContent::Plain {
+            title: (*open.title).clone(),
+            body: (*open.body).clone(),
+        };
+        // No ordinary edit or transfer may supersede this exact snapshot
+        // until the protected actor confirms it.
+        if !self.protected_worker.as_ref().is_some_and(|actor| {
+            actor
+                .submit_memo_transfer(next.clone(), self.active)
+                .is_ok()
+        }) {
+            self.set_status("移行を開始できません。保存状態を確認してください".to_owned());
+            self.update_status();
+            return;
+        }
+        self.latest_submitted = generation;
+        self.memo_transfer_pending = Some(next);
+        self.memo_open = None;
+        // SAFETY: this UI thread owns the live Pad window and its timers.
+        // If polling is unavailable, the lock path drains the actor and
+        // reopening checks which generation was actually published.
+        if unsafe { SetTimer(Some(window), PAD_COMPLETION_TIMER, 100, None) } == 0 {
+            let _ = self.lock_protected(window, true);
+            return;
+        }
+        self.refresh_editor();
+        self.refresh_list();
+        self.set_status("Pad 全体の保護に移行しています…".to_owned());
+        self.update_status();
+    }
+
+    fn show_memo_prompt(&mut self, window: HWND) {
+        if self.locked || self.enroll_phase != EnrollPhase::None || !self.active_is_legacy() {
             return;
         }
         let Some(envelope) = self
             .document
             .find(self.active)
             .and_then(PadMemo::protected_envelope)
-            .map(ToOwned::to_owned)
         else {
             return;
         };
-        let document_id = self.document.document_id;
-        let memo_id = self.active;
-        let hardware_cancel = match &job {
-            MemoTotpJob::Begin(auth) | MemoTotpJob::Disable(auth, _) => auth.cancellation.clone(),
-            _ => None,
-        };
-        let epoch = self.memo_task_epoch.wrapping_add(1);
-        let (sender, receiver) = mpsc::channel();
-        let raw_window = window.0 as isize;
-        let launched = thread::Builder::new()
-            .name("sakura-memo-totp-setting".to_owned())
-            .spawn(move || {
-                let result = match memo_totp_store(document_id, memo_id) {
-                    Err(_) => MemoTaskResult::TotpFinished(Err("認証設定を確認できません")),
-                    Ok(totp) => match job {
-                        MemoTotpJob::Status => MemoTaskResult::TotpStatus(
-                            totp.status().map_err(|_| "認証設定を読み取れません"),
-                        ),
-                        MemoTotpJob::Begin(auth) => MemoTaskResult::TotpPrepared(
-                            authenticate_memo_for_setting(
-                                HWND(raw_window as *mut c_void),
-                                document_id,
-                                memo_id,
-                                envelope,
-                                auth,
-                            )
-                            .and_then(|()| {
-                                totp.begin_enrollment()
-                                    .map_err(|_| "確認コードの設定を開始できません")
-                            }),
-                        ),
-                        MemoTotpJob::Confirm(code) => MemoTaskResult::TotpFinished(
-                            current_unix_seconds()
-                                .map_err(|_| "時刻を確認できません")
-                                .and_then(|now| {
-                                    totp.confirm_enrollment(&code, now)
-                                        .map_err(|_| "確認コードが違うか保存できません")
-                                })
-                                .map(|()| "このメモの確認コードを有効にしました"),
-                        ),
-                        MemoTotpJob::Cancel => MemoTaskResult::TotpFinished(
-                            totp.cancel_enrollment()
-                                .map(|()| "確認コードの設定を中止しました")
-                                .map_err(|_| "設定の中止を保存できません"),
-                        ),
-                        MemoTotpJob::Disable(auth, code) => MemoTaskResult::TotpFinished(
-                            authenticate_memo_for_setting(
-                                HWND(raw_window as *mut c_void),
-                                document_id,
-                                memo_id,
-                                envelope,
-                                auth,
-                            )
-                            .and_then(|()| {
-                                current_unix_seconds()
-                                    .map_err(|_| "時刻を確認できません")
-                                    .and_then(|now| {
-                                        totp.disable_after_reauthentication(&code, now)
-                                            .map_err(|_| "確認コードが違うか保存できません")
-                                    })
-                            })
-                            .map(|()| "このメモの確認コードを解除しました"),
-                        ),
-                    },
-                };
-                if sender
-                    .send(MemoTaskCompletion {
-                        epoch,
-                        memo_id,
-                        revision: 0,
-                        result,
-                    })
-                    .is_ok()
-                {
-                    // SAFETY: only the HWND value is posted; the receiver and
-                    // epoch reject a stale completion on the Pad UI thread.
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(raw_window as *mut c_void)),
-                            WM_PAD_MEMO_FINISHED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
-            });
-        if launched.is_ok() {
-            self.memo_task_epoch = epoch;
-            self.memo_task_result = Some(receiver);
-            self.memo_hardware_cancel = hardware_cancel;
-            self.set_status("このメモの認証設定を確認しています…".to_owned());
-        } else {
-            self.set_status("認証設定を開始できません".to_owned());
-        }
-        self.update_status();
-    }
-
-    fn show_memo_prompt(&mut self, window: HWND) {
-        if self.locked || self.enroll_phase != EnrollPhase::None {
-            return;
-        }
-        let Some(memo) = self.document.find(self.active) else {
-            self.set_status("保護するメモを選択してください".to_owned());
-            self.update_status();
-            return;
-        };
-        if memo.tombstone {
-            return;
-        }
-        let unlock = memo.protected_envelope().is_some();
-        let envelope_format = memo
-            .protected_envelope()
-            .map(classify_envelope)
-            .unwrap_or(MemoEnvelopeFormat::Unknown);
+        let envelope_format = classify_envelope(envelope);
         let key_only = envelope_format == MemoEnvelopeFormat::PrfV3;
         let key_and_password = envelope_format == MemoEnvelopeFormat::PasswordAndPrfV3;
         if self
@@ -4568,120 +4383,63 @@ impl PadState {
             .as_ref()
             .is_some_and(|open| open.id == self.active)
         {
-            // The lock control also exposes settings for the currently
-            // authenticated memo without revealing them on a locked memo.
-            // SAFETY: this is the live Pad HWND and MessageBoxW copies its text.
-            let choice = unsafe {
-                MessageBoxW(
-                    Some(window),
-                    windows::core::w!(
-                        "はい: このメモをロック\nいいえ: このメモの確認コード設定\nキャンセル: 戻る"
-                    ),
-                    windows::core::w!("このメモの保護"),
-                    MB_YESNOCANCEL,
-                )
-            };
-            if choice == IDNO {
-                self.start_memo_totp_job(window, MemoTotpJob::Status);
-                return;
-            }
-            if choice != IDYES {
-                return;
-            }
-            if self.close_open_memo(window) {
-                self.refresh_editor();
-                self.set_status("このメモをロックしました".to_owned());
-            }
-            self.update_status();
+            self.finish_legacy_edit(window);
             return;
         }
-        let title = if unlock {
-            "このメモを解除"
-        } else {
-            "このメモだけを保護"
-        };
+        let title = "このメモを解除";
         self.memo_unlock_with_recovery = false;
-        self.memo_protection_method = ProtectionMethod::Password;
         let specs = [
             (windows::core::w!("STATIC"), title, STATIC_CENTERED_ELLIPSIS),
             (
-                if unlock {
-                    windows::core::w!("STATIC")
-                } else {
-                    windows::core::w!("BUTTON")
-                },
-                if !unlock {
-                    self.memo_protection_method.label()
-                } else if key_only {
+                windows::core::w!("STATIC"),
+                if key_only {
                     "セキュリティキー"
                 } else if key_and_password {
                     "パスワード + セキュリティキー"
                 } else {
                     "パスワード"
                 },
-                if unlock {
-                    STATIC_CENTERED_ELLIPSIS
-                } else {
-                    WS_TABSTOP.0 as i32
-                },
+                STATIC_CENTERED_ELLIPSIS,
             ),
             (
                 windows::core::w!("EDIT"),
                 "",
-                WS_TABSTOP.0 as i32 | WS_BORDER.0 as i32 | ES_LEFT | ES_AUTOHSCROLL | ES_PASSWORD,
-            ),
-            (
-                if unlock {
-                    windows::core::w!("BUTTON")
-                } else {
-                    windows::core::w!("STATIC")
-                },
-                if unlock {
-                    "復旧キーを使う"
-                } else {
-                    "パスワードを再入力"
-                },
-                if unlock {
-                    WS_TABSTOP.0 as i32
-                } else {
-                    STATIC_CENTERED_ELLIPSIS
-                },
-            ),
-            (
-                windows::core::w!("EDIT"),
-                "",
-                WS_TABSTOP.0 as i32 | WS_BORDER.0 as i32 | ES_LEFT | ES_AUTOHSCROLL | ES_PASSWORD,
+                WS_TABSTOP.0 as i32 | ES_LEFT | ES_AUTOHSCROLL | ES_PASSWORD,
             ),
             (
                 windows::core::w!("BUTTON"),
-                if unlock {
-                    if key_only {
-                        "キーで解除"
-                    } else {
-                        "解除"
-                    }
+                "復旧キーを使う",
+                WS_TABSTOP.0 as i32 | BS_OWNERDRAW,
+            ),
+            (
+                windows::core::w!("EDIT"),
+                "",
+                WS_TABSTOP.0 as i32 | ES_LEFT | ES_AUTOHSCROLL | ES_PASSWORD,
+            ),
+            (
+                windows::core::w!("BUTTON"),
+                if key_only {
+                    "キーで解除"
                 } else {
-                    "このメモを保護"
+                    "解除"
                 },
-                WS_TABSTOP.0 as i32,
+                WS_TABSTOP.0 as i32 | BS_OWNERDRAW,
             ),
             (
                 windows::core::w!("BUTTON"),
                 "キャンセル",
-                WS_TABSTOP.0 as i32,
+                WS_TABSTOP.0 as i32 | BS_OWNERDRAW,
             ),
             (
                 windows::core::w!("STATIC"),
-                if unlock {
-                    if key_only || key_and_password {
-                        "キーに触れて本人確認します。復旧キーも使えます"
-                    } else {
-                        "パスワードまたは復旧キーで解除できます"
-                    }
+                if key_only || key_and_password {
+                    "キーに触れて本人確認します。復旧キーも使えます"
+                } else if envelope_format == MemoEnvelopeFormat::PasswordOnlyV1 {
+                    "このメモのパスワードを入力してください"
                 } else {
-                    "復旧キーを保存してから保護を確定します"
+                    "パスワードまたは復旧キーで解除できます"
                 },
-                STATIC_CENTERED_ELLIPSIS,
+                0,
             ),
             (
                 windows::core::w!("STATIC"),
@@ -4709,9 +4467,6 @@ impl PadState {
                 }
             }
         }
-        if !unlock {
-            set_control_text(self.enroll_controls[1], self.memo_protection_method.label());
-        }
         for index in [2, 4] {
             // SAFETY: both HWNDs are live password edits created above; the
             // message carries an integer limit and no pointer payload.
@@ -4724,14 +4479,10 @@ impl PadState {
                 );
             }
         }
-        self.enroll_phase = if unlock {
-            EnrollPhase::MemoUnlockPrompt
-        } else {
-            EnrollPhase::MemoProtectPrompt
-        };
+        self.enroll_phase = EnrollPhase::MemoUnlockPrompt;
         self.hide_normal_controls();
         self.apply_dpi(dpi_of(window));
-        update_layout(self, window);
+        self.fit_auth(window);
         // SAFETY: changing from the editor to a prompt invalidates the old
         // search and split-pane chrome underneath the new native controls.
         unsafe {
@@ -4742,15 +4493,15 @@ impl PadState {
                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
             );
         }
-        if unlock {
-            // SAFETY: the confirmation password edit is live but not part of
-            // an existing memo's unlock operation.
-            unsafe {
-                let _ = ShowWindow(self.enroll_controls[4], SW_HIDE);
-                if key_only {
-                    let _ = ShowWindow(self.enroll_controls[2], SW_HIDE);
-                    let _ = ShowWindow(self.enroll_controls[8], SW_HIDE);
-                }
+        // SAFETY: only the applicable legacy authentication fields are shown.
+        unsafe {
+            let _ = ShowWindow(self.enroll_controls[4], SW_HIDE);
+            if envelope_format == MemoEnvelopeFormat::PasswordOnlyV1 {
+                let _ = ShowWindow(self.enroll_controls[3], SW_HIDE);
+            }
+            if key_only {
+                let _ = ShowWindow(self.enroll_controls[2], SW_HIDE);
+                let _ = ShowWindow(self.enroll_controls[8], SW_HIDE);
             }
         }
         pad_caption::cloak(window, false);
@@ -4765,91 +4516,12 @@ impl PadState {
         }
     }
 
-    fn toggle_memo_protection_method(&mut self) {
-        if self.enroll_phase != EnrollPhase::MemoProtectPrompt {
+    fn submit_memo_unlock(&mut self, window: HWND) {
+        if self.enroll_phase != EnrollPhase::MemoUnlockPrompt {
             return;
         }
-        self.memo_protection_method = self.memo_protection_method.next();
-        for index in [2, 4] {
-            set_control_text(self.enroll_controls[index], "");
-        }
-        let key_only = !self.memo_protection_method.uses_password();
-        set_control_text(self.enroll_controls[1], self.memo_protection_method.label());
-        set_control_text(
-            self.enroll_controls[3],
-            if key_only {
-                "YubiKey 5 シリーズを登録します"
-            } else {
-                "パスワードを再入力"
-            },
-        );
-        set_control_text(
-            self.enroll_controls[7],
-            if self.memo_protection_method.uses_key() {
-                "保護を押すとキー登録を開始します。PIN 入力とタッチが必要です"
-            } else {
-                "復旧キーを保存してから保護を確定します"
-            },
-        );
-        // SAFETY: these password edits belong to this live prompt. Hiding
-        // them also removes them from keyboard and accessibility focus.
-        unsafe {
-            let visibility = if key_only { SW_HIDE } else { SW_SHOW };
-            let _ = ShowWindow(self.enroll_controls[2], visibility);
-            let _ = ShowWindow(self.enroll_controls[4], visibility);
-            let _ = ShowWindow(self.enroll_controls[8], visibility);
-            let _ = SetFocus(Some(if key_only {
-                self.enroll_controls[5]
-            } else {
-                self.enroll_controls[2]
-            }));
-        }
-    }
-
-    fn start_memo_operation(&mut self, window: HWND) {
-        let phase = self.enroll_phase;
-        if phase == EnrollPhase::MemoRecoveryPrompt {
-            if !self.confirm_recovery_copy(window) {
-                return;
-            }
-            // The generated key must leave the HWND before the worker may
-            // publish its ciphertext. The explicit button is the user's
-            // confirmation that they saved the key outside Pad.
-            set_control_text(self.enroll_controls[2], "");
-            set_control_text(
-                self.enroll_controls[7],
-                "復旧キーを消去しました。保存を確認しています…",
-            );
-            self.enroll_phase = EnrollPhase::MemoProtectRunning;
-            if let Some(confirmation) = self.memo_recovery_confirmation.take() {
-                let _ = confirmation.send(true);
-            }
-            // SAFETY: the prompt buttons remain live while the worker resumes.
-            unsafe {
-                let _ = EnableWindow(self.enroll_controls[5], false);
-                let _ = EnableWindow(self.enroll_controls[6], false);
-            }
-            return;
-        }
-        if !matches!(
-            phase,
-            EnrollPhase::MemoProtectPrompt | EnrollPhase::MemoUnlockPrompt
-        ) {
-            return;
-        }
-        if phase == EnrollPhase::MemoProtectPrompt && !self.memo_protection_method.uses_password() {
-            for index in [2, 4] {
-                set_control_text(self.enroll_controls[index], "");
-            }
-            self.start_memo_protect(
-                window,
-                SecretBytes::new(Vec::new()),
-                self.memo_protection_method,
-            );
-            return;
-        }
-        // SAFETY: enrollment edits are live children while either prompt is
-        // visible. Reject programmatic WM_SETTEXT that exceeds the UI limit.
+        // SAFETY: this live prompt owns the password edit. Reject a
+        // programmatic WM_SETTEXT that exceeds the UI limit.
         if unsafe { GetWindowTextLengthW(self.enroll_controls[2]) } as usize
             > MAX_PASSWORD_UTF16_UNITS
         {
@@ -4858,45 +4530,31 @@ impl PadState {
             return;
         }
         let first = get_password_text(self.enroll_controls[2]);
-        let mut second = if phase == EnrollPhase::MemoProtectPrompt {
-            get_password_text(self.enroll_controls[4])
-        } else {
-            None
-        };
         set_control_text(self.enroll_controls[2], "");
-        set_control_text(self.enroll_controls[4], "");
         let Some(mut password) = first else {
             set_control_text(self.enroll_controls[7], "パスワードを読み取れません");
             return;
         };
-        let key_only_unlock = phase == EnrollPhase::MemoUnlockPrompt
-            && !self.memo_unlock_with_recovery
+        let key_only_unlock = !self.memo_unlock_with_recovery
             && self
                 .document
                 .find(self.active)
                 .and_then(PadMemo::protected_envelope)
                 .is_some_and(|envelope| classify_envelope(envelope) == MemoEnvelopeFormat::PrfV3);
-        if (!key_only_unlock && password.is_empty())
-            || (phase == EnrollPhase::MemoProtectPrompt
-                && second.as_deref() != Some(password.as_str()))
-        {
-            password.zeroize();
-            if let Some(confirm) = second.as_mut() {
-                confirm.zeroize();
-            }
-            set_control_text(self.enroll_controls[7], "パスワードが一致しません");
+        if !key_only_unlock && password.is_empty() {
+            set_control_text(
+                self.enroll_controls[7],
+                if self.memo_unlock_with_recovery {
+                    "復旧キーを入力してください"
+                } else {
+                    "パスワードを入力してください"
+                },
+            );
             return;
-        }
-        if let Some(confirm) = second.as_mut() {
-            confirm.zeroize();
         }
         let secret = SecretBytes::new(password.as_bytes().to_vec());
         password.zeroize();
-        if phase == EnrollPhase::MemoProtectPrompt {
-            self.start_memo_protect(window, secret, self.memo_protection_method);
-        } else {
-            self.start_memo_unlock(window, secret, self.memo_unlock_with_recovery);
-        }
+        self.start_memo_unlock(window, secret, self.memo_unlock_with_recovery);
     }
 
     fn toggle_memo_unlock_method(&mut self) {
@@ -4940,31 +4598,20 @@ impl PadState {
         set_control_text(
             self.enroll_controls[7],
             if self.memo_unlock_with_recovery {
-                "旧形式のメモには復旧キーがありません"
+                "このメモの復旧キーを入力してください"
             } else if key_only || key_and_password {
                 "セキュリティキーに触れて本人確認してください"
             } else {
                 "このメモのパスワードを入力してください"
             },
         );
-        set_control_text(
-            self.enroll_controls[8],
-            if self.memo_unlock_with_recovery {
-                "復旧キーを入力"
-            } else {
-                "パスワードを入力"
-            },
-        );
+        self.fit_auth(self.window);
         // SAFETY: the edit is the live child of this prompt. PRF-only unlock
         // has no password field; recovery restores that field explicitly.
         unsafe {
             let show_edit = self.memo_unlock_with_recovery || !key_only;
             let _ = ShowWindow(
                 self.enroll_controls[2],
-                if show_edit { SW_SHOW } else { SW_HIDE },
-            );
-            let _ = ShowWindow(
-                self.enroll_controls[8],
                 if show_edit { SW_SHOW } else { SW_HIDE },
             );
             let _ = SetFocus(Some(if show_edit {
@@ -5096,537 +4743,6 @@ impl PadState {
         }
     }
 
-    fn start_memo_protect(
-        &mut self,
-        window: HWND,
-        password: SecretBytes,
-        method: ProtectionMethod,
-    ) {
-        let hardware_cancel = if method.uses_key() {
-            match HardwareCancellation::new() {
-                Ok(cancel) => Some(Arc::new(cancel)),
-                Err(_) => {
-                    set_control_text(self.enroll_controls[7], "セキュリティキーを利用できません");
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        if self.v4_mode {
-            self.start_existing_v4_memo_protect(window, password, method, hardware_cancel);
-            return;
-        }
-        if self.protected_session_seen {
-            self.start_v3_memo_protect(window, password, method, hardware_cancel);
-            return;
-        }
-        // Legacy v2 transitions use the atomic v4 migration below; v3
-        // sessions take their separate outer-envelope path above.
-        if self.save_blocked {
-            set_control_text(
-                self.enroll_controls[7],
-                "この Pad ではメモ別保護を開始できません",
-            );
-            return;
-        }
-        // SAFETY: window is the live Pad HWND and owns these legacy timers.
-        unsafe {
-            let _ = KillTimer(Some(window), PAD_EDIT_TIMER);
-        }
-        if self.capture_controls() {
-            self.publish(window);
-        }
-        let Some(mut worker) = self.worker.take() else {
-            self.save_blocked = true;
-            self.cancel_enroll_prompt(window);
-            self.set_status("保存を確認できません。メモをコピーしてください".to_owned());
-            self.update_status();
-            return;
-        };
-        if !worker.shutdown(SHUTDOWN_FLUSH_BUDGET) {
-            self.save_blocked = true;
-            self.cancel_enroll_prompt(window);
-            self.set_status("保存を確認できません。メモをコピーしてください".to_owned());
-            self.update_status();
-            return;
-        }
-        // SAFETY: the stopped legacy worker no longer needs this Pad timer.
-        unsafe {
-            let _ = KillTimer(Some(window), PAD_COMPLETION_TIMER);
-        }
-        let Some(memo) = self.document.find(self.active) else {
-            self.cancel_enroll_prompt(window);
-            return;
-        };
-        let Some((title, body)) = memo.plain_content() else {
-            self.cancel_enroll_prompt(window);
-            return;
-        };
-        let title = Zeroizing::new(title.to_owned());
-        let body = Zeroizing::new(body.to_owned());
-        let expected = self.document.clone();
-        let memo_id = self.active;
-        let epoch = self.memo_task_epoch.wrapping_add(1);
-        let (sender, receiver) = mpsc::channel();
-        let (confirmation_sender, confirmation_receiver) = mpsc::channel();
-        let raw_window = window.0 as isize;
-        let worker_hardware_cancel = hardware_cancel.clone();
-        let store = match PadStore::default() {
-            Ok(store) => store,
-            Err(_) => {
-                self.save_blocked = true;
-                self.cancel_enroll_prompt(window);
-                self.set_status("保存先を確認できません。メモをコピーしてください".to_owned());
-                self.update_status();
-                return;
-            }
-        };
-        let launched = thread::Builder::new()
-            .name("sakura-memo-protect".to_owned())
-            .spawn(move || {
-                let session = RefCell::new(None::<MemoProtectionSession>);
-                let result = store.migrate_to_v4(
-                    &expected,
-                    |document_id, before| {
-                        let mut worker = MemoProtectionSession::new(
-                            document_id,
-                            memo_id,
-                            Duration::from_secs(15),
-                        )
-                        .map_err(|_| StorageError::ProtectedVerification)?;
-                        let payload = MemoPayloadV1::encode(&title, &body)?;
-                        let (envelope, recovery_key) = create_memo_envelope(
-                            &mut worker,
-                            MemoHardwareScope {
-                                parent: HWND(raw_window as *mut c_void),
-                                document_id,
-                                memo_id,
-                            },
-                            method,
-                            password,
-                            SecretBytes::new(payload),
-                            worker_hardware_cancel.as_deref(),
-                        )
-                        .map_err(|_| StorageError::ProtectedVerification)?;
-                        if !await_memo_recovery_confirmation(
-                            &sender,
-                            &confirmation_receiver,
-                            raw_window,
-                            epoch,
-                            memo_id,
-                            recovery_key,
-                        ) {
-                            worker.lock();
-                            return Err(StorageError::ProtectedVerification);
-                        }
-                        let mut next = before.clone();
-                        next.document_id = document_id;
-                        next.find_mut(memo_id)
-                            .ok_or(StorageError::InvalidFormat)?
-                            .protect_with_envelope(envelope.to_vec())?;
-                        *session.borrow_mut() = Some(worker);
-                        Ok(next)
-                    },
-                    |_document_id, candidate_id, envelope| {
-                        if candidate_id != memo_id {
-                            return Err(StorageError::ProtectedVerification);
-                        }
-                        let mut borrowed = session.borrow_mut();
-                        let worker = borrowed
-                            .as_mut()
-                            .ok_or(StorageError::ProtectedVerification)?;
-                        let opened = worker
-                            .verify(SecretBytes::new(envelope.to_vec()))
-                            .map_err(|_| StorageError::ProtectedVerification)?;
-                        let (verified_title, verified_body) = MemoPayloadV1::decode(&opened)?;
-                        let verified_title = Zeroizing::new(verified_title);
-                        let verified_body = Zeroizing::new(verified_body);
-                        if verified_title.as_str() != title.as_str()
-                            || verified_body.as_str() != body.as_str()
-                        {
-                            return Err(StorageError::ProtectedVerification);
-                        }
-                        Ok(())
-                    },
-                );
-                if let Some(mut worker) = session.into_inner() {
-                    worker.lock();
-                }
-                let result = result.map_err(|error| MemoCreateFailure {
-                    message: error.to_string(),
-                    cutover_started: store.has_v4_cutover().unwrap_or(true),
-                    legacy_exact: store.load().is_ok_and(|loaded| {
-                        !loaded.recovered_from_backup && loaded.document == expected
-                    }),
-                });
-                if sender
-                    .send(MemoTaskCompletion {
-                        epoch,
-                        memo_id,
-                        revision: 0,
-                        result: MemoTaskResult::Created(result),
-                    })
-                    .is_ok()
-                {
-                    // SAFETY: the captured HWND value is checked by receiver and
-                    // epoch before a UI transition, even if it has closed.
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(raw_window as *mut c_void)),
-                            WM_PAD_MEMO_FINISHED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
-            });
-        if launched.is_err() {
-            self.save_blocked = true;
-            self.cancel_enroll_prompt(window);
-            self.set_status("保護を開始できません。メモをコピーしてください".to_owned());
-            self.update_status();
-            return;
-        }
-        self.memo_task_epoch = epoch;
-        self.memo_task_result = Some(receiver);
-        self.memo_recovery_confirmation = Some(confirmation_sender);
-        self.memo_hardware_cancel = hardware_cancel;
-        self.enroll_phase = EnrollPhase::MemoProtectRunning;
-        pad_caption::cloak(window, true);
-        self.destroy_normal_controls();
-        set_control_text(self.enroll_controls[7], "このメモを保護しています…");
-        // SAFETY: these are live buttons belonging to this prompt.
-        unsafe {
-            let _ = EnableWindow(self.enroll_controls[5], false);
-            let _ = EnableWindow(self.enroll_controls[6], false);
-        }
-        update_layout(self, window);
-        pad_caption::cloak(window, false);
-    }
-
-    fn start_existing_v4_memo_protect(
-        &mut self,
-        window: HWND,
-        password: SecretBytes,
-        method: ProtectionMethod,
-        hardware_cancel: Option<Arc<HardwareCancellation>>,
-    ) {
-        if self.save_blocked {
-            set_control_text(
-                self.enroll_controls[7],
-                "保存を確認できないため保護を開始できません",
-            );
-            return;
-        }
-        // SAFETY: this is the live Pad edit timer; no editor mutation can
-        // occur once the prompt has hidden the ordinary controls.
-        unsafe {
-            let _ = KillTimer(Some(window), PAD_EDIT_TIMER);
-        }
-        if self.capture_controls() {
-            self.publish(window);
-        }
-        let Some(mut actor) = self.protected_worker.take() else {
-            self.save_blocked = true;
-            self.cancel_enroll_prompt(window);
-            self.set_status("保存を確認できません。メモをコピーしてください".to_owned());
-            self.update_status();
-            return;
-        };
-        actor.begin_lock();
-        let outcome = actor.finish_lock(SHUTDOWN_FLUSH_BUDGET);
-        if !matches!(outcome.status, ProtectedLockStatus::Saved)
-            || self.document != *outcome.confirmed_document
-        {
-            self.save_blocked = true;
-            self.cancel_enroll_prompt(window);
-            self.set_status("保存を確認できません。メモをコピーしてください".to_owned());
-            self.update_status();
-            return;
-        }
-        self.memo_save_pending = None;
-        let expected = self.document.clone();
-        let memo_id = self.active;
-        let Some((title, body)) = expected.find(memo_id).and_then(PadMemo::plain_content) else {
-            self.protected_worker = PadStore::default()
-                .ok()
-                .and_then(|store| ProtectedSaveActor::spawn_v4(store, self.document.clone()).ok());
-            self.save_blocked = self.protected_worker.is_none();
-            self.cancel_enroll_prompt(window);
-            return;
-        };
-        let title = Zeroizing::new(title.to_owned());
-        let body = Zeroizing::new(body.to_owned());
-        let store = match PadStore::default() {
-            Ok(store) => store,
-            Err(_) => {
-                self.save_blocked = true;
-                self.cancel_enroll_prompt(window);
-                self.set_status("保存先を確認できません。メモをコピーしてください".to_owned());
-                self.update_status();
-                return;
-            }
-        };
-        let epoch = self.memo_task_epoch.wrapping_add(1);
-        let (sender, receiver) = mpsc::channel();
-        let (confirmation_sender, confirmation_receiver) = mpsc::channel();
-        let raw_window = window.0 as isize;
-        let worker_hardware_cancel = hardware_cancel.clone();
-        let launched = thread::Builder::new()
-            .name("sakura-memo-add-protection".to_owned())
-            .spawn(move || {
-                let result: std::result::Result<PadDocument, StorageError> = (|| {
-                    let mut session = MemoProtectionSession::new(
-                        expected.document_id,
-                        memo_id,
-                        Duration::from_secs(15),
-                    )
-                    .map_err(|_| StorageError::ProtectedVerification)?;
-                    let payload = MemoPayloadV1::encode(&title, &body)?;
-                    let (envelope, recovery_key) = create_memo_envelope(
-                        &mut session,
-                        MemoHardwareScope {
-                            parent: HWND(raw_window as *mut c_void),
-                            document_id: expected.document_id,
-                            memo_id,
-                        },
-                        method,
-                        password,
-                        SecretBytes::new(payload),
-                        worker_hardware_cancel.as_deref(),
-                    )
-                    .map_err(|_| StorageError::ProtectedVerification)?;
-                    if !await_memo_recovery_confirmation(
-                        &sender,
-                        &confirmation_receiver,
-                        raw_window,
-                        epoch,
-                        memo_id,
-                        recovery_key,
-                    ) {
-                        session.lock();
-                        return Err(StorageError::ProtectedVerification);
-                    }
-                    let opened = session
-                        .verify(SecretBytes::new(envelope.to_vec()))
-                        .map_err(|_| StorageError::ProtectedVerification)?;
-                    let (checked_title, checked_body) = MemoPayloadV1::decode(&opened)?;
-                    let checked_title = Zeroizing::new(checked_title);
-                    let checked_body = Zeroizing::new(checked_body);
-                    if checked_title.as_str() != title.as_str()
-                        || checked_body.as_str() != body.as_str()
-                    {
-                        return Err(StorageError::ProtectedVerification);
-                    }
-                    let mut next = expected.clone();
-                    next.generation = next
-                        .generation
-                        .checked_add(1)
-                        .ok_or(StorageError::LimitExceeded)?;
-                    next.find_mut(memo_id)
-                        .ok_or(StorageError::InvalidFormat)?
-                        .protect_with_envelope(envelope.to_vec())?;
-                    store.write_v4(&expected, &next)?;
-                    session.lock();
-                    Ok(next)
-                })();
-                let result = result.map_err(|error| MemoCreateFailure {
-                    message: error.to_string(),
-                    cutover_started: !store
-                        .load_v4()
-                        .is_ok_and(|loaded| loaded.document == expected),
-                    legacy_exact: false,
-                });
-                if sender
-                    .send(MemoTaskCompletion {
-                        epoch,
-                        memo_id,
-                        revision: 0,
-                        result: MemoTaskResult::Created(result),
-                    })
-                    .is_ok()
-                {
-                    // SAFETY: UI receiver and epoch gate this captured Pad HWND.
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(raw_window as *mut c_void)),
-                            WM_PAD_MEMO_FINISHED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
-            });
-        if launched.is_err() {
-            self.protected_worker = PadStore::default()
-                .ok()
-                .and_then(|store| ProtectedSaveActor::spawn_v4(store, self.document.clone()).ok());
-            self.save_blocked = self.protected_worker.is_none();
-            self.cancel_enroll_prompt(window);
-            self.set_status("メモ保護を開始できません".to_owned());
-            self.update_status();
-            return;
-        }
-        self.memo_task_epoch = epoch;
-        self.memo_task_result = Some(receiver);
-        self.memo_recovery_confirmation = Some(confirmation_sender);
-        self.memo_hardware_cancel = hardware_cancel;
-        self.enroll_phase = EnrollPhase::MemoProtectRunning;
-        pad_caption::cloak(window, true);
-        self.destroy_normal_controls();
-        set_control_text(self.enroll_controls[7], "このメモを保護しています…");
-        // SAFETY: both prompt buttons are live while the cutover runs.
-        unsafe {
-            let _ = EnableWindow(self.enroll_controls[5], false);
-            let _ = EnableWindow(self.enroll_controls[6], false);
-        }
-        update_layout(self, window);
-        pad_caption::cloak(window, false);
-    }
-
-    fn start_v3_memo_protect(
-        &mut self,
-        window: HWND,
-        password: SecretBytes,
-        method: ProtectionMethod,
-        hardware_cancel: Option<Arc<HardwareCancellation>>,
-    ) {
-        if self.save_blocked || self.protected_worker.is_none() {
-            set_control_text(self.enroll_controls[7], "Pad 全体の保存を確認できません");
-            return;
-        }
-        // SAFETY: the live Pad owns this timer; a final editor snapshot is
-        // submitted before the memo-specific key operation starts.
-        unsafe {
-            let _ = KillTimer(Some(window), PAD_EDIT_TIMER);
-        }
-        if self.capture_controls() {
-            self.publish(window);
-        }
-        let store = match PadStore::default() {
-            Ok(store) => store,
-            Err(_) => {
-                set_control_text(self.enroll_controls[7], "Pad の保存先を確認できません");
-                return;
-            }
-        };
-        let document_id = match store.protected_vault_id() {
-            Ok(vault_id) if self.document.document_id == [0; 16] => vault_id,
-            Ok(_) if self.document.document_id != [0; 16] => self.document.document_id,
-            _ => {
-                set_control_text(self.enroll_controls[7], "Pad 全体の保護 ID が一致しません");
-                return;
-            }
-        };
-        let expected = self.document.clone();
-        let memo_id = self.active;
-        let Some((title, body)) = expected.find(memo_id).and_then(PadMemo::plain_content) else {
-            return;
-        };
-        let title = Zeroizing::new(title.to_owned());
-        let body = Zeroizing::new(body.to_owned());
-        let epoch = self.memo_task_epoch.wrapping_add(1);
-        let (sender, receiver) = mpsc::channel();
-        let (confirmation_sender, confirmation_receiver) = mpsc::channel();
-        let raw_window = window.0 as isize;
-        let worker_hardware_cancel = hardware_cancel.clone();
-        let launched = thread::Builder::new()
-            .name("sakura-v3-memo-protect".to_owned())
-            .spawn(move || {
-                let result = (|| {
-                    let mut session =
-                        MemoProtectionSession::new(document_id, memo_id, Duration::from_secs(15))?;
-                    let payload =
-                        MemoPayloadV1::encode(&title, &body).map_err(|_| MemoError::Protocol)?;
-                    let (envelope, recovery_key) = create_memo_envelope(
-                        &mut session,
-                        MemoHardwareScope {
-                            parent: HWND(raw_window as *mut c_void),
-                            document_id,
-                            memo_id,
-                        },
-                        method,
-                        password,
-                        SecretBytes::new(payload),
-                        worker_hardware_cancel.as_deref(),
-                    )?;
-                    if !await_memo_recovery_confirmation(
-                        &sender,
-                        &confirmation_receiver,
-                        raw_window,
-                        epoch,
-                        memo_id,
-                        recovery_key,
-                    ) {
-                        session.lock();
-                        return Err(MemoError::Unavailable);
-                    }
-                    let opened = session.verify(SecretBytes::new(envelope.to_vec()))?;
-                    let (checked_title, checked_body) =
-                        MemoPayloadV1::decode(&opened).map_err(|_| MemoError::Protocol)?;
-                    let checked_title = Zeroizing::new(checked_title);
-                    let checked_body = Zeroizing::new(checked_body);
-                    if checked_title.as_str() != title.as_str()
-                        || checked_body.as_str() != body.as_str()
-                    {
-                        return Err(MemoError::Protocol);
-                    }
-                    let mut next = expected;
-                    next.document_id = document_id;
-                    next.generation = next.generation.checked_add(1).ok_or(MemoError::Stale)?;
-                    next.find_mut(memo_id)
-                        .ok_or(MemoError::Protocol)?
-                        .protect_with_envelope(envelope.to_vec())
-                        .map_err(|_| MemoError::Protocol)?;
-                    session.lock();
-                    Ok(next)
-                })();
-                if sender
-                    .send(MemoTaskCompletion {
-                        epoch,
-                        memo_id,
-                        revision: 0,
-                        result: MemoTaskResult::Prepared(result),
-                    })
-                    .is_ok()
-                {
-                    // SAFETY: UI receiver and epoch gate this captured Pad HWND.
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(raw_window as *mut c_void)),
-                            WM_PAD_MEMO_FINISHED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
-            });
-        if launched.is_err() {
-            set_control_text(self.enroll_controls[7], "メモ保護を開始できません");
-            return;
-        }
-        self.memo_task_epoch = epoch;
-        self.memo_task_result = Some(receiver);
-        self.memo_recovery_confirmation = Some(confirmation_sender);
-        self.memo_hardware_cancel = hardware_cancel;
-        self.enroll_phase = EnrollPhase::MemoProtectRunning;
-        pad_caption::cloak(window, true);
-        self.destroy_normal_controls();
-        set_control_text(self.enroll_controls[7], "このメモを保護しています…");
-        // SAFETY: both live prompt buttons are disabled until the outer
-        // protected actor confirms the new encrypted document generation.
-        unsafe {
-            let _ = EnableWindow(self.enroll_controls[5], false);
-            let _ = EnableWindow(self.enroll_controls[6], false);
-        }
-        update_layout(self, window);
-        pad_caption::cloak(window, false);
-    }
-
-    /// Show a one-time recovery key in a selectable, unmasked field. The
-    /// caller owns the confirmation channel and must erase the field before
-    /// allowing any durable cutover intent.
     fn show_recovery_key_prompt(&mut self, window: HWND, key: &str) -> bool {
         let Some(check) = recovery_check_suffix(key) else {
             return false;
@@ -5681,7 +4797,7 @@ impl PadState {
             self.enroll_controls[7],
             "Pad の外に保存すると、次にキーの末尾を照合します",
         );
-        update_layout(self, window);
+        self.fit_auth(window);
         // SAFETY: controls remain live until explicit approval, cancellation
         // or a bounded worker timeout. Repaint clears any old search chrome.
         unsafe {
@@ -5718,7 +4834,7 @@ impl PadState {
                 let edit = match create_child(
                     windows::core::w!("EDIT"),
                     windows::core::w!(""),
-                    WS_TABSTOP.0 as i32 | WS_BORDER.0 as i32 | ES_LEFT | ES_AUTOHSCROLL,
+                    WS_TABSTOP.0 as i32 | ES_LEFT | ES_AUTOHSCROLL,
                     window,
                     ENROLL_PASSWORD_ID,
                 ) {
@@ -5736,6 +4852,12 @@ impl PadState {
                 // integer character limit, never a borrowed secret pointer.
                 unsafe {
                     let _ = SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(12)), None);
+                    let _ = SendMessageW(
+                        edit,
+                        WM_SETFONT,
+                        Some(WPARAM(self.fonts.body.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
                 }
                 set_control_text(self.enroll_controls[1], "保管した復旧キーの末尾 6 文字");
                 set_control_text(self.enroll_controls[5], "照合して保護");
@@ -5744,7 +4866,7 @@ impl PadState {
                     "表示したキーは消去しました。保管先を見て入力してください",
                 );
                 self.recovery_copy_check = Some(RecoveryCopyCheck::Awaiting(expected));
-                update_layout(self, window);
+                self.fit_auth(window);
                 // SAFETY: the Pad and new edit are live on this UI thread;
                 // repaint removes every pixel of the old recovery key.
                 unsafe {
@@ -5786,76 +4908,13 @@ impl PadState {
         else {
             return;
         };
-        let recovery_ready = matches!(completion.result, MemoTaskResult::RecoveryReady(_));
-        if !recovery_ready {
-            self.memo_task_result = None;
-            self.memo_recovery_confirmation = None;
-            self.memo_cancel = None;
-            self.memo_hardware_cancel = None;
-        }
+        self.memo_task_result = None;
+        self.memo_cancel = None;
+        self.memo_hardware_cancel = None;
         if completion.epoch != self.memo_task_epoch || completion.memo_id != self.active {
-            if recovery_ready {
-                self.memo_task_result = None;
-                if let Some(confirmation) = self.memo_recovery_confirmation.take() {
-                    let _ = confirmation.send(false);
-                }
-            }
             return;
         }
         match completion.result {
-            MemoTaskResult::TotpStatus(Ok(status)) if !self.locked && self.memo_open.is_some() => {
-                match pad_totp_ui::choose_totp_action(window, status == EnrollmentStatus::Enabled) {
-                    pad_totp_ui::TotpAction::Enable => {
-                        if let Some(auth) = self.prompt_memo_setting_auth(window) {
-                            self.start_memo_totp_job(window, MemoTotpJob::Begin(auth));
-                        }
-                    }
-                    pad_totp_ui::TotpAction::Disable => {
-                        if let Some(auth) = self.prompt_memo_setting_auth(window) {
-                            if let Some(code) =
-                                pad_totp_ui::prompt_code(window, "このメモの確認コードを解除")
-                            {
-                                self.start_memo_totp_job(window, MemoTotpJob::Disable(auth, code));
-                            }
-                        }
-                    }
-                    pad_totp_ui::TotpAction::Cancel => {}
-                }
-            }
-            MemoTaskResult::TotpPrepared(Ok(secret))
-                if !self.locked && self.memo_open.is_some() =>
-            {
-                if let Some(code) = pad_totp_ui::prompt_memo_setup(window, &secret, self.active) {
-                    self.start_memo_totp_job(window, MemoTotpJob::Confirm(code));
-                } else {
-                    self.start_memo_totp_job(window, MemoTotpJob::Cancel);
-                }
-            }
-            MemoTaskResult::TotpStatus(Err(message))
-            | MemoTaskResult::TotpPrepared(Err(message))
-            | MemoTaskResult::TotpFinished(Err(message))
-            | MemoTaskResult::TotpFinished(Ok(message)) => {
-                self.set_status(message.to_owned());
-                self.update_status();
-            }
-            MemoTaskResult::RecoveryReady(key)
-                if self.enroll_phase == EnrollPhase::MemoProtectRunning =>
-            {
-                if self.mask_after_memo_protect {
-                    if let Some(confirmation) = self.memo_recovery_confirmation.take() {
-                        let _ = confirmation.send(false);
-                    }
-                    return;
-                }
-                self.enroll_phase = EnrollPhase::MemoRecoveryPrompt;
-                if !self.show_recovery_key_prompt(window, &key) {
-                    self.cancel_enroll_prompt(window);
-                    set_control_text(
-                        self.enroll_controls[7],
-                        "復旧キーを表示できないため保護を中止しています",
-                    );
-                }
-            }
             MemoTaskResult::Unlocked(Ok((session, mut title, mut body)))
                 if self.enroll_phase == EnrollPhase::MemoUnlockRunning =>
             {
@@ -5951,13 +5010,15 @@ impl PadState {
                         "保存済みの内容が変わりました。未保存メモをコピーしてください"
                     } else if dirty {
                         "未保存のメモを復元しました。保存しています…"
+                    } else if self.v4_mode {
+                        "解除しました。移行には「その他」から Pad 全体の保護を設定してください"
                     } else {
-                        "このメモを解除しました"
+                        "解除しました。鍵ボタンから Pad 全体の保護へ移行できます"
                     }
                     .to_owned(),
                 );
                 self.update_status();
-                update_layout(self, window);
+                self.fit_auth(window);
                 pad_caption::cloak(window, false);
                 if dirty && !self.save_blocked {
                     self.start_memo_reseal(window);
@@ -5989,142 +5050,6 @@ impl PadState {
                 unsafe {
                     let _ = EnableWindow(self.enroll_controls[5], true);
                     let _ = EnableWindow(self.enroll_controls[6], true);
-                }
-            }
-            MemoTaskResult::Created(Ok(document))
-                if self.enroll_phase == EnrollPhase::MemoProtectRunning =>
-            {
-                self.mask_after_memo_protect = false;
-                pad_caption::cloak(window, true);
-                self.destroy_enroll_controls();
-                self.enroll_phase = EnrollPhase::None;
-                self.document = document;
-                self.generation = self.document.generation;
-                self.latest_submitted = self.generation;
-                self.v4_mode = true;
-                self.protected_session_seen = true;
-                self.protected_worker = PadStore::default().ok().and_then(|store| {
-                    ProtectedSaveActor::spawn_v4(store, self.document.clone()).ok()
-                });
-                self.save_blocked = self.protected_worker.is_none();
-                self.set_status(
-                    if self.save_blocked {
-                        "保護は完了しましたが保存を再開できません"
-                    } else {
-                        "このメモを保護しました"
-                    }
-                    .to_owned(),
-                );
-                if create_controls(self, window).is_err() {
-                    self.save_blocked = true;
-                    self.destroy_normal_controls();
-                } else {
-                    self.refresh_list();
-                    self.refresh_editor();
-                    self.update_status();
-                    update_layout(self, window);
-                }
-                pad_caption::cloak(window, false);
-            }
-            MemoTaskResult::Created(Err(failure))
-                if self.enroll_phase == EnrollPhase::MemoProtectRunning =>
-            {
-                self.mask_after_memo_protect = false;
-                pad_caption::cloak(window, true);
-                self.destroy_enroll_controls();
-                self.enroll_phase = EnrollPhase::None;
-                if failure.cutover_started {
-                    self.unsaved_recovery = Some(self.document.clone());
-                    self.document = PadDocument::default();
-                    self.v4_mode = true;
-                    self.locked = true;
-                    self.save_blocked = true;
-                    self.set_status(format!("メモ別保護の復旧が必要です ({})", failure.message));
-                    let _ = create_controls(self, window);
-                    set_control_text(self.lock_status, &self.status_message);
-                    // SAFETY: lock_unlock exists on the recovery surface but
-                    // the whole-Pad password cannot repair a v4 cutover.
-                    unsafe {
-                        let _ = EnableWindow(self.lock_unlock, false);
-                    }
-                } else {
-                    if self.v4_mode {
-                        self.protected_worker = PadStore::default().ok().and_then(|store| {
-                            ProtectedSaveActor::spawn_v4(store, self.document.clone()).ok()
-                        });
-                        self.save_blocked = self.protected_worker.is_none();
-                    } else {
-                        self.worker = failure
-                            .legacy_exact
-                            .then(|| {
-                                PadStore::default()
-                                    .ok()
-                                    .and_then(|store| StorageWorker::spawn(store).ok())
-                            })
-                            .flatten();
-                        self.save_blocked = self.worker.is_none();
-                    }
-                    self.set_status(
-                        if self.save_blocked {
-                            "保護できず保存も確認できません。メモをコピーしてください"
-                        } else {
-                            "このメモを保護できませんでした"
-                        }
-                        .to_owned(),
-                    );
-                    if create_controls(self, window).is_err() {
-                        self.save_blocked = true;
-                        self.destroy_normal_controls();
-                    } else {
-                        self.refresh_list();
-                        self.refresh_editor();
-                        self.update_status();
-                    }
-                }
-                update_layout(self, window);
-                pad_caption::cloak(window, false);
-            }
-            MemoTaskResult::Prepared(Ok(next))
-                if self.enroll_phase == EnrollPhase::MemoProtectRunning =>
-            {
-                let generation = next.generation;
-                let submitted = self
-                    .protected_worker
-                    .as_ref()
-                    .is_some_and(|actor| actor.submit(next.clone()).is_ok());
-                if submitted {
-                    self.memo_protect_pending = Some(next);
-                    self.latest_submitted = generation;
-                    self.memo_save_pending = Some(generation);
-                    set_control_text(self.enroll_controls[7], "暗号化した保存を確認しています…");
-                    // SAFETY: this live Pad timer polls the protected actor
-                    // until the exact new generation is committed or fails.
-                    unsafe {
-                        let _ = SetTimer(Some(window), PAD_COMPLETION_TIMER, 100, None);
-                    }
-                } else {
-                    self.enter_memo_cutover_recovery(window, "保護したメモの保存を開始できません");
-                }
-            }
-            MemoTaskResult::Prepared(Err(_))
-                if self.enroll_phase == EnrollPhase::MemoProtectRunning =>
-            {
-                pad_caption::cloak(window, true);
-                self.destroy_enroll_controls();
-                self.enroll_phase = EnrollPhase::None;
-                if create_controls(self, window).is_err() {
-                    self.save_blocked = true;
-                    self.destroy_normal_controls();
-                } else {
-                    self.refresh_list();
-                    self.refresh_editor();
-                    self.set_status("このメモを保護できませんでした".to_owned());
-                    self.update_status();
-                    update_layout(self, window);
-                }
-                pad_caption::cloak(window, false);
-                if std::mem::take(&mut self.mask_after_memo_protect) {
-                    let _ = self.lock_protected(window, true);
                 }
             }
             MemoTaskResult::Resealed(Ok((session, envelope))) => {
@@ -6160,56 +5085,8 @@ impl PadState {
                 self.set_status("メモの再暗号化に失敗しました。コピーしてください".to_owned());
                 self.update_status();
             }
-            MemoTaskResult::Unlocked(_)
-            | MemoTaskResult::Created(_)
-            | MemoTaskResult::Prepared(_)
-            | MemoTaskResult::RecoveryReady(_)
-            | MemoTaskResult::TotpStatus(Ok(_))
-            | MemoTaskResult::TotpPrepared(Ok(_)) => {}
+            MemoTaskResult::Unlocked(_) => {}
         }
-    }
-
-    fn finish_v3_memo_protection(&mut self, window: HWND) {
-        let Some(next) = self.memo_protect_pending.take() else {
-            return;
-        };
-        pad_caption::cloak(window, true);
-        self.destroy_enroll_controls();
-        self.enroll_phase = EnrollPhase::None;
-        self.document = next;
-        self.generation = self.document.generation;
-        self.memo_save_pending = None;
-        self.set_status("このメモを保護しました".to_owned());
-        if create_controls(self, window).is_err() {
-            self.save_blocked = true;
-            self.destroy_normal_controls();
-        } else {
-            self.refresh_list();
-            self.refresh_editor();
-            self.update_status();
-            update_layout(self, window);
-        }
-        pad_caption::cloak(window, false);
-        if std::mem::take(&mut self.mask_after_memo_protect) {
-            let _ = self.lock_protected(window, true);
-        }
-    }
-
-    fn enter_memo_cutover_recovery(&mut self, window: HWND, message: &str) {
-        pad_caption::cloak(window, true);
-        self.unsaved_recovery = Some(self.document.clone());
-        self.memo_protect_pending = None;
-        self.memo_save_pending = None;
-        self.destroy_enroll_controls();
-        self.enroll_phase = EnrollPhase::None;
-        self.document = PadDocument::default();
-        self.locked = true;
-        self.save_blocked = true;
-        self.set_status(message.to_owned());
-        let _ = create_controls(self, window);
-        set_control_text(self.lock_status, message);
-        update_layout(self, window);
-        pad_caption::cloak(window, false);
     }
 
     fn start_memo_reseal(&mut self, window: HWND) {
@@ -6296,15 +5173,18 @@ impl PadState {
             self.update_status();
             return false;
         }
+        self.relock_legacy_editor(window);
+        true
+    }
+
+    // Closing the memo can leave this same row selected (e.g. when setup
+    // is cancelled). Its empty editor must be read-only again immediately.
+    fn relock_legacy_editor(&mut self, window: HWND) {
         pad_caption::cloak(window, true);
-        self.updating_controls = true;
-        set_control_text(self.title, "");
-        set_control_text(self.body, "");
-        self.updating_controls = false;
         self.memo_open = None;
+        self.refresh_editor();
         self.refresh_list();
         pad_caption::cloak(window, false);
-        true
     }
 
     fn force_lock_open_memo(&mut self, window: HWND) {
@@ -6334,15 +5214,7 @@ impl PadState {
         }
         self.memo_task_epoch = self.memo_task_epoch.wrapping_add(1);
         self.memo_task_result = None;
-        pad_caption::cloak(window, true);
-        self.updating_controls = true;
-        set_control_text(self.title, "");
-        set_control_text(self.body, "");
-        self.updating_controls = false;
-        self.memo_open = None;
-        self.refresh_list();
-        pad_caption::cloak(window, false);
-        self.refresh_editor();
+        self.relock_legacy_editor(window);
     }
 
     fn mask_memo_for_session(&mut self, window: HWND) {
@@ -6370,15 +5242,13 @@ impl PadState {
                 self.destroy_enroll_controls();
                 self.enroll_phase = EnrollPhase::None;
                 self.refresh_editor();
-                update_layout(self, window);
+                self.fit_auth(window);
                 pad_caption::cloak(window, false);
+                let _ = self.lock_protected(window, true);
             }
-            EnrollPhase::Prompt
-            | EnrollPhase::MemoProtectPrompt
-            | EnrollPhase::MemoUnlockPrompt => self.cancel_enroll_prompt(window),
-            EnrollPhase::MemoRecoveryPrompt => {
-                self.mask_after_memo_protect = true;
+            EnrollPhase::Prompt | EnrollPhase::MemoUnlockPrompt => {
                 self.cancel_enroll_prompt(window);
+                let _ = self.lock_protected(window, true);
             }
             EnrollPhase::PadRecoveryPrompt => {
                 self.pad_enroll_masked = true;
@@ -6387,9 +5257,6 @@ impl PadState {
             EnrollPhase::None => {
                 let _ = self.lock_protected(window, true);
             }
-            EnrollPhase::MemoProtectRunning => {
-                self.mask_after_memo_protect = true;
-            }
             EnrollPhase::Running => {
                 self.pad_enroll_masked = true;
             }
@@ -6397,16 +5264,12 @@ impl PadState {
     }
 
     fn show_enroll_prompt(&mut self, window: HWND) {
-        if self.locked
-            || self.enroll_phase != EnrollPhase::None
-            || (self.protected_session_seen && !self.v4_mode)
-        {
+        if self.locked || self.enroll_phase != EnrollPhase::None || self.whole_pad_protected() {
             return;
         }
         if self.v4_mode
             && (self.memo_task_result.is_some()
                 || self.memo_save_pending.is_some()
-                || self.memo_protect_pending.is_some()
                 || !self.close_open_memo(window))
         {
             self.set_status("メモの暗号化保存が完了してから保護してください".to_owned());
@@ -6430,22 +5293,18 @@ impl PadState {
         let specs = [
             (
                 windows::core::w!("STATIC"),
-                if self.v4_mode {
-                    windows::core::w!("メモ別保護を残して Pad 全体を保護")
-                } else {
-                    windows::core::w!("Pad 全体の保護方法を選択")
-                },
+                windows::core::w!("Pad 全体の保護"),
                 STATIC_CENTERED_ELLIPSIS,
             ),
             (
                 windows::core::w!("BUTTON"),
-                windows::core::w!("保護方法: パスワード（変更）"),
-                WS_TABSTOP.0 as i32,
+                windows::core::w!("パスワード（変更）"),
+                WS_TABSTOP.0 as i32 | BS_OWNERDRAW,
             ),
             (
                 windows::core::w!("EDIT"),
                 windows::core::w!(""),
-                WS_TABSTOP.0 as i32 | WS_BORDER.0 as i32 | ES_LEFT | ES_AUTOHSCROLL | ES_PASSWORD,
+                WS_TABSTOP.0 as i32 | ES_LEFT | ES_AUTOHSCROLL | ES_PASSWORD,
             ),
             (
                 windows::core::w!("STATIC"),
@@ -6455,22 +5314,26 @@ impl PadState {
             (
                 windows::core::w!("EDIT"),
                 windows::core::w!(""),
-                WS_TABSTOP.0 as i32 | WS_BORDER.0 as i32 | ES_LEFT | ES_AUTOHSCROLL | ES_PASSWORD,
+                WS_TABSTOP.0 as i32 | ES_LEFT | ES_AUTOHSCROLL | ES_PASSWORD,
             ),
             (
                 windows::core::w!("BUTTON"),
-                windows::core::w!("保護を有効化"),
-                WS_TABSTOP.0 as i32,
+                windows::core::w!("次へ"),
+                WS_TABSTOP.0 as i32 | BS_OWNERDRAW,
             ),
             (
                 windows::core::w!("BUTTON"),
                 windows::core::w!("キャンセル"),
-                WS_TABSTOP.0 as i32,
+                WS_TABSTOP.0 as i32 | BS_OWNERDRAW,
             ),
             (
                 windows::core::w!("STATIC"),
-                windows::core::w!("保護時に復旧キーを一度表示します"),
-                STATIC_CENTERED_ELLIPSIS,
+                if self.v4_mode {
+                    windows::core::w!("既存のメモの個別保護は移行まで維持されます")
+                } else {
+                    windows::core::w!("次の画面で復旧キーを表示します")
+                },
+                0,
             ),
             (
                 windows::core::w!("STATIC"),
@@ -6507,7 +5370,7 @@ impl PadState {
         self.enroll_phase = EnrollPhase::Prompt;
         self.hide_normal_controls();
         self.apply_dpi(dpi_of(window));
-        update_layout(self, window);
+        self.fit_auth(window);
         // SAFETY: window is live and the flags request repaint without
         // passing an unowned region or update rectangle.
         unsafe {
@@ -6550,9 +5413,10 @@ impl PadState {
             if self.pad_protection_method.uses_key() {
                 "セキュリティキーの登録にはタッチが必要です。復旧キーも保存してください"
             } else {
-                "保護時に復旧キーを一度表示します"
+                "次の画面で復旧キーを表示します"
             },
         );
+        self.fit_auth(self.window);
         // SAFETY: both target controls remain live on this prompt.
         unsafe {
             let _ = SetFocus(Some(if uses_password {
@@ -6626,36 +5490,14 @@ impl PadState {
             }
             return;
         }
-        if self.enroll_phase == EnrollPhase::MemoRecoveryPrompt {
-            self.recovery_copy_check = None;
-            set_control_text(self.enroll_controls[2], "");
-            if let Some(confirmation) = self.memo_recovery_confirmation.take() {
-                let _ = confirmation.send(false);
-            }
-            self.enroll_phase = EnrollPhase::MemoProtectRunning;
-            set_control_text(self.enroll_controls[7], "保護を中止しています…");
-            // SAFETY: these are the live prompt controls while the worker
-            // reaches its explicit terminal cancellation result.
-            unsafe {
-                let _ = EnableWindow(self.enroll_controls[5], false);
-                let _ = EnableWindow(self.enroll_controls[6], false);
-            }
-            return;
-        }
         if !matches!(
             self.enroll_phase,
-            EnrollPhase::Prompt
-                | EnrollPhase::MemoProtectPrompt
-                | EnrollPhase::MemoRecoveryPrompt
-                | EnrollPhase::MemoUnlockPrompt
+            EnrollPhase::Prompt | EnrollPhase::MemoUnlockPrompt
         ) {
             return;
         }
         for index in [2, 4] {
             set_control_text(self.enroll_controls[index], "");
-        }
-        if let Some(confirmation) = self.memo_recovery_confirmation.take() {
-            let _ = confirmation.send(false);
         }
         if let Some(confirmation) = self.pad_recovery_confirmation.take() {
             let _ = confirmation.send(false);
@@ -6664,7 +5506,7 @@ impl PadState {
         pad_caption::cloak(window, true);
         self.destroy_enroll_controls();
         self.enroll_phase = EnrollPhase::None;
-        update_layout(self, window);
+        self.fit_auth(window);
         // SAFETY: window remains live while cancelling the prompt; no
         // caller-owned drawing buffers are passed to USER32.
         unsafe {
@@ -7005,7 +5847,7 @@ impl PadState {
             let _ = EnableWindow(self.enroll_controls[5], false);
             let _ = EnableWindow(self.enroll_controls[6], false);
         }
-        update_layout(self, window);
+        self.fit_auth(window);
         pad_caption::cloak(window, false);
         // The channel is authoritative; periodic polling also observes a
         // completed prepare/commit when its best-effort WM_APP post is lost.
@@ -7281,7 +6123,7 @@ impl PadState {
         if self.locked {
             set_control_text(self.lock_status, reading);
         }
-        update_layout(self, window);
+        self.fit_auth(window);
         // SAFETY: window remains live throughout this UI-thread transition;
         // no external drawing buffers are passed to USER32.
         unsafe {
@@ -7324,30 +6166,24 @@ impl PadState {
         let (label, status) = if self.pad_unlock_with_recovery {
             (
                 if key_only {
-                    "復旧キーで解除 · セキュリティキーに切替"
+                    "セキュリティキーを使う"
                 } else if self.pad_hardware_hint.is_some() {
-                    "復旧キーで解除 · パスワード + キーに切替"
+                    "パスワードとキーを使う"
                 } else {
-                    "復旧キーで解除 · パスワードに切替"
+                    "パスワードを使う"
                 },
                 "保存した復旧キーを入力してください",
             )
-        } else if let Some(hint) = self.pad_hardware_hint.as_ref() {
-            if hint.requires_password {
-                (
-                    "パスワード + キーで解除 · 復旧キーに切替",
-                    "パスワードを入力し、セキュリティキーに触れてください",
-                )
-            } else {
-                (
-                    "セキュリティキーで解除 · 復旧キーに切替",
-                    "セキュリティキーに触れて解除してください",
-                )
-            }
         } else {
             (
-                "パスワードで解除 · 復旧キーに切替",
-                "パスワードを入力して解除してください",
+                "復旧キーを使う",
+                if key_only {
+                    "セキュリティキーに触れて解除してください"
+                } else if self.pad_hardware_hint.is_some() {
+                    "パスワードを入力し、セキュリティキーに触れてください"
+                } else {
+                    "パスワードを入力してください"
+                },
             )
         };
         set_control_text(self.lock_password_label, label);
@@ -7364,6 +6200,7 @@ impl PadState {
                 },
             );
         }
+        self.fit_auth(self.window);
         // SAFETY: the locked Pad owns its live secret edit; switching the
         // method never retains text from the previous factor.
         unsafe {
@@ -7898,7 +6735,7 @@ impl PadState {
         if self.save_blocked && !self.locked {
             self.freeze_for_draft_review();
         }
-        update_layout(self, window);
+        self.fit_auth(window);
         // SAFETY: the Pad HWND remains live throughout this UI-thread change.
         unsafe {
             let _ = RedrawWindow(
@@ -7963,12 +6800,22 @@ impl PadState {
     }
 
     fn lock_protected(&mut self, window: HWND, mask_even_if_unsaved: bool) -> bool {
-        if self.v4_mode && !self.locked {
-            return self.finish_v4_save_for_close(window, mask_even_if_unsaved);
-        }
         if self.locked {
             self.cancel_unlock();
             return true;
+        }
+        // End the inner session in both storage modes. An ordinary editor
+        // must be captured only by the final save below, or its pending
+        // edit could be consumed without publishing a new generation.
+        if self.memo_open.is_some() {
+            if mask_even_if_unsaved {
+                self.force_lock_open_memo(window);
+            } else if !self.close_open_memo(window) {
+                return false;
+            }
+        }
+        if self.v4_mode {
+            return self.finish_v4_save_for_close(window, mask_even_if_unsaved);
         }
         if self.protected_worker.is_none() {
             if self.protected_session_seen && self.save_blocked {
@@ -7999,6 +6846,10 @@ impl PadState {
             .expect("checked protected actor");
         actor.begin_lock();
         let outcome = actor.finish_lock(SHUTDOWN_FLUSH_BUDGET);
+        // A close can drain the actor before the completion timer fires.
+        // Reopening always authenticates the actual durable generation.
+        self.memo_transfer_pending = None;
+        self.memo_save_pending = None;
         let unsaved = !matches!(outcome.status, ProtectedLockStatus::Saved)
             || self.save_blocked
             || self.document.generation > outcome.confirmed_generation;
@@ -8039,11 +6890,6 @@ impl PadState {
     fn finish_v4_save_for_close(&mut self, window: HWND, mask_even_if_unsaved: bool) -> bool {
         // The v4 document stores opaque envelopes. A close may only leave
         // after its latest full snapshot is confirmed by the v4 save actor.
-        if mask_even_if_unsaved {
-            self.force_lock_open_memo(window);
-        } else if !self.close_open_memo(window) {
-            return false;
-        }
         // SAFETY: window is the live Pad HWND and owns this edit timer.
         unsafe {
             let _ = KillTimer(Some(window), PAD_EDIT_TIMER);
@@ -8094,7 +6940,7 @@ impl PadState {
         self.save_blocked = true;
         let _ = create_controls(self, window);
         set_control_text(self.lock_status, reading);
-        update_layout(self, window);
+        self.fit_auth(window);
         // SAFETY: window remains live during masking; its timers and child
         // paint requests use no caller-owned buffers or pointers.
         unsafe {
@@ -8123,7 +6969,7 @@ impl PadState {
             (self.lock_headline, self.fonts.heading),
             (self.lock_password_label, self.fonts.small),
             (self.lock_password, self.fonts.body),
-            (self.lock_unlock, self.fonts.body),
+            (self.lock_unlock, self.fonts.heading),
             (self.lock_status, self.fonts.small),
             (self.menu, self.fonts.body),
             (self.header_title, self.fonts.heading),
@@ -8156,10 +7002,10 @@ impl PadState {
             }
             for (index, child) in self.enroll_controls.iter().enumerate() {
                 if !child.is_invalid() {
-                    let font = if index == 0 {
-                        self.fonts.heading
-                    } else {
-                        self.fonts.body
+                    let font = match index {
+                        0 | 5 => self.fonts.heading,
+                        2 | 4 => self.fonts.body,
+                        _ => self.fonts.small,
                     };
                     let _ = SendMessageW(
                         *child,
@@ -8251,12 +7097,25 @@ impl PadState {
     }
 
     fn refresh_editor(&mut self) {
+        let memo_is_protected = self.active_is_legacy();
+        if !self.window.is_invalid() && !self.memo_protect.is_invalid() {
+            // A switch between a normal and a legacy row changes the amount
+            // of space available for the title, even with unchanged status.
+            update_layout(self, self.window);
+        }
         if let Some(open) = self
             .memo_open
             .as_ref()
             .filter(|open| open.id == self.active)
         {
-            set_control_text(self.memo_protect, "このメモをロック");
+            set_control_text(
+                self.memo_protect,
+                if self.whole_pad_protected() {
+                    "Pad 全体の保護へ移行または再ロック"
+                } else {
+                    "このメモをロック"
+                },
+            );
             self.updating_controls = true;
             set_control_text(self.title, &open.title);
             set_control_text(self.body, &open.body);
@@ -8269,16 +7128,12 @@ impl PadState {
             }
             return;
         }
-        let memo_is_protected = self
-            .document
-            .find(self.active)
-            .is_some_and(|memo| memo.protected_envelope().is_some());
         set_control_text(
             self.memo_protect,
             if memo_is_protected {
                 "このメモを解除"
             } else {
-                "このメモをパスワードで保護"
+                ""
             },
         );
         let (title, body) = self
@@ -8578,14 +7433,15 @@ impl PadState {
                     ProtectedSaveStatus::Written(_)
                         if completion.generation == self.latest_submitted =>
                     {
-                        if self
-                            .memo_protect_pending
-                            .as_ref()
-                            .is_some_and(|pending| pending.generation == completion.generation)
-                        {
-                            self.finish_v3_memo_protection(self.window);
-                            terminal = true;
-                            return terminal;
+                        if let Some(next) = self.memo_transfer_pending.take() {
+                            debug_assert_eq!(next.generation, completion.generation);
+                            self.document = next;
+                            self.generation = completion.generation;
+                            self.refresh_list();
+                            self.refresh_editor();
+                            self.notify("Pad 全体の保護に移行しました".to_owned());
+                            self.update_status();
+                            return true;
                         }
                         if self
                             .memo_save_pending
@@ -8605,13 +7461,14 @@ impl PadState {
                         }
                     }
                     ProtectedSaveStatus::Failed(_) => {
-                        if self.memo_protect_pending.is_some() {
-                            self.enter_memo_cutover_recovery(
-                                self.window,
-                                "メモ別保護の保存を確認できません。復旧が必要です",
+                        if self.memo_transfer_pending.take().is_some() {
+                            self.save_blocked = true;
+                            self.set_status(
+                                "移行を確認できません。再度 Pad を開いて確認してください"
+                                    .to_owned(),
                             );
-                            terminal = true;
-                            return terminal;
+                            self.update_status();
+                            return true;
                         }
                         self.save_blocked = true;
                         self.set_status(
@@ -8932,7 +7789,11 @@ impl PadState {
             self.sync_rows();
             self.publish(window);
         }
-        match memo_copy(self.memo_open.as_ref(), self.document.find(self.active)) {
+        match memo_copy(
+            self.memo_open.as_ref(),
+            self.document.find(self.active),
+            self.whole_pad_protected(),
+        ) {
             MemoCopy::Missing => {
                 self.notify("メモがありません".to_owned());
             }
@@ -9084,6 +7945,30 @@ extern "system" fn pad_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
             }
             if item.CtlType == ODT_BUTTON {
                 let id = item.CtlID as u16;
+                let auth_button = match id {
+                    LOCK_UNLOCK_ID | ENROLL_SUBMIT_ID => Some(AuthButton::Primary),
+                    ENROLL_CANCEL_ID => Some(AuthButton::Secondary),
+                    ENROLL_CONFIRM_LABEL_ID | LOCK_PASSWORD_LABEL_ID => Some(AuthButton::Link),
+                    ENROLL_PASSWORD_LABEL_ID => Some(AuthButton::Method),
+                    _ => None,
+                };
+                if let Some(kind) = auth_button {
+                    let label = get_control_text(item.hwndItem, 64);
+                    let font = if kind == AuthButton::Primary {
+                        state.fonts.heading
+                    } else {
+                        state.fonts.small
+                    };
+                    let previous = select_font(item.hDC, font);
+                    pad_auth_ui::button(item, &label, kind, colors, dpi);
+                    if let Some(previous) = previous {
+                        // SAFETY: restore the object from this drawing callback.
+                        unsafe {
+                            let _ = SelectObject(item.hDC, previous);
+                        }
+                    }
+                    return LRESULT(1);
+                }
                 let wide = is_wide(window);
                 if id == MEMO_PROTECT_ID {
                     let face = button_face(id, wide).expect("memo protection control has an icon");
@@ -9136,6 +8021,9 @@ extern "system" fn pad_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
         WM_COMMAND if !state_ptr.is_null() => {
             // SAFETY: as above.
             let state = unsafe { &mut *state_ptr };
+            if state.memo_transfer_pending.is_some() {
+                return LRESULT(0);
+            }
             if !state.locked && !state.restart_idle_lock(window) {
                 state.mask_memo_for_session(window);
                 // SAFETY: the timer could not be armed, so fail closed.
@@ -9143,6 +8031,18 @@ extern "system" fn pad_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
                     let _ = ShowWindow(window, SW_HIDE);
                 }
                 return LRESULT(0);
+            }
+            if (state.locked || state.enroll_phase != EnrollPhase::None)
+                && matches!(
+                    (w.0 >> 16) as u32,
+                    windows::Win32::UI::WindowsAndMessaging::EN_SETFOCUS
+                        | windows::Win32::UI::WindowsAndMessaging::EN_KILLFOCUS
+                )
+            {
+                // SAFETY: focus changes repaint only the public field outlines.
+                unsafe {
+                    let _ = InvalidateRect(Some(window), None, false);
+                }
             }
             if state.enroll_phase != EnrollPhase::None {
                 let id = (w.0 & 0xffff) as u16;
@@ -9157,25 +8057,13 @@ extern "system" fn pad_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
                         {
                             state.confirm_pad_recovery_key()
                         }
-                        ENROLL_SUBMIT_ID
-                            if matches!(
-                                state.enroll_phase,
-                                EnrollPhase::MemoProtectPrompt
-                                    | EnrollPhase::MemoRecoveryPrompt
-                                    | EnrollPhase::MemoUnlockPrompt
-                            ) =>
-                        {
-                            state.start_memo_operation(window)
+                        ENROLL_SUBMIT_ID if state.enroll_phase == EnrollPhase::MemoUnlockPrompt => {
+                            state.submit_memo_unlock(window)
                         }
                         ENROLL_CONFIRM_LABEL_ID
                             if state.enroll_phase == EnrollPhase::MemoUnlockPrompt =>
                         {
                             state.toggle_memo_unlock_method()
-                        }
-                        ENROLL_PASSWORD_LABEL_ID
-                            if state.enroll_phase == EnrollPhase::MemoProtectPrompt =>
-                        {
-                            state.toggle_memo_protection_method()
                         }
                         ENROLL_PASSWORD_LABEL_ID if state.enroll_phase == EnrollPhase::Prompt => {
                             state.toggle_pad_protection_method()
@@ -9230,7 +8118,9 @@ extern "system" fn pad_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
                 (OVERFLOW_ID, value) if value == BN_CLICKED as u16 => {
                     state.open_overflow_menu(window)
                 }
-                (GIT_SYNC_MENU_ID | SETTINGS_MENU_ID, 0) => state.run_overflow_action(id),
+                (GIT_SYNC_MENU_ID | SETTINGS_MENU_ID | PAD_PROTECTION_MENU_ID, 0) => {
+                    state.run_overflow_action(id)
+                }
                 (MEMO_PROTECT_ID, value) if value == BN_CLICKED as u16 => {
                     state.show_memo_prompt(window)
                 }
@@ -9389,25 +8279,19 @@ extern "system" fn pad_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
                 let state = unsafe { &mut *state_ptr };
                 if matches!(
                     state.enroll_phase,
-                    EnrollPhase::Running
-                        | EnrollPhase::MemoProtectRunning
-                        | EnrollPhase::MemoUnlockRunning
+                    EnrollPhase::Running | EnrollPhase::MemoUnlockRunning
                 ) {
                     set_control_text(state.enroll_controls[7], "切替結果を確認中です");
                     may_hide = false;
-                } else if matches!(
-                    state.enroll_phase,
-                    EnrollPhase::PadRecoveryPrompt | EnrollPhase::MemoRecoveryPrompt
-                ) {
+                } else if state.enroll_phase == EnrollPhase::PadRecoveryPrompt {
                     state.cancel_enroll_prompt(window);
                     may_hide = false;
                 } else if matches!(
                     state.enroll_phase,
-                    EnrollPhase::Prompt
-                        | EnrollPhase::MemoProtectPrompt
-                        | EnrollPhase::MemoUnlockPrompt
+                    EnrollPhase::Prompt | EnrollPhase::MemoUnlockPrompt
                 ) {
                     state.cancel_enroll_prompt(window);
+                    may_hide = state.lock_protected(window, false);
                 } else if state.locked {
                     state.cancel_unlock();
                 } else {
@@ -9437,7 +8321,7 @@ extern "system" fn pad_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
             let hidden = !unsafe { IsWindowVisible(window).as_bool() };
             LRESULT(pad_mask_reply(
                 state.enroll_phase == EnrollPhase::None,
-                state.protected_session_seen && !state.v4_mode,
+                state.whole_pad_protected(),
                 state.locked,
                 state.protected_worker.is_none(),
                 state.memo_open.is_none(),
@@ -9446,20 +8330,14 @@ extern "system" fn pad_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
                     && state.unsaved_recovery.is_none()
                     && state.memo_recovery.is_none()
                     && state.memo_save_pending.is_none()
-                    && state.memo_protect_pending.is_none()
+                    && state.memo_transfer_pending.is_none()
                     && (!state.save_blocked || state.locked),
             ))
         }
         WM_PAD_OPEN_PROTECTION if !state_ptr.is_null() => {
             // SAFETY: this message is dispatched on the Pad's UI thread.
             let state = unsafe { &mut *state_ptr };
-            if !state.locked && state.enroll_phase == EnrollPhase::None {
-                if state.protected_session_seen && !state.v4_mode {
-                    state.show_security_settings(window);
-                } else {
-                    state.show_enroll_prompt(window);
-                }
-            }
+            state.open_pad_protection();
             LRESULT(0)
         }
         WM_WTSSESSION_CHANGE if !state_ptr.is_null() && w.0 == WTS_SESSION_LOCK as usize => {
@@ -9482,8 +8360,19 @@ extern "system" fn pad_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
             let info =
                 unsafe { &mut *(l.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO) };
             let dpi = dpi_of(window);
-            info.ptMinTrackSize.x = scaled(PAD_MIN_WIDTH_LOGICAL, dpi);
-            info.ptMinTrackSize.y = scaled(PAD_MIN_HEIGHT_LOGICAL, dpi);
+            // SAFETY: the window stores a live state pointer after creation.
+            let form = unsafe { state_ptr.as_ref() }.and_then(PadState::auth_form);
+            let (w, h) = form.map_or_else(
+                || {
+                    (
+                        scaled(PAD_MIN_WIDTH_LOGICAL, dpi),
+                        scaled(PAD_MIN_HEIGHT_LOGICAL, dpi),
+                    )
+                },
+                |form| auth_window_size(form, dpi),
+            );
+            info.ptMinTrackSize.x = w;
+            info.ptMinTrackSize.y = h;
             LRESULT(0)
         }
         WM_DPICHANGED if !state_ptr.is_null() => {
@@ -9528,6 +8417,11 @@ extern "system" fn pad_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
             let writing = child == state.body;
             let (brush, back) = if writing {
                 (state.brushes.writing(), colors.paper)
+            } else if child == state.lock_password
+                || child == state.enroll_controls[2]
+                || child == state.enroll_controls[4]
+            {
+                (state.brushes.paper, colors.paper)
             } else if child == state.search {
                 (state.brushes.chip, colors.selected)
             } else {
@@ -9535,7 +8429,10 @@ extern "system" fn pad_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
             };
             // The meta line is support text, the same rank the candidate
             // popup gives an annotation.
-            let ink = if child == state.status {
+            let ink = if child == state.status
+                || child == state.lock_status
+                || child == state.enroll_controls[7]
+            {
                 colors.annotation
             } else {
                 colors.ink

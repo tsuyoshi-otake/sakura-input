@@ -769,6 +769,7 @@ impl PadProtectionEngine {
     pub fn save(
         &mut self,
         store: &PadStore,
+        transfer_memo: Option<u64>,
         expected: &PadDocument,
         next: &PadDocument,
     ) -> Result<WriteOutcome, ProtectionError> {
@@ -799,7 +800,7 @@ impl PadProtectionEngine {
             ));
         }
         let result = store
-            .write_protected(expected, next, &sealed, |path| {
+            .write_protected(transfer_memo, expected, next, &sealed, |path| {
                 self.verify_path(path, vault_id)
             })
             .map_err(|error| {
@@ -1199,6 +1200,7 @@ pub struct ProtectedLockOutcome {
 #[allow(missing_debug_implementations)]
 struct SaveMailboxState {
     pending: Option<Arc<PadDocument>>,
+    transfer_memo: Option<u64>,
     latest: Option<Arc<PadDocument>>,
     last_submitted_generation: u64,
     confirmed_generation: u64,
@@ -1287,6 +1289,20 @@ impl ProtectedSaveActor {
     /// one Arc allocation until confirmed or returned as unsaved. Rejection
     /// returns the supplied document intact to its caller.
     pub fn submit(&self, next: PadDocument) -> Result<(), RejectedSnapshot> {
+        self.submit_snapshot(next, None)
+    }
+
+    /// A transfer must have an idle, authenticated whole-Pad writer. It may
+    /// neither replace a pending edit nor be coalesced with a later one.
+    pub fn submit_memo_transfer(&self, next: PadDocument, id: u64) -> Result<(), RejectedSnapshot> {
+        self.submit_snapshot(next, Some(id))
+    }
+
+    fn submit_snapshot(
+        &self,
+        next: PadDocument,
+        transfer_memo: Option<u64>,
+    ) -> Result<(), RejectedSnapshot> {
         let mut state = self.mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closing {
             return Err(RejectedSnapshot {
@@ -1305,6 +1321,11 @@ impl ProtectedSaveActor {
             .as_ref()
             .map_or(state.confirmed_document.document_id, |doc| doc.document_id);
         if next.generation <= state.last_submitted_generation
+            || state.transfer_memo.is_some()
+            || (transfer_memo.is_some()
+                && (self.cancellation.is_none()
+                    || state.last_submitted_generation != state.confirmed_generation
+                    || state.confirmed_generation.checked_add(1) != Some(next.generation)))
             || (binding_id != [0; 16] && next.document_id != binding_id)
         {
             return Err(RejectedSnapshot {
@@ -1315,6 +1336,7 @@ impl ProtectedSaveActor {
         let generation = next.generation;
         let next = Arc::new(next);
         state.pending = Some(Arc::clone(&next));
+        state.transfer_memo = transfer_memo;
         state.latest = Some(next);
         state.last_submitted_generation = generation;
         self.mailbox.wake.notify_one();
@@ -1395,6 +1417,7 @@ fn new_mailbox(confirmed_document: Arc<PadDocument>) -> Arc<SaveMailbox> {
     Arc::new(SaveMailbox {
         state: Mutex::new(SaveMailboxState {
             pending: None,
+            transfer_memo: None,
             latest: None,
             last_submitted_generation: confirmed_generation,
             confirmed_generation,
@@ -1414,8 +1437,8 @@ fn protected_save_loop(
     confirmed: Arc<PadDocument>,
     done: mpsc::Sender<()>,
 ) {
-    run_save_loop(mailbox, confirmed, |expected, next| {
-        engine.save(&store, expected, next)
+    run_save_loop(mailbox, confirmed, |expected, next, transfer| {
+        engine.save(&store, transfer, expected, next)
     });
     engine.lock();
     let _ = done.send(());
@@ -1427,7 +1450,8 @@ fn v4_save_loop(
     confirmed: Arc<PadDocument>,
     done: mpsc::Sender<()>,
 ) {
-    run_save_loop(mailbox, confirmed, |expected, next| {
+    run_save_loop(mailbox, confirmed, |expected, next, transfer| {
+        debug_assert!(transfer.is_none());
         store.write_v4(expected, next).map_err(|error| {
             let reason = match error {
                 StorageError::StaleProtectedDocument | StorageError::LegacyChanged => {
@@ -1450,11 +1474,15 @@ fn v4_save_loop(
 fn run_save_loop(
     mailbox: Arc<SaveMailbox>,
     confirmed: Arc<PadDocument>,
-    mut save: impl FnMut(&PadDocument, &PadDocument) -> Result<WriteOutcome, ProtectionError>,
+    mut save: impl FnMut(
+        &PadDocument,
+        &PadDocument,
+        Option<u64>,
+    ) -> Result<WriteOutcome, ProtectionError>,
 ) {
     let mut confirmed = confirmed;
     loop {
-        let next = {
+        let (next, transfer) = {
             let mut state = mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.terminal_failure.is_some() || (state.closing && state.pending.is_none()) {
@@ -1467,7 +1495,7 @@ fn run_save_loop(
             }
             // A close takes the current latest value immediately. Otherwise
             // wait until its generation stays unchanged for one debounce.
-            while !state.closing {
+            while !state.closing && state.transfer_memo.is_none() {
                 let generation = state
                     .pending
                     .as_ref()
@@ -1488,11 +1516,15 @@ fn run_save_loop(
                     break;
                 }
             }
-            state.pending.take().expect("pending before debounce")
+            (
+                state.pending.take().expect("pending before debounce"),
+                state.transfer_memo,
+            )
         };
         let generation = next.generation;
-        let result = save(&confirmed, &next);
+        let result = save(&confirmed, &next, transfer);
         let mut state = mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.transfer_memo = None;
         match result {
             Ok(outcome) => {
                 confirmed = next;
@@ -1526,7 +1558,7 @@ mod actor_tests {
     }
 
     fn scripted_actor(
-        save: impl FnMut(&PadDocument, &PadDocument) -> Result<WriteOutcome, ProtectionError>
+        mut save: impl FnMut(&PadDocument, &PadDocument) -> Result<WriteOutcome, ProtectionError>
             + Send
             + 'static,
     ) -> ProtectedSaveActor {
@@ -1535,7 +1567,9 @@ mod actor_tests {
         let worker_mailbox = Arc::clone(&mailbox);
         let (done_tx, done) = mpsc::channel();
         let join = thread::spawn(move || {
-            run_save_loop(worker_mailbox, confirmed, save);
+            run_save_loop(worker_mailbox, confirmed, |before, after, _| {
+                save(before, after)
+            });
             let _ = done_tx.send(());
         });
         ProtectedSaveActor {
@@ -1933,6 +1967,8 @@ mod process_tests {
         let mut actor = ProtectedSaveActor::spawn_v4(store.clone(), migrated.clone()).unwrap();
         let mut changed = migrated.clone();
         changed.generation += 1;
+        // The DPAPI-only actor cannot authorize stripping a memo envelope.
+        assert!(actor.submit_memo_transfer(changed.clone(), 1).is_err());
         changed
             .find_mut(1)
             .unwrap()
@@ -1977,7 +2013,9 @@ mod process_tests {
             .memos
             .push(PadMemo::new(1, "protected", "body after save", 1));
         assert_eq!(
-            reopened.save(&store, &loaded.document, &edited).unwrap(),
+            reopened
+                .save(&store, None, &loaded.document, &edited)
+                .unwrap(),
             WriteOutcome::Replaced
         );
         reopened.lock();
@@ -2062,7 +2100,9 @@ mod process_tests {
         next.generation += 1;
         next.memos
             .push(PadMemo::new(2, "second", "after recovery", 2));
-        recovered.save(&store, &loaded.document, &next).unwrap();
+        recovered
+            .save(&store, None, &loaded.document, &next)
+            .unwrap();
         recovered.lock();
 
         let mut reopened = engine(&image);
@@ -2185,7 +2225,9 @@ mod process_tests {
         let mut next = opened.document.clone();
         next.generation += 1;
         next.memos.push(PadMemo::new(2, "after", "change", 2));
-        reopened.save(&store, &opened.document, &next).unwrap();
+        reopened
+            .save(&store, None, &opened.document, &next)
+            .unwrap();
         reopened.lock();
         let mut final_open = engine(&image);
         assert_eq!(
@@ -2279,7 +2321,9 @@ mod process_tests {
             .unwrap()
             .edit("plain edited", "new body", 3)
             .unwrap();
-        reopened.save(&store, &loaded.document, &next).unwrap();
+        reopened
+            .save(&store, None, &loaded.document, &next)
+            .unwrap();
         reopened.lock();
         let mut recovery = engine(&image);
         assert_eq!(
@@ -2380,7 +2424,7 @@ mod process_tests {
             .protect_with_envelope(envelope.to_vec())
             .unwrap();
         assert_eq!(
-            outer.save(&store, &loaded.document, &next).unwrap(),
+            outer.save(&store, None, &loaded.document, &next).unwrap(),
             WriteOutcome::Replaced
         );
         outer.lock();

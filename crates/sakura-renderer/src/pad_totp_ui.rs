@@ -140,34 +140,6 @@ pub fn prompt_setup(parent: HWND, manual_secret: &str) -> Option<Zeroizing<Strin
     .0
 }
 
-/// Give each protected memo a distinct authenticator account label. The ID
-/// is stable and discloses no locked title or body content.
-pub fn prompt_memo_setup(
-    parent: HWND,
-    manual_secret: &str,
-    memo_id: u64,
-) -> Option<Zeroizing<String>> {
-    if memo_id == 0 || !valid_manual_secret(manual_secret) {
-        return None;
-    }
-    let uri = memo_otpauth_uri(manual_secret, memo_id);
-    let label = format!("メモ {memo_id:016x}");
-    show(
-        parent,
-        DialogKind::Setup,
-        Some(manual_secret),
-        Some(&uri),
-        &label,
-    )
-    .0
-}
-
-fn memo_otpauth_uri(secret: &str, memo_id: u64) -> Zeroizing<String> {
-    Zeroizing::new(format!(
-        "otpauth://totp/Sakura%20Pad%20Memo%20{memo_id:016x}?secret={secret}&issuer=Sakura%20Input&algorithm=SHA1&digits=6&period=30"
-    ))
-}
-
 fn otpauth_uri(secret: &str) -> Zeroizing<String> {
     Zeroizing::new(format!(
         "otpauth://totp/Sakura%20Pad?secret={secret}&issuer=Sakura%20Input&algorithm=SHA1&digits=6&period=30"
@@ -957,24 +929,6 @@ mod tests {
         .unwrap();
         assert_eq!(doubled.pixel_geometry().0, cell * 2);
         assert!(qr_image(&"x".repeat(MAX_OTPAUTH_URI_BYTES + 1), rect).is_none());
-    }
-
-    #[test]
-    fn memo_otpauth_labels_are_distinct_without_locked_content() {
-        let first = memo_otpauth_uri("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", 1);
-        let second = memo_otpauth_uri("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", 2);
-        assert_ne!(first, second);
-        assert!(first.contains("Sakura%20Pad%20Memo%200000000000000001"));
-        assert!(first.len() <= MAX_OTPAUTH_URI_BYTES);
-        let last = memo_otpauth_uri("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", u64::MAX);
-        let rect = RECT {
-            left: 0,
-            top: 0,
-            right: 240,
-            bottom: 240,
-        };
-        assert!(qr_image(&first, rect).is_some());
-        assert!(qr_image(&last, rect).is_some());
     }
 
     #[test]

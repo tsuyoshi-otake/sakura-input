@@ -151,16 +151,13 @@ impl CandidateAccessibility {
 
     pub fn update(&self, candidates: &CandidateList, detail: Option<&CandidateDetail>) {
         let name = announcement(candidates, detail);
-        match self.state.lock() {
-            Ok(mut state) => {
-                state.name = name;
-                state.offscreen = false;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.offscreen && state.name == name {
+                return;
             }
-            Err(poisoned) => {
-                let mut state = poisoned.into_inner();
-                state.name = name;
-                state.offscreen = false;
-            }
+            state.name = name;
+            state.offscreen = false;
         }
         // SAFETY: this retained provider is live and the event contains no
         // borrowed payload. No listener is also a successful no-op.
@@ -196,11 +193,19 @@ fn announcement(candidates: &CandidateList, detail: Option<&CandidateDetail>) ->
     let page = candidates.current_page().saturating_add(1);
     let pages = candidates.page_count();
     let selected = usize::from(candidates.selected).saturating_add(1);
+    let preview = candidates.is_suggestion_preview();
     let mut result = format!(
-        "Sakura Input candidates, {} candidates, page {page} of {pages}, selected {selected} of {}.",
-        candidate_kind_name(candidates.kind),
-        candidates.items.len()
+        "Sakura Input candidates, {} candidates, page {page} of {pages}, ",
+        candidate_kind_name(candidates.kind)
     );
+    if preview {
+        result.push_str("preview, no selection.");
+    } else {
+        result.push_str(&format!(
+            "selected {selected} of {}.",
+            candidates.items.len()
+        ));
+    }
     for global_index in visible {
         let candidate = &candidates.items[global_index];
         result.push(' ');
@@ -208,7 +213,7 @@ fn announcement(candidates: &CandidateList, detail: Option<&CandidateDetail>) ->
         result.push_str(&(global_index + 1).to_string());
         result.push_str(" of ");
         result.push_str(&candidates.items.len().to_string());
-        if global_index == usize::from(candidates.selected) {
+        if !preview && global_index == usize::from(candidates.selected) {
             result.push_str(" (selected)");
         }
         result.push_str(": ");
@@ -223,7 +228,11 @@ fn announcement(candidates: &CandidateList, detail: Option<&CandidateDetail>) ->
         result.push('.');
     }
     if let Some(detail) = detail {
-        result.push_str(" Detail for selected candidate: ");
+        result.push_str(if preview {
+            " Detail for preview: "
+        } else {
+            " Detail for selected candidate: "
+        });
         let surface = candidates
             .items
             .get(usize::from(candidates.selected))
@@ -388,10 +397,20 @@ mod tests {
                                 let expected_pages = item_count.div_ceil(page_size);
                                 assert!(name.starts_with("Sakura Input candidates,"));
                                 assert!(name.contains(&format!(
-                                    "{} candidates, page {expected_page} of {expected_pages}, selected {} of {item_count}",
+                                    "{} candidates, page {expected_page} of {expected_pages}, ",
                                     candidate_kind_name(kind),
-                                    selected + 1,
                                 )));
+                                let preview = kind == CandidateKind::Suggestion
+                                    && presentation == CandidatePresentation::Compact;
+                                if preview {
+                                    assert!(name.contains("preview, no selection."));
+                                    assert!(!name.contains("(selected)"));
+                                } else {
+                                    assert!(name.contains(&format!(
+                                        "selected {} of {item_count}",
+                                        selected + 1
+                                    )));
+                                }
 
                                 let visible = candidates.visible_range();
                                 for index in 0..item_count {
@@ -407,7 +426,7 @@ mod tests {
                                     "Candidate {} of {item_count} (selected): surface[{selected}]",
                                     selected + 1
                                 );
-                                assert!(name.contains(&selected_row));
+                                assert_eq!(name.contains(&selected_row), !preview);
                                 if annotations_present {
                                     for index in visible {
                                         assert!(name.contains(&format!(

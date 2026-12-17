@@ -17,12 +17,75 @@
 //! fails closed instead of turning candidate rendering into an unbounded
 //! search.
 
-use sakura_proto::{FixedStr, Overflow, MAX_CANDIDATES, MAX_PREEDIT_BYTES};
+use sakura_proto::{FixedStr, Overflow, CANDIDATE_PAGE_SIZE, MAX_CANDIDATES, MAX_PREEDIT_BYTES};
 
 /// One more than the largest representable raw/visible index.  `u16::MAX` is
 /// reserved as the invalid mapping marker; the wire list itself is bounded by
 /// `MAX_CANDIDATES`.
 const INVALID_INDEX: u16 = u16::MAX;
+
+/// Pin a few exact prediction matches from later pages to the opening
+/// conversion page. Only the display permutation survives Space. No prediction
+/// text, worker cache or new dictionary entry is needed for a later commit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PredictionOrder {
+    moves: [(u16, u16); 3],
+}
+
+impl PredictionOrder {
+    /// Keep the first three ordinary choices, the initial selection and all
+    /// already visible prediction matches in place. Insert deep matches in
+    /// prediction order, retaining the relative order of every other row.
+    pub(crate) fn for_page(selected: usize, matches: impl Iterator<Item = usize>) -> Self {
+        let mut order = Self::default();
+        let mut target = 3.max(selected + 1);
+        let mut count = 0;
+        for row in matches {
+            if row < CANDIDATE_PAGE_SIZE {
+                target = target.max(row + 1);
+            } else if count < order.moves.len()
+                && !order.moves[..count]
+                    .iter()
+                    .any(|&(from, _)| usize::from(from) == row)
+            {
+                order.moves[count].0 = row as u16;
+                count += 1;
+            }
+        }
+        for i in 0..count {
+            if target >= CANDIDATE_PAGE_SIZE {
+                order.moves[i..].fill((0, 0));
+                break;
+            }
+            // An earlier insertion shifted this source one slot right if
+            // it came from farther down the list.
+            let source = order.moves[i].0;
+            let shift = order.moves[..i]
+                .iter()
+                .filter(|&&(from, _)| from > source)
+                .count();
+            order.moves[i] = (source + shift as u16, target as u16);
+            target += 1;
+        }
+        order
+    }
+
+    pub(crate) fn apply(self, projection: &mut CandidateProjection) {
+        for (from, to) in self.moves {
+            if from == 0 || usize::from(from) >= projection.visible_count {
+                break;
+            }
+            projection.visible_to_raw[usize::from(to)..=usize::from(from)].rotate_right(1);
+            for index in &mut projection.raw_to_visible[..projection.raw_count] {
+                if *index == from {
+                    *index = to;
+                } else if (to..from).contains(index) {
+                    *index += 1;
+                }
+            }
+        }
+    }
+}
 
 /// Keep the load factor at or below 50%.  The table is deliberately fixed and
 /// twice as large as the wire ceiling; indexing uses remainder rather than a
@@ -300,6 +363,41 @@ mod tests {
             normalizer.normalize_into(values[index], Mode::Hiragana, output)
         })
         .expect("fixture projection")
+    }
+
+    #[test]
+    fn prediction_order_preserves_defaults_duplicates_and_the_unpromoted_tail() {
+        let original = normalized_projection(&[
+            "あ", "い", "う", "え", "お", "か", "き", "く", "け", "こ", "さ", "し", "す", "せ",
+            "そ", "さ",
+        ]);
+        for selected in 0..original.visible_count() {
+            for a in 9..15 {
+                for b in 9..15 {
+                    for c in 9..15 {
+                        let mut actual = original.clone();
+                        let order = PredictionOrder::for_page(selected, [a, 4, b, c].into_iter());
+                        order.apply(&mut actual);
+                        let mut expected: Vec<_> = original.visible_indices().collect();
+                        let mut target = (selected + 1).max(5);
+                        for source in [a, b, c] {
+                            let old = expected.iter().position(|v| *v == source).unwrap();
+                            if target < CANDIDATE_PAGE_SIZE && old >= CANDIDATE_PAGE_SIZE {
+                                expected.remove(old);
+                                expected.insert(target, source);
+                                target += 1;
+                            }
+                        }
+                        assert_eq!(actual.raw_index(selected), Some(selected));
+                        for (index, &raw) in expected.iter().enumerate() {
+                            assert_eq!(actual.raw_index(index), Some(raw));
+                            assert_eq!(actual.visible_index(raw), Some(index));
+                        }
+                        assert_eq!(actual.visible_index(15), actual.visible_index(10));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

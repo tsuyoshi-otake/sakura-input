@@ -27,6 +27,7 @@ use windows::Win32::Graphics::Gdi::{
     DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
     FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, SYS_COLOR_INDEX,
 };
+use windows::Win32::Graphics::Gdi::{CreatePen, RoundRect, PS_SOLID};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -232,6 +233,86 @@ pub(crate) fn system_color(role: SYS_COLOR_INDEX) -> COLORREF {
 /// one-pixel rule does not vanish at 150%.
 pub(crate) fn scaled(value: i32, dpi: u32) -> i32 {
     value.saturating_mul(dpi as i32).saturating_add(48) / 96
+}
+
+fn draw_frame(dc: HDC, rect: RECT, color: COLORREF, thickness: i32) {
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    for edge in [
+        RECT {
+            bottom: rect.top.saturating_add(thickness),
+            ..rect
+        },
+        RECT {
+            top: rect.bottom.saturating_sub(thickness),
+            ..rect
+        },
+        RECT {
+            right: rect.left.saturating_add(thickness),
+            ..rect
+        },
+        RECT {
+            left: rect.right.saturating_sub(thickness),
+            ..rect
+        },
+    ] {
+        fill_color(dc, &edge, color);
+    }
+}
+
+/// A filled rounded rectangle, outlined when `frame` says so.
+///
+/// `RoundRect` outlines with whatever pen the DC holds, so a box with no
+/// outline still needs one and uses its own fill color for it.
+pub(crate) fn rounded_box(
+    dc: HDC,
+    rect: RECT,
+    fill: COLORREF,
+    frame: Option<COLORREF>,
+    thickness: i32,
+    radius: i32,
+) {
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    // SAFETY: both objects are created here, selected here, and restored and
+    // deleted on every path, so the DC leaves with the objects it arrived
+    // with.
+    unsafe {
+        let pen = CreatePen(PS_SOLID, thickness, frame.unwrap_or(fill));
+        let brush = CreateSolidBrush(fill);
+        if pen.is_invalid() || brush.is_invalid() {
+            if !pen.is_invalid() {
+                let _ = DeleteObject(pen.into());
+            }
+            if !brush.is_invalid() {
+                let _ = DeleteObject(brush.into());
+            }
+            // Square corners are the wrong shape. An unpainted control is not
+            // a shape at all, so the pad falls back to the square one.
+            fill_color(dc, &rect, fill);
+            if let Some(frame) = frame {
+                draw_frame(dc, rect, frame, thickness);
+            }
+            return;
+        }
+        let previous_pen = SelectObject(dc, pen.into());
+        let previous_brush = SelectObject(dc, brush.into());
+        let _ = RoundRect(
+            dc,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            radius * 2,
+            radius * 2,
+        );
+        SelectObject(dc, previous_brush);
+        SelectObject(dc, previous_pen);
+        let _ = DeleteObject(brush.into());
+        let _ = DeleteObject(pen.into());
+    }
 }
 
 pub(crate) fn fill_color(dc: HDC, rect: &RECT, color: COLORREF) {
