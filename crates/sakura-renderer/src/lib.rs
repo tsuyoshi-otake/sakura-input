@@ -28,6 +28,7 @@ mod glyph;
 mod indicator;
 mod memo_protection;
 mod pad;
+mod pad_auth_ui;
 mod pad_caption;
 mod pad_clipboard;
 mod pad_crypto_client;

@@ -181,6 +181,72 @@ fn item(text: &str, annotation: &str) -> Candidate {
     }
 }
 
+#[test]
+fn prediction_focus_and_conversion_have_distinct_labels_and_stable_rows() {
+    let items = (0..9).map(|_| item("候補", "")).collect();
+    let mut page = candidates(items, 0, CandidateKind::Suggestion);
+    page.presentation = CandidatePresentation::Compact;
+    let preview = layout(&page, 96);
+    assert_eq!(footer_label(&page), "予測・未選択");
+    assert!(!highlighted(&page, 0));
+    assert_eq!(page.visible_range(), 0..9);
+    page.presentation = CandidatePresentation::Expanded;
+    assert_eq!(footer_label(&page), "予測・選択中");
+    assert!(highlighted(&page, 0));
+    assert!(!highlighted(&page, 1));
+    assert_eq!(layout(&page, 96), preview);
+    page.kind = CandidateKind::Conversion;
+    assert_eq!(footer_label(&page), "変換中");
+    assert!(highlighted(&page, 0));
+    assert_eq!(layout(&page, 96), preview);
+}
+
+#[test]
+fn shorter_pages_keep_their_side_and_width_without_blank_click_targets() {
+    for scale in [96, 120, 144, 192] {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1600,
+            bottom: 1200,
+        };
+        let anchor = ScreenRect {
+            left: 500,
+            right: 540,
+            top: 1010,
+            bottom: 1034,
+        };
+        let mut page = candidates(
+            vec![item(&"長い候補".repeat(6), ""); 9],
+            0,
+            CandidateKind::Suggestion,
+        );
+        page.presentation = CandidatePresentation::Compact;
+        let full = layout(&page, scale);
+        let first = popup_placement(anchor, None, full, None, work);
+        assert!(first.window.bottom < anchor.top);
+        page.kind = CandidateKind::Conversion;
+        page.presentation = CandidatePresentation::Expanded;
+        page.items = vec![item("短", "")];
+        let short = layout(&page, scale);
+        let stable = stable_layout(short, Some(full), work.right);
+        let last = popup_placement(anchor, None, stable, None, work);
+        assert_eq!(last.window.bottom, first.window.bottom);
+        assert_eq!(last.window.right, first.window.right);
+        assert_eq!(last.window.bottom - last.window.top, short.height);
+        assert_eq!(candidate_row_targets(&page, last.layout, stable).len(), 1);
+        assert!(stable.width > short.width);
+        assert_eq!(stable_layout(short, None, work.right), short);
+        let moved = ScreenRect {
+            top: 10,
+            bottom: 34,
+            ..anchor
+        };
+        let next = popup_placement(moved, None, stable, None, work);
+        assert!(next.window.top > moved.bottom);
+    }
+}
+
 fn deletable_history_item(text: &str) -> Candidate {
     Candidate {
         text: text.to_owned(),

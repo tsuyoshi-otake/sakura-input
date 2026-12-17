@@ -60,7 +60,7 @@ use sakura_proto::{
 };
 
 use crate::ai_text::{AiTextService, Poll as AiPoll, StartError as AiStartError};
-use crate::candidate_projection::{CandidateProjection, ProjectionError};
+use crate::candidate_projection::{CandidateProjection, PredictionOrder, ProjectionError};
 use crate::composition_fence::CompositionFence;
 use crate::correction::{Correction, RetypeRejections};
 use crate::dictionary::{ConversionService, ConvertFailure};
@@ -69,7 +69,9 @@ use crate::learning::{
     ForgetPredictionOutcome, LearningPreference, LearningService, StagedCorrection,
 };
 use crate::long_conversion::LongConversionService;
-use crate::prediction::{PredictionResult, PredictionService, PredictionSource};
+use crate::prediction::{
+    PredictionCandidate, PredictionResult, PredictionService, PredictionSource,
+};
 use crate::session::{
     scope_is_sensitive, text_hash, RawProvenanceState, RetainedSegment, Session,
     SessionCrossCommitBridge, SessionTable,
@@ -3277,8 +3279,8 @@ fn apply_key(
     // every digit away from the composition: typing `22` selected the second
     // suggestion offered for `２` instead of producing `２２`, and there was no
     // way to type a digit at all while suggestions happened to be on screen.
-    // Tab or ↓ focuses the list and restores the shortcuts, and the conversion
-    // candidate window reached with Space keeps them throughout.
+    // Tab or ↓ focuses the list. Space opens a new conversion whose shortcuts
+    // stay inactive until explicit navigation, even if the page stays visible.
     //
     // History deletion is different: it is a chord no composition can produce,
     // and leaving it unclaimed would forward Ctrl+Delete to the application
@@ -4251,7 +4253,7 @@ fn apply_action(
     if let Some(offset) = action.candidate_offset() {
         return if session.converting {
             if !session.conversion_focused() && key.ch.is_some_and(|ch| ch.is_ascii_digit()) {
-                // A compact list or a transform with no rows cannot own
+                // An unfocused list or a transform with no rows cannot own
                 // the keyboard. Keep the first 1-9 keystroke as
                 // literal input: accept the current conversion and feed the
                 // same digit into the next composition, exactly like an
@@ -4450,6 +4452,17 @@ fn apply_action(
                 if let Some(learning) = services.learning {
                     learning.confirm_all_staged();
                 }
+                let previous_page = if session.suggestions_visible
+                    && prediction_is_eligible(session, services)
+                    && session.scope_classified()
+                    && session.scope() == InputScope::Normal
+                {
+                    prediction_cache
+                        .candidates(session_id, session.prediction_generation)
+                        .unwrap_or_default()
+                } else {
+                    &[]
+                };
                 session.hide_suggestions();
                 begin_conversion(
                     session_id,
@@ -4461,6 +4474,7 @@ fn apply_action(
                     services.long_conversion_owner,
                     scratch,
                     0,
+                    previous_page,
                     ConversionTrigger {
                         is_space: key.code == KeyCode::Space,
                     },
@@ -4483,6 +4497,7 @@ fn apply_action(
                     services.long_conversion_owner,
                     scratch,
                     -1,
+                    &[],
                     ConversionTrigger {
                         is_space: key.code == KeyCode::Space,
                     },
@@ -5082,12 +5097,42 @@ impl<'a> SegmentRow<'a> {
     }
 }
 
+/// Match only exact readings and direct spellings in the conversion itself.
+/// A completion, repair or rejected surface must not become a shortcut.
+fn matching_predictions(
+    page: &[PredictionCandidate],
+    reading: &str,
+    direct: &[ConversionCandidate],
+    rejected: Option<RetypeRejections<'_>>,
+    projection: &CandidateProjection,
+    selected: usize,
+) -> PredictionOrder {
+    if !projection.is_complete() || projection.raw_index(CANDIDATE_PAGE_SIZE).is_none() {
+        return PredictionOrder::default();
+    }
+    let matches = page.iter().filter_map(|prediction| {
+        let surface = prediction.surface();
+        if prediction.reading() != reading
+            || surface == reading
+            || rejected.is_some_and(|r| r.contains(surface))
+        {
+            return None;
+        }
+        let raw = direct
+            .iter()
+            .position(|candidate| candidate.text() == surface)?;
+        projection.visible_index(raw)
+    });
+    PredictionOrder::for_page(selected, matches)
+}
+
 /// A virtual first row keeps the selected path reachable even when the
 /// local search fills its budget. The same bounded projection handles
 /// normalization, deduplication, numbering, rendering and commit.
 struct SegmentRows<'a> {
     local: &'a [ConversionCandidate],
     retained: Option<(&'a str, RetainedSegment)>,
+    order: PredictionOrder,
 }
 
 impl<'a> SegmentRows<'a> {
@@ -5095,6 +5140,7 @@ impl<'a> SegmentRows<'a> {
         Self {
             local,
             retained: session.retained_segment(index),
+            order: session.prediction_order,
         }
     }
 
@@ -5121,7 +5167,7 @@ impl<'a> SegmentRows<'a> {
             (len, Some(_)) => len + 1,
             (len, None) => len,
         };
-        CandidateProjection::build_prefix(count, |index, surface| {
+        let mut projection = CandidateProjection::build_prefix(count, |index, surface| {
             append_candidate_surface(
                 self.at(index),
                 raw_input,
@@ -5131,7 +5177,11 @@ impl<'a> SegmentRows<'a> {
                 mode,
                 surface,
             )
-        })
+        })?;
+        if transform == SegmentTransform::None {
+            self.order.apply(&mut projection);
+        }
+        Ok(projection)
     }
 }
 
@@ -5183,6 +5233,7 @@ fn project_conversion_candidates(
     SegmentRows {
         local: candidates,
         retained: None,
+        order: PredictionOrder::default(),
     }
     .project(raw_input, transform, cycle, normalizer, mode)
 }
@@ -5650,6 +5701,7 @@ fn begin_conversion(
     long_conversion_owner: u64,
     scratch: &mut FixedStr<MAX_PREEDIT_BYTES>,
     initial_selection: i16,
+    previous_page: &[PredictionCandidate],
     trigger: ConversionTrigger,
     out: &mut OutputBuf,
 ) -> Result<(), Overflow> {
@@ -5727,6 +5779,7 @@ fn begin_conversion(
     let mut selected_surface = FixedStr::<MAX_PREEDIT_BYTES>::new();
     let cached = session.cached_surface_fingerprint(session.preedit.as_str());
     let mut chosen_selection = initial_selection;
+    let mut prediction_order = PredictionOrder::default();
     let mut invalid_mapping = false;
     // Set when R1 (#481) chose the selection: `scratch` then holds the
     // selected surface exactly as the commit path spells it (#487).
@@ -5882,6 +5935,19 @@ fn begin_conversion(
                         let Some(raw_selected) = projection.raw_index(visible_selected) else {
                             return false;
                         };
+                        if !previous_page.is_empty()
+                            && raw_repair_plans.is_empty()
+                            && !preserve_exact_initial
+                        {
+                            prediction_order = matching_predictions(
+                                previous_page,
+                                session.preedit.as_str(),
+                                &candidates[..direct_limit],
+                                rejected,
+                                &projection,
+                                visible_selected,
+                            );
+                        }
                         (visible_selected, raw_selected)
                     }
                     Err(ProjectionError::SurfaceOverflow) => {
@@ -5992,6 +6058,9 @@ fn begin_conversion(
         Some(selections)
     };
     if let Some(selections) = selections {
+        if !previous_page.is_empty() {
+            session.continue_prediction_page(prediction_order);
+        }
         for (index, selection) in selections.into_iter().enumerate().take(segments.len()) {
             session.set_segment_selection(index, selection);
         }
@@ -6196,6 +6265,7 @@ fn build_reconversion(
         0,
         scratch,
         0,
+        &[],
         ConversionTrigger::default(),
         out,
     )
@@ -6857,10 +6927,14 @@ fn render_suggestions(
         session.hide_suggestions();
         return Ok(());
     };
-    out.begin_suggestions(
-        u16::try_from(selected).map_err(|_| Overflow)?,
-        CANDIDATE_PAGE_SIZE as u16,
-    )?;
+    if session.suggestion_focused {
+        out.begin_suggestions(
+            u16::try_from(selected).map_err(|_| Overflow)?,
+            CANDIDATE_PAGE_SIZE as u16,
+        )?;
+    } else {
+        out.begin_suggestion_preview(CANDIDATE_PAGE_SIZE as u16)?;
+    }
     for (index, candidate) in candidates.iter().enumerate() {
         scratch.clear();
         normalizer.normalize_into(candidate.surface(), session.mode, scratch)?;
@@ -6889,7 +6963,10 @@ fn render_suggestions(
             break;
         }
     }
-    if let (Some(service), Some(entry_index)) = (
+    // Avoid opening and closing the definition pane as each new prefix
+    // changes the passive preview. Only an explicit pick has a detail.
+    if let (true, Some(service), Some(entry_index)) = (
+        session.suggestion_focused,
         conversion,
         candidates
             .get(selected)

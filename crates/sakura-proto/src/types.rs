@@ -235,7 +235,8 @@ impl CandidateDetail {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum CandidatePresentation {
-    /// Show only the currently selected conversion candidate.
+    /// Show a single conversion row, or a passive suggestion page. In a
+    /// passive page `selected` is the preview index, not keyboard focus.
     #[default]
     Compact = 0,
     /// Show the bounded current candidate page.
@@ -302,6 +303,13 @@ pub struct CandidateList {
 }
 
 impl CandidateList {
+    /// An automatic prediction page has no keyboard selection until the
+    /// user navigates. Keep all its rows available to pointer and UIA users.
+    pub fn is_suggestion_preview(&self) -> bool {
+        self.kind == CandidateKind::Suggestion
+            && self.presentation == CandidatePresentation::Compact
+    }
+
     /// Number of bounded pages represented by this list.
     pub fn page_count(&self) -> usize {
         let page_size = usize::from(self.page_size);

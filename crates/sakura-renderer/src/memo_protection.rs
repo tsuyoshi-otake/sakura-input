@@ -17,9 +17,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use sakura_pad_session_proto::{
-    encode_v3_auth_payload, parse_created_recovery, Operation, Request, SecretBytes, Status,
-};
+#[cfg(test)]
+use sakura_pad_session_proto::parse_created_recovery;
+use sakura_pad_session_proto::{encode_v3_auth_payload, Operation, Request, SecretBytes, Status};
 use zeroize::Zeroizing;
 
 use crate::pad_crypto_client::{ClientError, PadCryptoCancellation, PadCryptoClient};
@@ -178,6 +178,7 @@ impl MemoProtectionSession {
     /// The returned key is the canonical one-time display value. The caller
     /// shows it once and asks the user to save it outside Pad before publishing
     /// the envelope; Pad must not persist the unwrapped key.
+    #[cfg(test)]
     pub fn create_with_recovery(
         &mut self,
         password: SecretBytes,
@@ -216,6 +217,7 @@ impl MemoProtectionSession {
     /// `prf` is obtained from a fresh, user-verified WebAuthn assertion. The
     /// caller must persist the returned envelope only after the one-time
     /// recovery key is shown and confirmed; the PRF is never persisted.
+    #[cfg(test)]
     pub fn create_with_prf(
         &mut self,
         credential_id: &[u8],
@@ -232,6 +234,7 @@ impl MemoProtectionSession {
     }
 
     /// Create a v3 memo requiring both its password and this credential's PRF.
+    #[cfg(test)]
     pub fn create_with_password_and_prf(
         &mut self,
         password: SecretBytes,
@@ -248,6 +251,7 @@ impl MemoProtectionSession {
         )
     }
 
+    #[cfg(test)]
     fn create_v3(
         &mut self,
         operation: Operation,
@@ -404,6 +408,7 @@ impl MemoProtectionSession {
 
     /// Open a candidate envelope under this active session, useful for
     /// authenticating a staged storage copy before publication.
+    #[cfg(test)]
     pub fn verify(&mut self, envelope: SecretBytes) -> Result<SecretBytes, MemoError> {
         self.in_session_request(Operation::Verify, envelope)
     }

@@ -125,6 +125,7 @@ pub struct DerivedHardware {
 /// Registration is a persistent authenticator side effect. Call only after
 /// explicit user consent, on a background thread. A failed assertion leaves
 /// the caller with no derived key and must not publish a protected envelope.
+#[cfg(test)]
 pub fn register_and_derive(
     parent: HWND,
     document_id: [u8; 16],

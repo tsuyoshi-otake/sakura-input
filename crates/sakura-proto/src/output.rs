@@ -433,7 +433,18 @@ impl OutputBuf {
         self.begin_candidate_list(CandidateKind::Conversion, presentation, selected, page_size)
     }
 
-    /// Starts an inline prediction list. It shares the fixed candidate buffers
+    /// Starts an automatic prediction page before a navigation key gives it
+    /// focus. Changing focus must be observable even if row zero stays first.
+    pub fn begin_suggestion_preview(&mut self, page_size: u16) -> Result<(), Overflow> {
+        self.begin_candidate_list(
+            CandidateKind::Suggestion,
+            CandidatePresentation::Compact,
+            0,
+            page_size,
+        )
+    }
+
+    /// Starts a focused prediction list. It shares the fixed candidate buffers
     /// with conversion because the two UI states are mutually exclusive.
     pub fn begin_suggestions(&mut self, selected: u16, page_size: u16) -> Result<(), Overflow> {
         self.begin_candidate_list(

@@ -86,6 +86,9 @@ const TOTP_SECRET_ID: i32 = 304;
 #[allow(dead_code)] // The UI fixture only needs HOTP from the renderer's local TOTP primitive.
 #[path = "../src/pad_totp.rs"]
 mod pad_totp;
+#[allow(dead_code)] // Seed the existing local second factor without enrollment UI.
+#[path = "../src/pad_totp_store.rs"]
+mod pad_totp_store;
 /// `WM_PAD_TRIGGER` in `main.rs`. The gesture that normally sends it is a
 /// Ctrl double tap, which a test cannot deliver without typing into whatever
 /// the user has in front.
@@ -234,6 +237,7 @@ const ENROLL_SUBMIT_ID: i32 = 128;
 const ENROLL_CANCEL_ID: i32 = 129;
 const ENROLL_STATUS_ID: i32 = 130;
 const MEMO_PROTECT_ID: i32 = 131;
+const PAD_PROTECTION_MENU_ID: i32 = 135;
 const ENROLL_INPUT_LABEL_ID: i32 = 132;
 
 // The renderer is a binary crate. Include its storage contract to construct
@@ -289,10 +293,13 @@ fn migrated_protected_pad_starts_and_reopens_without_legacy_text() {
         let unlock = control(pad, LOCK_UNLOCK_ID);
         let status = control(pad, LOCK_STATUS_ID);
         let label = control(pad, LOCK_PASSWORD_LABEL_ID);
-        assert_eq!(text_of(headline), "Sakura Pad はロックされています");
-        assert_eq!(text_of(status), "パスワードを入力して解除してください");
-        assert_eq!(text_of(label), "パスワードで解除 · 復旧キーに切替");
+        assert_eq!(text_of(headline), "Sakura Pad のロック解除");
+        assert_eq!(text_of(status), "パスワードを入力してください");
+        assert_eq!(text_of(label), "復旧キーを使う");
         assert_eq!(text_of(unlock), "解除");
+        if pass == 0 {
+            capture(pad, "pad-locked");
+        }
         assert!(
             // SAFETY: unlock is a live child of the test-owned Pad HWND.
             unsafe { IsWindowEnabled(unlock) }.as_bool()
@@ -432,7 +439,7 @@ fn session_lock_removes_unlocked_protected_memo_hwnds() {
     }
     assert_eq!(
         text_of(control(pad, LOCK_HEADLINE_ID)),
-        "Sakura Pad はロックされています"
+        "Sakura Pad のロック解除"
     );
     // SAFETY: host is the live renderer host HWND and this trigger message
     // has no pointer payload.
@@ -671,17 +678,6 @@ fn one_locked_memo_hides_its_title_from_native_controls_and_search() {
         "unlocked body must be observable through UI Automation"
     );
     click(pad, MEMO_PROTECT_ID);
-    let choice = wait_for_owned_dialog(pad);
-    // SAFETY: IDYES chooses the test-owned dialog's explicit memo lock action.
-    unsafe {
-        PostMessageW(
-            Some(choice),
-            WM_COMMAND,
-            WPARAM(IDYES.0 as usize),
-            LPARAM(0),
-        )
-        .expect("choose memo lock");
-    }
     wait_for_text(
         control(pad, MEMO_PROTECT_ID),
         "relocked memo action",
@@ -695,6 +691,25 @@ fn one_locked_memo_hides_its_title_from_native_controls_and_search() {
     );
     assert_no_child_text_contains(pad, &[SECRET_TITLE, SECRET_BODY]);
     assert_locked_memo_uia(&automation, pad, SECRET_TITLE, SECRET_BODY);
+    // Lock before the edit timer fires on the ordinary row of a mixed Pad.
+    select_memo_named(pad, "public memo");
+    assert!(!visible(control(pad, MEMO_PROTECT_ID)));
+    set_text(pad, BODY_ID, "edit immediately before session lock");
+    // SAFETY: send a session lock only to this isolated test window.
+    unsafe {
+        SendMessageW(
+            pad,
+            WM_WTSSESSION_CHANGE,
+            Some(WPARAM(WTS_SESSION_LOCK as usize)),
+            None,
+        );
+    }
+    let saved = store.load_v4().unwrap().document;
+    assert_eq!(
+        saved.find(2).unwrap().plain_content(),
+        Some(("public memo", "edit immediately before session lock"))
+    );
+    assert_eq!(saved.find(1), protected.find(1));
     engine.stop();
     renderer.wait_for_exit();
 }
@@ -838,33 +853,30 @@ fn v4_draft_survives_forced_exit_and_can_be_deferred_then_restored() {
     wait_for_renderer_window(renderer.pid(), PAD_CLASS, true);
     select_memo_named(pad, DRAFT_TITLE);
     assert_eq!(text_of(control(pad, BODY_ID)), DRAFT_BODY);
+    // load_v4 takes the same exclusive writer lock as publication. Observe
+    // draft cleanup without competing for that lock, then prove the restored
+    // primary is durable without giving the renderer a shutdown save.
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let published = store.load_v4().expect("read restored primary").document;
-        if published.generation > confirmed.generation {
-            assert_eq!(
-                published.find(2).unwrap().plain_content(),
-                Some((DRAFT_TITLE, DRAFT_BODY))
-            );
-            assert_eq!(
-                published.find(1).unwrap().protected_envelope(),
-                confirmed.find(1).unwrap().protected_envelope()
-            );
-            break;
-        }
+    while draft_path.try_exists().expect("check staged draft") {
         assert!(
             Instant::now() < deadline,
             "accepted draft was not published"
         );
         sleep(Duration::from_millis(30));
     }
-    assert!(
-        !draft_path.exists(),
-        "successful publication must clear the staged draft"
-    );
+    renderer.kill_and_confirm_exit();
     drop(heartbeat);
     engine.stop();
-    renderer.wait_for_exit();
+    let published = store.load_v4().expect("read restored primary").document;
+    assert!(published.generation > confirmed.generation);
+    assert_eq!(
+        published.find(2).unwrap().plain_content(),
+        Some((DRAFT_TITLE, DRAFT_BODY))
+    );
+    assert_eq!(
+        published.find(1).unwrap().protected_envelope(),
+        confirmed.find(1).unwrap().protected_envelope()
+    );
 }
 
 /// A whole-Pad draft must not be offered before its v3 envelope authenticates.
@@ -1068,30 +1080,16 @@ fn v3_draft_requires_password_before_choice_and_restores_after_forced_exit() {
 
 #[test]
 #[ignore = "real renderer and Pad session images; requires an interactive Windows desktop"]
-fn memo_recovery_key_confirmation_precedes_v4_cutover_and_unlocks_after_reopen() {
+fn legacy_memo_unlocks_with_password_or_recovery_without_new_settings() {
     const PASSWORD: &str = "memo recovery enrollment 83ab";
     const TITLE: &str = "recoverable memo title 2ea9";
     const BODY: &str = "recoverable memo body 7f31";
     let app_data = IsolatedAppData::new("pad-memo-recovery-confirm");
     let store = pad_storage::PadStore::at(app_data.path().join("SakuraInput").join("pad"));
+    let key = seed_legacy_memo(&store, PASSWORD, TITLE, BODY);
     let mut engine = FixtureEngine::new(initial_state());
     let (mut renderer, pad) = open_test_pad(&engine, &app_data);
     let host = wait_for_renderer_window(renderer.pid(), HOST_CLASS, false);
-    let key = start_recoverable_memo_enrollment(pad, &store, PASSWORD, TITLE, BODY);
-    assert!(
-        !store.has_v4_cutover().unwrap(),
-        "confirmation must precede intent"
-    );
-    confirm_saved_recovery_key(pad, &key);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !store.has_v4_cutover().unwrap_or(false) {
-        assert!(
-            Instant::now() < deadline,
-            "confirmed memo never cut over to v4"
-        );
-        sleep(Duration::from_millis(30));
-    }
-    wait_for_control_absent(pad, ENROLL_PASSWORD_ID);
     let protected = store
         .load_v4()
         .expect("read confirmed v4 document")
@@ -1119,21 +1117,8 @@ fn memo_recovery_key_confirmation_precedes_v4_cutover_and_unlocks_after_reopen()
     wait_for_text(control(pad, TITLE_ID), "password-unlocked memo", |value| {
         value == TITLE
     });
-    // The authenticated memo offers a native lock/settings choice. Exercise
-    // its lock branch before a fresh recovery unlock.
+    // Without whole-Pad protection this can only re-lock the old memo.
     click(pad, MEMO_PROTECT_ID);
-    let choice = wait_for_owned_dialog(pad);
-    // SAFETY: this dialog belongs to the isolated Pad; IDYES selects its
-    // explicit "lock this memo" action without touching other windows.
-    unsafe {
-        PostMessageW(
-            Some(choice),
-            WM_COMMAND,
-            WPARAM(IDYES.0 as usize),
-            LPARAM(0),
-        )
-        .expect("choose memo lock");
-    }
     wait_for_text(control(pad, MEMO_PROTECT_ID), "memo relock", |value| {
         value == "このメモを解除"
     });
@@ -1151,28 +1136,22 @@ fn memo_recovery_key_confirmation_precedes_v4_cutover_and_unlocks_after_reopen()
         value == TITLE
     });
     assert_eq!(text_of(control(pad, BODY_ID)), BODY);
-    click(pad, MEMO_PROTECT_ID);
-    let choice = wait_for_owned_dialog(pad);
-    // SAFETY: IDNO is this test-owned Pad's "memo code settings" choice.
+    assert!(find_owned_dialog(pad).is_none());
+    // A cancelled setup must not leave an editable field on a locked row.
+    click(pad, PAD_PROTECTION_MENU_ID);
+    wait_for_control(pad, ENROLL_PASSWORD_ID);
+    click(pad, ENROLL_CANCEL_ID);
+    wait_for_control_absent(pad, ENROLL_PASSWORD_ID);
+    wait_for_text(control(pad, MEMO_PROTECT_ID), "cancelled setup", |value| {
+        value == "このメモを解除"
+    });
+    assert_no_child_text_contains(pad, &[TITLE, BODY]);
+    // SAFETY: both live edits are owned by the isolated renderer.
     unsafe {
-        PostMessageW(Some(choice), WM_COMMAND, WPARAM(IDNO.0 as usize), LPARAM(0))
-            .expect("choose memo TOTP settings");
+        assert!(!IsWindowEnabled(control(pad, TITLE_ID)).as_bool());
+        assert!(!IsWindowEnabled(control(pad, BODY_ID)).as_bool());
     }
-    let totp_dialog = wait_for_renderer_window(renderer.pid(), TOTP_CLASS, true);
-    assert_eq!(
-        // SAFETY: the dialog is live and the owner query is read-only.
-        unsafe { GetWindow(totp_dialog, GW_OWNER) }.ok(),
-        Some(pad)
-    );
-    let labels = dialog_static_text(totp_dialog);
-    assert!(labels.contains("同じ PC での確認です"));
-    assert!(labels.contains("オンライン 2FA ではありません"));
-    // SAFETY: cancel only this test-owned TOTP dialog before session mask.
-    unsafe {
-        SendMessageW(totp_dialog, WM_CLOSE, None, None);
-    }
-    // SAFETY: mask this test-owned Pad's open memo session before its fixture
-    // engine and renderer are asked to stop.
+    // SAFETY: mask this test-owned Pad before its fixture stops.
     unsafe {
         SendMessageW(
             pad,
@@ -1185,95 +1164,52 @@ fn memo_recovery_key_confirmation_precedes_v4_cutover_and_unlocks_after_reopen()
     renderer.wait_for_exit();
 }
 
-#[test]
-#[ignore = "real renderer and Pad session images; requires an interactive Windows desktop"]
-fn cancelling_memo_recovery_key_display_keeps_legacy_data() {
-    const PASSWORD: &str = "memo recovery cancel 60f2";
-    const TITLE: &str = "cancelled memo title a31d";
-    const BODY: &str = "cancelled memo body 51ee";
-    let app_data = IsolatedAppData::new("pad-memo-recovery-cancel");
-    let store = pad_storage::PadStore::at(app_data.path().join("SakuraInput").join("pad"));
-    let mut engine = FixtureEngine::new(initial_state());
-    let (mut renderer, pad) = open_test_pad(&engine, &app_data);
-    let _key = start_recoverable_memo_enrollment(pad, &store, PASSWORD, TITLE, BODY);
-    assert!(!store.has_v4_cutover().unwrap());
-    click(pad, ENROLL_CANCEL_ID);
-    wait_for_control_absent(pad, ENROLL_PASSWORD_ID);
-    assert!(
-        !store.has_v4_cutover().unwrap(),
-        "cancel must not publish intent"
-    );
-    let legacy = store
-        .load()
-        .expect("cancel leaves original document readable");
-    assert_eq!(
-        legacy.document.find(1).unwrap().plain_content(),
-        Some((TITLE, BODY))
-    );
-    engine.stop();
-    renderer.wait_for_exit();
-}
-
-fn start_recoverable_memo_enrollment(
-    pad: HWND,
+/// Seed the previous version's format using the actual isolated worker.
+/// The renderer no longer offers a path to create this format.
+fn seed_legacy_memo(
     store: &pad_storage::PadStore,
     password: &str,
     title: &str,
     body: &str,
 ) -> Zeroizing<String> {
-    set_text(pad, TITLE_ID, title);
-    set_text(pad, BODY_ID, body);
-    notify(pad, TITLE_ID, EN_CHANGE as u16);
-    notify(pad, BODY_ID, EN_CHANGE as u16);
-    let deadline = Instant::now() + PATIENT;
-    loop {
-        if let Ok(loaded) = store.load() {
-            if loaded
-                .document
-                .find(1)
-                .and_then(pad_storage::PadMemo::plain_content)
-                == Some((title, body))
-            {
-                break;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "plain memo was not durably saved"
-        );
-        sleep(Duration::from_millis(30));
-    }
-    click(pad, MEMO_PROTECT_ID);
-    wait_for_control(pad, ENROLL_PASSWORD_ID);
-    set_text(pad, ENROLL_PASSWORD_ID, password);
-    set_text(pad, ENROLL_CONFIRM_PASSWORD_ID, password);
-    click(pad, ENROLL_SUBMIT_ID);
-    wait_for_text(
-        control(pad, ENROLL_HEADLINE_ID),
-        "recovery-key display",
-        |value| value == "復旧キーを保存してください",
-    );
-    let key = Zeroizing::new(text_of(control(pad, ENROLL_PASSWORD_ID)));
-    assert!(
-        key.starts_with("SPRK1-"),
-        "canonical key must be visible once"
-    );
-    let key_field = control(pad, ENROLL_PASSWORD_ID);
-    assert!(visible(key_field), "recovery key must be visible");
-    assert_eq!(
-        // SAFETY: the field is a live child of this isolated renderer; this
-        // reads only the native edit-control style bits.
-        unsafe { GetWindowLongPtrW(key_field, GWL_STYLE) } as u32 & 0x24,
-        0x04,
-        "the whole key must be selectable in an unmasked multiline field"
-    );
-    assert!(
-        !visible(control(pad, ENROLL_CONFIRM_LABEL_ID))
-            && !visible(control(pad, ENROLL_CONFIRM_PASSWORD_ID)),
-        "the obsolete password confirmation controls must be hidden"
-    );
-    assert_eq!(text_of(control(pad, ENROLL_SUBMIT_ID)), "保存して確認へ");
-    capture(pad, "memo-recovery-key");
+    let image = PathBuf::from(env!("CARGO_BIN_EXE_sakura_renderer"))
+        .with_file_name("sakura_pad_session.exe");
+    let base = pad_storage::PadDocument {
+        generation: 1,
+        memos: vec![pad_storage::PadMemo::new(1, title, body, 1)],
+        ..Default::default()
+    };
+    store.write(&base).unwrap();
+    let mut key = Zeroizing::new(String::new());
+    store
+        .migrate_to_v4(
+            &base,
+            |id, before| {
+                let mut next = before.clone();
+                next.document_id = id;
+                let bytes = request_test_payload(
+                    &image,
+                    id,
+                    1,
+                    password,
+                    pad_storage::MemoPayloadV1::encode(title, body)?,
+                    Operation::CreateRecoverable,
+                );
+                let created = session::parse_created_recovery(&bytes).unwrap();
+                key.push_str(created.recovery_key);
+                next.find_mut(1)
+                    .unwrap()
+                    .protect_with_envelope(created.envelope.to_vec())?;
+                Ok(next)
+            },
+            |_, id, envelope| {
+                assert_eq!(id, 1);
+                assert!(!envelope.is_empty());
+                Ok(())
+            },
+        )
+        .expect("legacy memo fixture");
+    assert!(key.starts_with("SPRK1-"));
     key
 }
 
@@ -1377,10 +1313,19 @@ fn whole_pad_recovery_key_is_confirmed_before_cutover_and_unlocks_after_reopen()
     wait_for_text(
         control(pad, LOCK_METHOD_ID),
         "recovery unlock mode",
-        |value| value == "復旧キーで解除 · パスワードに切替",
+        |value| value == "パスワードを使う",
     );
     set_text(pad, LOCK_PASSWORD_ID, &key);
-    click(pad, LOCK_UNLOCK_ID);
+    // SAFETY: target only this test's edit, never global keyboard input.
+    unsafe {
+        PostMessageW(
+            Some(control(pad, LOCK_PASSWORD_ID)),
+            windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
+            WPARAM(windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0 as usize),
+            LPARAM(1),
+        )
+        .unwrap();
+    }
     wait_for_control(pad, TITLE_ID);
     wait_for_text(control(pad, TITLE_ID), "recovery-unlocked Pad", |value| {
         value == TITLE
@@ -1560,6 +1505,7 @@ fn submit_whole_pad_password_change(pad: HWND, renderer_pid: u32, old: &str, new
     let chooser = wait_for_renderer_window(renderer_pid, PROTECTION_SETTINGS_CLASS, true);
     click(chooser, CHOOSE_PASSWORD_CHANGE_ID);
     let dialog = wait_for_renderer_window(renderer_pid, PASSWORD_CHANGE_CLASS, true);
+    capture(dialog, "pad-password-change");
     set_text(dialog, CURRENT_PASSWORD_ID, old);
     set_text(dialog, NEW_PASSWORD_ID, new);
     set_text(dialog, CONFIRM_NEW_PASSWORD_ID, new);
@@ -1879,72 +1825,27 @@ fn invalid_totp_code(secret: &[u8]) -> String {
 
 #[test]
 #[ignore = "real renderer and Pad session images; requires an interactive Windows desktop"]
-fn memo_totp_setup_gates_password_unlock_until_code() {
+fn legacy_memo_totp_still_gates_password_unlock_until_code() {
     const PASSWORD: &str = "memo TOTP enrollment 51c8";
     const TITLE: &str = "memo TOTP title 8d24";
     const BODY: &str = "memo TOTP body 6b97";
     let app_data = IsolatedAppData::new("pad-memo-totp");
     let store = pad_storage::PadStore::at(app_data.path().join("SakuraInput").join("pad"));
+    let _key = seed_legacy_memo(&store, PASSWORD, TITLE, BODY);
+    let document = store.load_v4().unwrap().document;
+    let totp = pad_totp_store::PadTotpStore::new(
+        store.directory(),
+        document.document_id,
+        pad_totp_store::TotpScope::Memo(1),
+    )
+    .unwrap();
+    let manual_secret = totp.begin_enrollment().unwrap();
+    let secret = decode_totp_manual_secret(&manual_secret);
+    let step = unix_totp_step().saturating_sub(1);
+    let setup_code = format!("{:06}", pad_totp::hotp(&secret, step).unwrap());
+    totp.confirm_enrollment(&setup_code, step * 30).unwrap();
     let mut engine = FixtureEngine::new(initial_state());
     let (mut renderer, pad) = open_test_pad(&engine, &app_data);
-    let host = wait_for_renderer_window(renderer.pid(), HOST_CLASS, false);
-
-    let recovery_key = start_recoverable_memo_enrollment(pad, &store, PASSWORD, TITLE, BODY);
-    confirm_saved_recovery_key(pad, &recovery_key);
-    let deadline = Instant::now() + PATIENT;
-    while !store.has_v4_cutover().unwrap_or(false) {
-        assert!(
-            Instant::now() < deadline,
-            "memo protection did not cut over"
-        );
-        sleep(Duration::from_millis(30));
-    }
-    wait_for_control_absent(pad, ENROLL_PASSWORD_ID);
-    click(pad, MEMO_PROTECT_ID);
-    wait_for_control(pad, ENROLL_PASSWORD_ID);
-    set_text(pad, ENROLL_PASSWORD_ID, PASSWORD);
-    click(pad, ENROLL_SUBMIT_ID);
-    wait_for_text(
-        control(pad, TITLE_ID),
-        "unlocked memo before TOTP setup",
-        |value| value == TITLE,
-    );
-
-    click(pad, MEMO_PROTECT_ID);
-    let choice = wait_for_owned_dialog(pad);
-    // SAFETY: IDNO selects code settings in the test-owned memo choice dialog.
-    unsafe {
-        PostMessageW(Some(choice), WM_COMMAND, WPARAM(IDNO.0 as usize), LPARAM(0))
-            .expect("choose memo TOTP settings");
-    }
-    let action = wait_for_totp_dialog(renderer.pid(), "TOTP: 未設定");
-    click(action, TOTP_ACCEPT_ID);
-    let auth = wait_for_totp_dialog(renderer.pid(), "パスワード");
-    set_text(auth, TOTP_CODE_ID, PASSWORD);
-    click(auth, TOTP_ACCEPT_ID);
-    let setup = wait_for_totp_dialog(renderer.pid(), "手動キー");
-    let manual_secret = Zeroizing::new(text_of(control(setup, TOTP_SECRET_ID)));
-    let secret = decode_totp_manual_secret(&manual_secret);
-    let step = unix_totp_step();
-    let setup_code = format!("{:06}", pad_totp::hotp(&secret, step).unwrap());
-    set_text(setup, TOTP_CODE_ID, &setup_code);
-    click(setup, TOTP_ACCEPT_ID);
-    wait_for_text(control(pad, STATUS_ID), "memo TOTP enabled", |value| {
-        value.contains("このメモの確認コードを有効にしました")
-    });
-
-    // Reopen to remove the authenticated memo session before exercising the
-    // password-then-code gate. The host and Pad belong to this fixture.
-    // SAFETY: both HWNDs are live, and the trigger has no pointer payload.
-    unsafe {
-        SendMessageW(pad, WM_CLOSE, None, None);
-        PostMessageW(Some(host), WM_PAD_TRIGGER, WPARAM(0), LPARAM(0))
-            .expect("reopen isolated Pad");
-    }
-    assert_eq!(
-        wait_for_renderer_window(renderer.pid(), PAD_CLASS, true),
-        pad
-    );
     let list = list_of(pad);
     assert_eq!(row_count(list), 1);
     assert!(list_text(list, 0).starts_with("保護されたメモ"));
@@ -2090,7 +1991,7 @@ fn physical_yubikey5_whole_pad_ui_enroll_and_unlock() {
     wait_for_text(
         control(pad, ENROLL_METHOD_ID),
         "physical key method",
-        |value| value == "保護方法: セキュリティキー（変更）",
+        |value| value == "セキュリティキー（変更）",
     );
     assert!(!visible(control(pad, ENROLL_PASSWORD_ID)));
     click(pad, ENROLL_SUBMIT_ID);
@@ -2168,7 +2069,7 @@ fn physical_yubikey5_whole_pad_ui_enroll_and_unlock() {
 
 #[test]
 #[ignore = "real renderer process; requires an interactive Windows desktop"]
-fn pad_and_memo_protection_methods_hide_unused_password_fields() {
+fn only_whole_pad_offers_enrollment_and_hides_unused_password_fields() {
     let app_data = IsolatedAppData::new("pad-protection-methods");
     let store = pad_storage::PadStore::at(app_data.path().join("SakuraInput").join("pad"));
     let mut engine = FixtureEngine::new(initial_state());
@@ -2189,19 +2090,18 @@ fn pad_and_memo_protection_methods_hide_unused_password_fields() {
         sleep(Duration::from_millis(30));
     }
 
-    for protect_id in [OPEN_PAD_PROTECTION, MEMO_PROTECT_ID] {
+    assert!(!visible(control(pad, MEMO_PROTECT_ID)));
+    click_synchronously(pad, MEMO_PROTECT_ID);
+    wait_for_control_absent(pad, ENROLL_PASSWORD_ID);
+    assert!(!store.has_v4_cutover().unwrap());
+    let editor = client_rect(pad);
+    for protect_id in [PAD_PROTECTION_MENU_ID, OPEN_PAD_PROTECTION] {
         click(pad, protect_id);
         wait_for_child_text(pad, ENROLL_METHOD_ID, "password method", |value| {
-            value == "保護方法: パスワード（変更）"
+            value == "パスワード（変更）"
         });
-        capture(
-            pad,
-            if protect_id == OPEN_PAD_PROTECTION {
-                "pad-method"
-            } else {
-                "memo-method"
-            },
-        );
+        wait_for_compact_prompt(pad, editor);
+        capture(pad, "pad-method");
         assert!(visible(control(pad, ENROLL_PASSWORD_ID)));
         assert!(visible(control(pad, ENROLL_CONFIRM_PASSWORD_ID)));
         assert_eq!(
@@ -2212,7 +2112,7 @@ fn pad_and_memo_protection_methods_hide_unused_password_fields() {
 
         click(pad, ENROLL_METHOD_ID);
         wait_for_text(control(pad, ENROLL_METHOD_ID), "key-only method", |value| {
-            value == "保護方法: セキュリティキー（変更）"
+            value == "セキュリティキー（変更）"
         });
         assert!(!visible(control(pad, ENROLL_PASSWORD_ID)));
         assert!(!visible(control(pad, ENROLL_CONFIRM_PASSWORD_ID)));
@@ -2222,19 +2122,46 @@ fn pad_and_memo_protection_methods_hide_unused_password_fields() {
         wait_for_text(
             control(pad, ENROLL_METHOD_ID),
             "password-and-key method",
-            |value| value == "保護方法: パスワード + キー（変更）",
+            |value| value == "パスワード＋キー（変更）",
         );
         assert!(visible(control(pad, ENROLL_PASSWORD_ID)));
         assert!(visible(control(pad, ENROLL_CONFIRM_PASSWORD_ID)));
         assert!(visible(control(pad, ENROLL_INPUT_LABEL_ID)));
         click(pad, ENROLL_CANCEL_ID);
-        wait_for_control(pad, TITLE_ID);
+        wait_for_control_absent(pad, ENROLL_PASSWORD_ID);
+        wait_for_shape(pad, "restored editor size", |_| client_rect(pad) == editor);
+        assert!(!visible(control(pad, MEMO_PROTECT_ID)));
         assert!(
             store.load().is_ok(),
             "a method choice must not begin cutover"
         );
     }
 
+    engine.stop();
+    renderer.wait_for_exit();
+}
+
+#[test]
+#[ignore = "real renderer process; requires an interactive Windows desktop"]
+fn dark_enrollment_restores_a_resized_pad_on_cancel() {
+    let app_data = IsolatedAppData::new("pad-dark-form");
+    let mut engine = FixtureEngine::new(UiState {
+        appearance_theme: AppearanceTheme::Dark,
+        ..initial_state()
+    });
+    let (mut renderer, pad) = open_test_pad(&engine, &app_data);
+    resize_client(pad, NARROW_LOGICAL, TALL_LOGICAL);
+    let editor = client_rect(pad);
+    click(pad, PAD_PROTECTION_MENU_ID);
+    wait_for_control(pad, ENROLL_PASSWORD_ID);
+    wait_for_control(pad, ENROLL_CONFIRM_PASSWORD_ID);
+    wait_for_compact_prompt(pad, editor);
+    capture(pad, "pad-method-dark");
+    click(pad, ENROLL_CANCEL_ID);
+    wait_for_control_absent(pad, ENROLL_PASSWORD_ID);
+    wait_for_shape(pad, "restored narrow editor", |_| {
+        client_rect(pad) == editor
+    });
     engine.stop();
     renderer.wait_for_exit();
 }
@@ -2248,19 +2175,10 @@ fn v4_memo_can_add_whole_pad_protection_after_cancelled_attempt() {
     const BODY: &str = "inner protected body 71fd";
     let app_data = IsolatedAppData::new("pad-v4-to-whole-recovery");
     let store = pad_storage::PadStore::at(app_data.path().join("SakuraInput").join("pad"));
+    let _memo_key = seed_legacy_memo(&store, MEMO_PASSWORD, TITLE, BODY);
     let mut engine = FixtureEngine::new(initial_state());
+    let heartbeat = engine.start_heartbeat();
     let (mut renderer, pad) = open_test_pad(&engine, &app_data);
-    let memo_key = start_recoverable_memo_enrollment(pad, &store, MEMO_PASSWORD, TITLE, BODY);
-    confirm_saved_recovery_key(pad, &memo_key);
-    let deadline = Instant::now() + PATIENT;
-    while !store.has_v4_cutover().unwrap_or(false) {
-        assert!(
-            Instant::now() < deadline,
-            "memo protection did not cut over"
-        );
-        sleep(Duration::from_millis(30));
-    }
-    wait_for_control_absent(pad, ENROLL_PASSWORD_ID);
     let source = store.load_v4().unwrap().document;
     let memo_envelope = source
         .find(1)
@@ -2282,6 +2200,9 @@ fn v4_memo_can_add_whole_pad_protection_after_cancelled_attempt() {
     assert_eq!(store.load_v4().unwrap().document, source);
     click(pad, ENROLL_CANCEL_ID);
     wait_for_control_absent(pad, ENROLL_PASSWORD_ID);
+    wait_for_child_text(pad, STATUS_ID, "Pad cancellation", |value| {
+        value.contains("保護を中止しました")
+    });
     assert_eq!(store.load_v4().unwrap().document, source);
     assert!(!store.has_v4_to_protected_intent().unwrap());
 
@@ -2293,22 +2214,19 @@ fn v4_memo_can_add_whole_pad_protection_after_cancelled_attempt() {
     set_text(pad, BODY_ID, "v4 actor resumed");
     notify(pad, TITLE_ID, EN_CHANGE as u16);
     notify(pad, BODY_ID, EN_CHANGE as u16);
-    let deadline = Instant::now() + PATIENT;
-    loop {
-        if store.load_v4().is_ok_and(|loaded| {
-            loaded.document.memos.iter().any(|memo| {
-                memo.plain_content() == Some(("plain memo after cancel", "v4 actor resumed"))
-            })
-        }) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "v4 actor did not resume after cancellation"
-        );
-        sleep(Duration::from_millis(30));
-    }
+    // Wait for this edit to reach the list, then for its save completion.
+    // Polling load_v4 here would take the writer lock away from the actor.
+    wait_for_named_row(list_of(pad), "plain memo after cancel");
+    wait_for_text(
+        control(pad, STATUS_ID),
+        "v4 save after cancel",
+        str::is_empty,
+    );
     let expected = store.load_v4().unwrap().document;
+    assert!(expected.generation > source.generation);
+    assert!(expected.memos.iter().any(|memo| {
+        memo.plain_content() == Some(("plain memo after cancel", "v4 actor resumed"))
+    }));
     click_until_control(pad, OPEN_PAD_PROTECTION, ENROLL_PASSWORD_ID);
     set_text(pad, ENROLL_PASSWORD_ID, PAD_PASSWORD);
     set_text(pad, ENROLL_CONFIRM_PASSWORD_ID, PAD_PASSWORD);
@@ -2349,8 +2267,84 @@ fn v4_memo_can_add_whole_pad_protection_after_cancelled_attempt() {
         expected.find(1).unwrap().protected_envelope().unwrap(),
         memo_envelope.as_slice()
     );
-    // SAFETY: close this isolated Pad after its nested memo session has been
-    // inspected so the renderer can retire both worker owners before exit.
+    // A full lock must also retire an authenticated inner session.
+    let host = wait_for_renderer_window(renderer.pid(), HOST_CLASS, false);
+    // SAFETY: lock and reopen only the test-owned renderer's window.
+    unsafe {
+        SendMessageW(
+            pad,
+            WM_WTSSESSION_CHANGE,
+            Some(WPARAM(WTS_SESSION_LOCK as usize)),
+            None,
+        );
+        PostMessageW(Some(host), WM_PAD_TRIGGER, WPARAM(0), LPARAM(0)).unwrap();
+    }
+    assert_eq!(
+        wait_for_renderer_window(renderer.pid(), PAD_CLASS, true),
+        pad
+    );
+    wait_for_control(pad, LOCK_PASSWORD_ID);
+    assert_no_child_text_contains(pad, &[TITLE, BODY]);
+    set_text(pad, LOCK_PASSWORD_ID, PAD_PASSWORD);
+    click(pad, LOCK_UNLOCK_ID);
+    wait_for_control(pad, TITLE_ID);
+    assert_no_child_text_contains(pad, &[TITLE, BODY]);
+    select_row_named(pad, "保護されたメモ 01");
+    wait_for_text(
+        control(pad, MEMO_PROTECT_ID),
+        "locked legacy action",
+        |value| value == "このメモを解除",
+    );
+    click(pad, MEMO_PROTECT_ID);
+    wait_for_control(pad, ENROLL_PASSWORD_ID);
+    set_text(pad, ENROLL_PASSWORD_ID, MEMO_PASSWORD);
+    click(pad, ENROLL_SUBMIT_ID);
+    wait_for_text(control(pad, TITLE_ID), "inner authentication", |value| {
+        value == TITLE
+    });
+
+    click(pad, MEMO_PROTECT_ID);
+    let choice = wait_for_owned_dialog(pad);
+    assert!(dialog_static_text(choice).contains("Pad 全体の保護に移しますか"));
+    // SAFETY: explicitly approve transfer of this test-owned memo only.
+    unsafe {
+        PostMessageW(
+            Some(choice),
+            WM_COMMAND,
+            WPARAM(IDYES.0 as usize),
+            LPARAM(0),
+        )
+        .unwrap();
+    }
+    wait_for_dialog_closed(choice);
+    wait_for_text(control(pad, TITLE_ID), "transferred title", |value| {
+        value == TITLE
+    });
+    select_memo_named(pad, TITLE);
+    assert!(!visible(control(pad, MEMO_PROTECT_ID)));
+    assert_eq!(text_of(control(pad, BODY_ID)), BODY);
+    // SAFETY: close only the isolated vault, then start a new renderer so
+    // the next assertions cannot depend on any previous in-memory session.
+    unsafe {
+        SendMessageW(pad, WM_CLOSE, None, None);
+    }
+    drop(heartbeat);
+    engine.stop();
+    renderer.wait_for_exit();
+    let mut engine = FixtureEngine::new(initial_state());
+    let (mut renderer, pad) = open_test_pad(&engine, &app_data);
+    wait_for_control(pad, LOCK_PASSWORD_ID);
+    set_text(pad, LOCK_PASSWORD_ID, PAD_PASSWORD);
+    click(pad, LOCK_UNLOCK_ID);
+    wait_for_control(pad, TITLE_ID);
+    select_memo_named(pad, TITLE);
+    assert_eq!(text_of(control(pad, BODY_ID)), BODY);
+    assert!(!visible(control(pad, MEMO_PROTECT_ID)));
+    click_synchronously(pad, MEMO_PROTECT_ID);
+    wait_for_control_absent(pad, ENROLL_PASSWORD_ID);
+    select_memo_named(pad, "plain memo after cancel");
+    assert_eq!(text_of(control(pad, BODY_ID)), "v4 actor resumed");
+    // SAFETY: retire the test-owned vault before stopping its watch feed.
     unsafe {
         SendMessageW(pad, WM_CLOSE, None, None);
     }
@@ -2501,7 +2495,7 @@ fn enrollment_prompt_can_cancel_without_cutover() {
     }
     assert_eq!(
         text_of(control(pad, ENROLL_STATUS_ID)),
-        "保護時に復旧キーを一度表示します"
+        "次の画面で復旧キーを表示します"
     );
     set_text(pad, ENROLL_PASSWORD_ID, "discard this secret");
     set_text(pad, ENROLL_CONFIRM_PASSWORD_ID, "discard this secret");
@@ -2543,6 +2537,25 @@ fn create_test_payload(
     password: &str,
     payload: Vec<u8>,
 ) -> Vec<u8> {
+    request_test_payload(
+        image,
+        vault_id,
+        memo_id,
+        password,
+        payload,
+        Operation::Create,
+    )
+    .to_vec()
+}
+
+fn request_test_payload(
+    image: &Path,
+    vault_id: [u8; 16],
+    memo_id: u64,
+    password: &str,
+    payload: Vec<u8>,
+    operation: Operation,
+) -> SecretBytes {
     use std::io::Write;
     let child = Command::new(image)
         .env_clear()
@@ -2557,7 +2570,7 @@ fn create_test_payload(
     let request = SessionRequest {
         id: 1,
         generation: 1,
-        operation: Operation::Create,
+        operation,
         vault_id,
         memo_id,
         password: SecretBytes::new(password.as_bytes().to_vec()),
@@ -2585,9 +2598,8 @@ fn create_test_payload(
         SessionStatus::Success,
         "Create must seal fixture"
     );
-    let envelope = response.payload.to_vec();
     owned.wait_for_exit();
-    envelope
+    response.payload
 }
 
 const ALL_CONTROLS: [(&str, i32); 16] = [
@@ -2741,7 +2753,7 @@ fn the_pad_splits_above_the_breakpoint_and_folds_below_it() {
         assert!(wide.visible(name), "the two-pane shape must show {name}");
     }
     assert_eq!(text_of(control(pad, OVERFLOW_ID)), "その他");
-    assert!(visible(control(pad, MEMO_PROTECT_ID)));
+    assert!(!visible(control(pad, MEMO_PROTECT_ID)));
     assert!(wide.rect("overflow").top >= wide.rect("list").bottom);
     let list = wide.rect("list");
     let body = wide.rect("body");
@@ -2763,7 +2775,7 @@ fn the_pad_splits_above_the_breakpoint_and_folds_below_it() {
              reach under the editor"
         );
     }
-    for name in ["share", "delete", "memo-lock"] {
+    for name in ["share", "delete"] {
         assert!(
             wide.rect(name).left >= column,
             "{name} acts on the open memo, so in the two-pane shape it belongs to the editor"
@@ -2946,12 +2958,10 @@ fn the_pad_splits_above_the_breakpoint_and_folds_below_it() {
         editor_pane.visible("title") && editor_pane.visible("body"),
         "the editor pane shows the memo it opened"
     );
-    for name in ["share", "delete", "memo-lock"] {
+    for name in ["share", "delete"] {
         assert!(editor_pane.visible(name), "the editor carries {name}");
     }
-    assert!(editor_pane.rect("memo-lock").bottom <= editor_pane.rect("body").top);
-    assert!(editor_pane.rect("memo-lock").right > editor_pane.rect("title").right);
-    assert!(visible(control(pad, MEMO_PROTECT_ID)));
+    assert!(!visible(control(pad, MEMO_PROTECT_ID)));
     for name in ["new", "sort", "overflow"] {
         assert!(!editor_pane.visible(name), "{name} belongs to the list");
     }
@@ -3251,29 +3261,37 @@ fn open_pad_with_draft_choice(
 }
 
 fn select_memo_named(pad: HWND, title: &str) {
-    let list = list_of(pad);
+    select_row_named(pad, title);
+    wait_for_text(control(pad, TITLE_ID), "selected memo", |value| {
+        value == title
+    });
+}
+
+fn wait_for_named_row(list: HWND, title: &str) -> usize {
     let deadline = Instant::now() + PATIENT;
-    let index = loop {
+    loop {
         if let Some(index) =
             (0..row_count(list).max(0) as usize).find(|&index| list_text(list, index) == title)
         {
-            break index;
+            return index;
         }
         assert!(
             Instant::now() < deadline,
             "memo row {title:?} did not appear"
         );
         sleep(Duration::from_millis(30));
-    };
+    }
+}
+
+fn select_row_named(pad: HWND, title: &str) {
+    let list = list_of(pad);
+    let index = wait_for_named_row(list, title);
     // SAFETY: the list belongs to this isolated Pad; the command carries
     // only an integer row index and the notification has no pointer payload.
     unsafe {
         SendMessageW(list, LB_SETCURSEL, Some(WPARAM(index)), None);
     }
     notify(pad, LIST_ID, LBN_SELCHANGE as u16);
-    wait_for_text(control(pad, TITLE_ID), "selected memo", |value| {
-        value == title
-    });
 }
 
 fn open_test_pad_with_log(
@@ -3507,6 +3525,14 @@ impl Shape {
             }
         }
     }
+}
+
+fn wait_for_compact_prompt(pad: HWND, editor: RECT) {
+    // The native children are constructed before the top-level resize.
+    wait_for_shape(pad, "compact protection prompt", |_| {
+        let form = client_rect(pad);
+        form.right < editor.right && form.bottom < editor.bottom
+    });
 }
 
 fn wait_for_shape(pad: HWND, label: &str, settled: impl Fn(&Shape) -> bool) -> Shape {
@@ -3833,7 +3859,13 @@ fn wait_for_control(pad: HWND, id: i32) -> HWND {
         if let Ok(child) = unsafe { GetDlgItem(Some(pad), id) } {
             return child;
         }
-        assert!(Instant::now() < deadline, "control {id} did not appear");
+        if Instant::now() >= deadline {
+            // SAFETY: only read the fixture's non-secret lock status.
+            let status = unsafe { GetDlgItem(Some(pad), LOCK_STATUS_ID) }
+                .ok()
+                .map(text_of);
+            panic!("control {id} did not appear. Lock status {status:?}");
+        }
         sleep(Duration::from_millis(20));
     }
 }
@@ -4050,7 +4082,17 @@ fn capture(pad: HWND, name: &str) {
         return;
     }
     sleep(Duration::from_millis(250));
-    let rect = window_rect(pad);
+    // DWM's invisible resize border can include pixels from unrelated
+    // windows. Only the Pad client belongs in credential design captures.
+    let client_only = matches!(
+        name,
+        "pad-method" | "pad-locked" | "pad-method-dark" | "pad-password-change"
+    );
+    let rect = if client_only {
+        client_rect(pad)
+    } else {
+        window_rect(pad)
+    };
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
     if width <= 0 || height <= 0 {
@@ -4074,7 +4116,11 @@ fn capture(pad: HWND, name: &str) {
     // call receives handles the immediately preceding call returned, and the
     // pixel buffer is large enough for the requested 32-bit rectangle.
     let copied = unsafe {
-        let source = GetWindowDC(Some(pad));
+        let source = if client_only {
+            GetDC(Some(pad))
+        } else {
+            GetWindowDC(Some(pad))
+        };
         let memory = CreateCompatibleDC(Some(source));
         let bitmap = CreateCompatibleBitmap(source, width, height);
         let previous = SelectObject(memory, bitmap.into());

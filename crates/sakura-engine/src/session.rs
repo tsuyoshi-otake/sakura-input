@@ -29,6 +29,7 @@
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::candidate_projection::PredictionOrder;
 use crate::correction::{Correction, CorrectionTrail};
 
 use sakura_core::conversion::{
@@ -403,11 +404,13 @@ pub struct Session {
     /// Candidate indices are meaningful only under the repair policy that
     /// produced them. A peer's resize affects the next conversion (#514).
     pub(crate) conversion_repair_suppressed: bool,
-    /// Conversion starts compact; explicit candidate navigation, paging, or
-    /// CandidateExpand exposes its page.
+    /// Conversion starts compact unless it continues an open prediction
+    /// page. Explicit navigation or CandidateExpand also exposes the page.
     /// This belongs to the session rather than the renderer so output survives
     /// UI reconnection and every conversion terminal path can reset it.
     conversion_presentation: CandidatePresentation,
+    /// Bound to a single full-reading segment, like its visible selection.
+    pub(crate) prediction_order: PredictionOrder,
     /// Conversion candidates are visible as soon as conversion starts, but
     /// their numbered shortcuts are inactive until an explicit candidate
     /// navigation/expand/page action focuses the list. This is independent
@@ -524,6 +527,7 @@ impl Session {
             converting: false,
             conversion_repair_suppressed: false,
             conversion_presentation: CandidatePresentation::Compact,
+            prediction_order: PredictionOrder::default(),
             conversion_focused: false,
             conversion_rows: 0,
             prediction_generation: 0,
@@ -1036,6 +1040,7 @@ impl Session {
     }
 
     fn invalidate_resized_rows(&mut self, index: usize) {
+        self.prediction_order = PredictionOrder::default();
         self.conversion_rows = 0;
         self.retype_auto_selection = None;
         self.suppress_raw_provenance();
@@ -1115,11 +1120,21 @@ impl Session {
     /// not folded into this helper: callers that merely move a candidate must
     /// preserve an already expanded presentation.
     pub(crate) fn begin_conversion(&mut self, suppress_repair: bool) {
+        self.prediction_order = PredictionOrder::default();
         self.retype_auto_selection = None;
         self.converting = true;
         self.conversion_repair_suppressed = suppress_repair;
         self.conversion_presentation = CandidatePresentation::Compact;
         self.conversion_focused = false;
+    }
+
+    /// Preserve the page when moving from predictions to conversion.
+    /// Only explicit navigation gives the number keys to the list.
+    pub(crate) fn continue_prediction_page(&mut self, order: PredictionOrder) {
+        self.conversion_presentation = CandidatePresentation::Expanded;
+        if self.segment_count() == 1 {
+            self.prediction_order = order;
+        }
     }
 
     /// Changes a live conversion to expanded presentation and gives the
@@ -1175,6 +1190,7 @@ impl Session {
     }
 
     pub(crate) fn clear_segments(&mut self) {
+        self.prediction_order = PredictionOrder::default();
         self.conversion_rows = 0;
         self.retype_auto_selection = None;
         self.conversion_snapshot = None;

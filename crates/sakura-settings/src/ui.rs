@@ -963,7 +963,7 @@ impl PadStatus {
             Self::PasswordKeyUnlocked => "Pad全体: パスワード＋キー保護・解除中",
             Self::PasswordKeyLocked => "Pad全体: パスワード＋キー保護・ロック中",
             Self::Unavailable => "Pad全体: 状態を確認できません（復旧が必要）",
-            Self::MemoProtected => "Pad全体: 未保護（メモ別保護を使用）",
+            Self::MemoProtected => "Pad全体: 未保護（旧形式の保護メモあり）",
         }
     }
 }

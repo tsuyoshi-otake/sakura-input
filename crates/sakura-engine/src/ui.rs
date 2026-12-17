@@ -1457,6 +1457,25 @@ mod tests {
     }
 
     #[test]
+    fn focusing_the_first_prediction_publishes_a_new_revision_once() {
+        let board = UiBoard::new();
+        let mut output = OutputBuf::new();
+        output.begin_suggestion_preview(9).unwrap();
+        output.push_candidate("候補", "").unwrap();
+        board.publish_output(7, &output, 0);
+        let preview = look(&board, 0);
+        assert!(preview.candidates.unwrap().is_suggestion_preview());
+        output.clear();
+        output.begin_suggestions(0, 9).unwrap();
+        output.push_candidate("候補", "").unwrap();
+        board.publish_output(7, &output, 0);
+        board.publish_output(7, &output, 0);
+        let focused = look(&board, 0);
+        assert_eq!(focused.revision, preview.revision + 1);
+        assert!(!focused.candidates.unwrap().is_suggestion_preview());
+    }
+
+    #[test]
     fn candidates_are_owned_only_when_a_watcher_collects_them() {
         let board = UiBoard::new();
         let output = candidate_output(1);
