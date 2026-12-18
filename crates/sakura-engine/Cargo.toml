@@ -10,6 +10,7 @@ authors.workspace = true
 
 [features]
 default = []
+continuation-preview = ["sakura-rerank-proto/continuation-preview"]
 context-research = ["dep:sakura-context-research"]
 dev-fixtures = ["dep:dictc-core", "sakura-ipc/dev-fixtures"]
 # Offline replay API for tools/conversion-eval `learning-replay` (#305).
@@ -19,6 +20,11 @@ replay-eval = []
 [[bin]]
 name = "sakura_engine"
 path = "src/main.rs"
+
+[[bin]]
+name = "sakura_rerank_preview"
+path = "src/rerank_preview.rs"
+required-features = ["continuation-preview"]
 
 [[test]]
 name = "appcontainer"

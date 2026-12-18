@@ -257,6 +257,7 @@ $payloadPaths = @(
     'artifacts\release\neural-payload\sakura_neural_worker.exe',
     'artifacts\release\neural-payload\onnxruntime.dll',
     'artifacts\release\neural-payload\neural\sakura-rerank-tiny-v1\model.onnx',
+    'artifacts\release\neural-payload\neural\sakura-rerank-tiny-v1\continuation.onnx',
     'artifacts\release\neural-payload\neural\sakura-rerank-tiny-v1\manifest.json',
     'artifacts\release\neural-payload\licenses\onnxruntime-MIT.txt',
     'artifacts\release\neural-payload\licenses\onnxruntime-ThirdPartyNotices.txt',

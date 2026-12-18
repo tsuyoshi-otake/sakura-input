@@ -14,20 +14,27 @@ pub(crate) struct Request {
     pub candidates: Vec<Candidate>,
 }
 
-pub(crate) fn read(input: &mut impl Read) -> io::Result<Option<Request>> {
+pub(crate) fn read(input: &mut impl Read) -> io::Result<Option<(Request, Vec<u8>)>> {
     match sakura_rerank_proto::read_frame(input)? {
         None => Ok(None),
-        Some(Frame::Request { id, candidates, .. }) => Ok(Some(Request {
+        Some(Frame::Request {
             id,
-            candidates: candidates
-                .into_iter()
-                .map(|candidate| Candidate {
-                    fingerprint: candidate.fingerprint,
-                    local_cost: candidate.local_cost,
-                    text: candidate.text.into_owned(),
-                })
-                .collect(),
-        })),
+            candidates,
+            context,
+        }) => Ok(Some((
+            Request {
+                id,
+                candidates: candidates
+                    .into_iter()
+                    .map(|candidate| Candidate {
+                        fingerprint: candidate.fingerprint,
+                        local_cost: candidate.local_cost,
+                        text: candidate.text.into_owned(),
+                    })
+                    .collect(),
+            },
+            context.into_owned(),
+        ))),
         Some(Frame::Response { .. }) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "expected rerank request",
@@ -46,6 +53,7 @@ pub(crate) fn decode(payload: &[u8]) -> io::Result<Request> {
     framed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     framed.extend_from_slice(payload);
     read(&mut framed.as_slice())?
+        .map(|(request, _)| request)
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "missing request"))
 }
 
@@ -133,6 +141,35 @@ mod tests {
         let request = decode(&wire()).unwrap();
         assert_eq!(request.id, 7);
         assert_eq!(request.candidates[0].local_cost, 1);
+    }
+
+    #[test]
+    fn continuation_context_reaches_only_the_current_request() {
+        use sakura_rerank_proto::continuation::{decode, Left};
+
+        let mut bytes = Vec::new();
+        let left = Left::from_commit("前").encode();
+        for context in [left.as_slice(), &[]] {
+            sakura_rerank_proto::write_frame(
+                &mut bytes,
+                &Frame::Request {
+                    id: 1,
+                    context: context.into(),
+                    candidates: vec![sakura_rerank_proto::Candidate {
+                        fingerprint: 1,
+                        local_cost: 1,
+                        text: "例".into(),
+                    }],
+                },
+            )
+            .unwrap();
+        }
+        let mut input = bytes.as_slice();
+        let (_, encoded) = read(&mut input).unwrap().unwrap();
+        assert_eq!(decode(&encoded).unwrap(), decode(&left).unwrap());
+        let (_, ordinary) = read(&mut input).unwrap().unwrap();
+        assert!(decode(&ordinary).is_err());
+        assert!(read(&mut input).unwrap().is_none());
     }
     #[test]
     fn malformed_is_rejected() {

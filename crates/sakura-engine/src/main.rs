@@ -29,6 +29,14 @@ const EXIT_ALREADY_RUNNING: i32 = 2;
 const EXIT_UNSUPPORTED_CPU: i32 = 3;
 
 fn main() {
+    #[cfg(feature = "continuation-preview")]
+    if std::env::args_os()
+        .skip(1)
+        .eq(["--probe-continuation-preview"])
+    {
+        println!("continuation-preview-5");
+        return;
+    }
     let options = match startup_options(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(error) => {

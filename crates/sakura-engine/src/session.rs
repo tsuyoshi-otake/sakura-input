@@ -288,6 +288,10 @@ impl SessionCrossCommitBridge {
     }
 }
 
+#[cfg(test)]
+#[path = "continuation_session_tests.rs"]
+mod continuation_session_tests;
+
 /// One editing session's state: what mode it is in, what input scope the
 /// focused field reported, and the composition (if any) in progress.
 ///
@@ -299,6 +303,8 @@ impl SessionCrossCommitBridge {
 /// the real one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
+    continuation_active: bool,
+    continuation_left: sakura_rerank_proto::continuation::Left,
     process_name: FixedStr<MAX_PROCESS_NAME_BYTES>,
     /// Fixed at creation from the exact host basename. Unlike `scope`, this
     /// value is never changed by `SetInputScope` or runtime preferences.
@@ -493,6 +499,8 @@ impl Session {
         let _ = name.push_str(truncate_to_fit(process_name, name.capacity()));
         Session {
             process_name: name,
+            continuation_active: false,
+            continuation_left: sakura_rerank_proto::continuation::Left::EMPTY,
             host_policy: HostPolicy::from_process_name(process_name),
             mode: Mode::Hiragana,
             normalizer: Normalizer::default(),
@@ -628,6 +636,7 @@ impl Session {
             InputScope::Normal
         };
         if (effective, classified) != (self.scope, self.scope_classified) {
+            self.forget_continuation();
             // Another field took focus: the trail's commits are not left of
             // this caret (#305).
             self.correction_trail.clear();
@@ -706,6 +715,7 @@ impl Session {
     /// keeping in a back-to-back reconversion is the one the user chose, not
     /// the Hiragana the previous reconversion imposed.
     pub(crate) fn stage_reconversion_mode(&mut self, mode: Mode) {
+        self.forget_continuation();
         if self.reconversion_mode_restore.is_none() {
             self.reconversion_mode_restore = Some(mode);
         }
@@ -1409,9 +1419,41 @@ impl Session {
     }
 
     pub(crate) fn reset_carryover(&mut self) {
+        self.forget_continuation();
         self.carry_right_id = 0;
         self.has_carry = false;
         self.clear_cross_commit_bridge();
+    }
+
+    fn forget_continuation(&mut self) {
+        self.continuation_left = sakura_rerank_proto::continuation::Left::EMPTY;
+    }
+
+    pub(crate) fn set_continuation_active(&mut self, active: bool) {
+        self.continuation_active = active;
+        if !self.accepts_continuation() {
+            self.forget_continuation();
+        }
+    }
+
+    fn accepts_continuation(&self) -> bool {
+        self.continuation_active
+            && self.host_policy == HostPolicy::Ordinary
+            && self.scope_classified
+            && self.scope == InputScope::Normal
+            && self.association_enabled
+            && !self.shifted_ascii
+            && self.mode != Mode::Direct
+            && self.reconversion_mode_restore.is_none()
+            && !self.undo_pending
+    }
+
+    pub(crate) fn continuation_left(&self) -> sakura_rerank_proto::continuation::Left {
+        if self.has_carry && self.accepts_continuation() {
+            self.continuation_left
+        } else {
+            sakura_rerank_proto::continuation::Left::EMPTY
+        }
     }
 
     pub(crate) fn cross_commit_bridge(&self) -> Option<CrossCommitBridge<'_>> {
@@ -1555,6 +1597,7 @@ impl Session {
                 .is_err()
             || self.undo_record.surface.push_str(surface).is_err()
         {
+            self.forget_continuation();
             self.disarm_commit_undo();
             return;
         }
@@ -1587,6 +1630,12 @@ impl Session {
         } else {
             self.carry_right_id = right_id;
             self.has_carry = true;
+            if add_to_cache && self.accepts_continuation() && !self.preedit.is_empty() {
+                self.continuation_left =
+                    sakura_rerank_proto::continuation::Left::from_commit(surface);
+            } else {
+                self.forget_continuation();
+            }
         }
         self.undo_record.post_commit_right_id = self.carry_right_id;
         self.undo_record.post_commit_had_carry = self.has_carry;
@@ -1627,6 +1676,7 @@ impl Session {
         }
 
         self.undo_pending = true;
+        self.forget_continuation();
         self.clear_cross_commit_bridge();
         self.carry_right_id = previous_right_id;
         self.has_carry = previous_had_carry;
@@ -1753,6 +1803,7 @@ impl Session {
 
     /// Drop volatile ranking and its undo link while keeping the reading.
     pub(crate) fn clear_commit_cache(&mut self) {
+        self.forget_continuation();
         self.commit_cache.fill(CommitCacheEntry::default());
         self.commit_cache_len = 0;
         self.commit_cache_next = 0;
@@ -2189,6 +2240,11 @@ impl SessionTable {
             slot.1.prediction_enabled = resolved.prediction_enabled;
             slot.1.suggest_accept = resolved.suggest_accept;
             slot.1.association_enabled = resolved.association_enabled;
+            if !resolved.association_enabled
+                || preferences.neural_reranker_scope == sakura_core::NeuralRerankerScope::Off
+            {
+                slot.1.set_continuation_active(false);
+            }
             slot.1.input_support = resolved.input_support;
         }
     }

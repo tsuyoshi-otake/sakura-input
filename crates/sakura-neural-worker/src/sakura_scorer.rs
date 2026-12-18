@@ -4,7 +4,8 @@
 //! normalized local cost, the candidate's position, the surface-length ratio,
 //! and the log1p-scaled local cost gap over `COST_GAP_SCALE` (sakura-rerank
 //! Issue #29 distilled export). Feature slots 2, 4 and 5 stay zero, and the
-//! unused context and reading tensors stay empty as in contract v1.
+//! #29 context and reading tensors stay empty. Research.5 receives the
+//! validated continuation separately, using the same candidate features.
 
 use std::{
     fmt,
@@ -59,11 +60,32 @@ pub(crate) fn score(
     backend: &impl ScoreBackend,
     deadline: Instant,
 ) -> Result<Vec<(u64, f32)>, Error> {
+    score_with(request, deadline, |inputs| backend.scores(inputs, deadline))
+}
+
+pub(crate) fn continuation_score(
+    request: &Request,
+    encoded: &[u8],
+    runtime: &sakura_runtime::continuation::Runtime,
+    deadline: Instant,
+) -> Result<Vec<(u64, f32)>, Error> {
+    score_with(request, deadline, |inputs| {
+        runtime
+            .scores(inputs, encoded, deadline)
+            .map_err(|_| Error::Backend)
+    })
+}
+
+fn score_with(
+    request: &Request,
+    deadline: Instant,
+    run: impl FnOnce(&Inputs) -> Result<Vec<f32>, Error>,
+) -> Result<Vec<(u64, f32)>, Error> {
     if Instant::now() >= deadline {
         return Err(Error::DeadlineExceeded);
     }
     let inputs = prepare_inputs(request)?;
-    let scores = backend.scores(&inputs, deadline)?;
+    let scores = run(&inputs)?;
     if scores.len() != sakura_runtime::TOP_K || scores.iter().any(|score| !score.is_finite()) {
         return Err(Error::OutputContract);
     }

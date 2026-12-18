@@ -26,9 +26,44 @@ use sakura_values::Fingerprint;
 
 use crate::dictionary::ConversionService;
 
+#[cfg(feature = "continuation-preview")]
+pub mod preview;
+
 const MINIMUM_LONG_READING_CHARS: usize = 10;
 const MINIMUM_SEGMENTED_READING_CHARS: usize = 3;
 const WORKER_RESPONSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+use sakura_rerank_proto::continuation::{self, Left};
+
+#[cfg(feature = "continuation-preview")]
+fn preview_only(directory: &Path) -> bool {
+    directory.file_name() == Some(continuation::DIRECTORY.as_ref())
+}
+
+/// Empty context selects the #29 model. The worker and engine choose from
+/// the same immutable snapshot and never apply the other model's threshold.
+pub(crate) struct RerankInput<'a> {
+    pub reading: &'a str,
+    pub left: Left,
+}
+
+impl RerankInput<'_> {
+    fn margin(&self) -> f64 {
+        if self.left == Left::EMPTY {
+            Selection::LOCAL_OVERRIDE_MARGIN
+        } else {
+            continuation::CUTOFF
+        }
+    }
+
+    fn context_hash(&self) -> u64 {
+        self.left
+            .encoded_bytes()
+            .fold(0xCBF2_9CE4_8422_2325, |hash, byte| {
+                hash_bytes(hash, &[byte])
+            })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RerankState {
@@ -52,17 +87,25 @@ struct RequestKey {
     generation: u64,
     reading_hash: u64,
     reading_bytes: u16,
+    context_hash: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct WorkRequest {
     key: RequestKey,
+    left: Left,
     reading: String,
     options: ConversionOptions,
     /// `false` retains the original long-reading / multi-segment gate.  The
     /// all-normal-conversions setting may opt into otherwise short readings,
     /// but never widens the worker's candidate-count or frame-size limits.
     allow_short_reading: bool,
+}
+
+impl std::fmt::Debug for WorkRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkRequest(<redacted>)")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +149,14 @@ pub struct LongConversionService {
 }
 
 impl LongConversionService {
+    #[cfg(all(test, feature = "dev-fixtures"))]
+    pub(crate) fn test_result_state(&self, generation: u64) -> Option<RerankState> {
+        lock(&self.shared.result)
+            .as_ref()
+            .filter(|r| r.key.generation == generation)
+            .map(|r| r.state)
+    }
+
     pub fn allocate_owner(&self) -> u64 {
         self.shared.next_owner.fetch_add(1, Ordering::Relaxed)
     }
@@ -115,11 +166,16 @@ impl LongConversionService {
         owner: u64,
         session: SessionId,
         generation: u64,
-        reading: &str,
+        input: RerankInput<'_>,
         options: ConversionOptions,
         allow_short_reading: bool,
     ) -> RerankState {
+        let reading = input.reading;
         if !reading_is_eligible(reading, allow_short_reading) || reading.len() > u16::MAX as usize {
+            return RerankState::NotEligible;
+        }
+        #[cfg(feature = "continuation-preview")]
+        if input.left == Left::EMPTY && preview_only(&self.shared.model_directory) {
             return RerankState::NotEligible;
         }
         let request = WorkRequest {
@@ -129,7 +185,9 @@ impl LongConversionService {
                 generation,
                 reading_hash: fingerprint_bytes(reading.as_bytes()),
                 reading_bytes: reading.len() as u16,
+                context_hash: input.context_hash(),
             },
+            left: input.left,
             reading: reading.to_owned(),
             options,
             allow_short_reading,
@@ -148,16 +206,18 @@ impl LongConversionService {
         owner: u64,
         session: SessionId,
         generation: u64,
-        reading: &str,
+        input: RerankInput<'_>,
         local_index: usize,
         candidates: &[ConversionCandidate],
     ) -> Option<usize> {
+        let reading = input.reading;
         let expected_key = RequestKey {
             owner,
             session,
             generation,
             reading_hash: fingerprint_bytes(reading.as_bytes()),
             reading_bytes: u16::try_from(reading.len()).ok()?,
+            context_hash: input.context_hash(),
         };
         let mut result = lock(&self.shared.result);
         let result = result.as_mut()?;
@@ -184,7 +244,7 @@ impl LongConversionService {
         match neural_gated_choice(
             model_count,
             local_index,
-            Selection::LOCAL_OVERRIDE_MARGIN,
+            input.margin(),
             |index| scores[index].log_probability,
             |index| candidates[index].evidence_class().neural_group(),
         ) {
@@ -272,9 +332,18 @@ impl LongConversionRuntime {
 
 fn discover_payload(directory: &Path) -> Option<(PathBuf, PathBuf)> {
     let worker = directory.join("sakura_neural_worker.exe");
+    #[cfg(feature = "continuation-preview")]
+    {
+        let preview = directory.join("neural").join(continuation::DIRECTORY);
+        if preview.is_dir() {
+            return (worker.is_file() && preview.join("model.onnx").is_file())
+                .then_some((worker, preview));
+        }
+    }
     let model = directory.join("neural").join("sakura-rerank-tiny-v1");
     (worker.is_file()
         && model.join("model.onnx").is_file()
+        && model.join(continuation::MODEL_FILE).is_file()
         && model.join("manifest.json").is_file())
     .then_some((worker, model))
 }
@@ -331,10 +400,11 @@ fn worker_loop(shared: Arc<Shared>) {
         }
 
         let request_id = shared.next_request.fetch_add(1, Ordering::Relaxed);
-        let response = process
-            .as_mut()
-            .expect("process was initialized")
-            .score(request_id, &candidates);
+        let response = process.as_mut().expect("process was initialized").score(
+            request_id,
+            &candidates,
+            &work.left.encode(),
+        );
         match response {
             Ok(scores) if scores.len() == candidates.len() => {
                 failures = 0;
@@ -432,8 +502,15 @@ impl ProcessClient {
     fn start(worker_path: &Path, model_directory: &Path) -> io::Result<Self> {
         use std::os::windows::process::CommandExt;
 
+        let mode = "--stdio";
+        #[cfg(feature = "continuation-preview")]
+        let mode = if preview_only(model_directory) {
+            "--preview-stdio"
+        } else {
+            mode
+        };
         let mut child = Command::new(worker_path)
-            .arg("--stdio")
+            .arg(mode)
             .arg("--model-dir")
             .arg(model_directory)
             .stdin(Stdio::piped())
@@ -477,8 +554,10 @@ impl ProcessClient {
         &mut self,
         request_id: u64,
         candidates: &[ModelCandidate],
+        context: &[u8],
     ) -> Result<Vec<CandidateScore>, RerankState> {
-        let frame = encode_request(request_id, candidates).map_err(|_| RerankState::Failed)?;
+        let frame =
+            encode_request(request_id, candidates, context).map_err(|_| RerankState::Failed)?;
         self.input
             .write_all(&frame)
             .map_err(|_| RerankState::Failed)?;
@@ -518,7 +597,11 @@ struct WorkerResponse {
     scores: Vec<CandidateScore>,
 }
 
-fn encode_request(request_id: u64, candidates: &[ModelCandidate]) -> Result<Vec<u8>, String> {
+fn encode_request(
+    request_id: u64,
+    candidates: &[ModelCandidate],
+    context: &[u8],
+) -> Result<Vec<u8>, String> {
     if candidates.is_empty() || candidates.len() > Limits::MAX_CANDIDATES {
         return Err("neural candidate count is out of bounds".to_owned());
     }
@@ -532,7 +615,7 @@ fn encode_request(request_id: u64, candidates: &[ModelCandidate]) -> Result<Vec<
         .collect();
     let frame = Frame::Request {
         id: request_id,
-        context: Cow::Borrowed(&[]),
+        context: Cow::Borrowed(context),
         candidates,
     };
     let mut bytes = Vec::new();
@@ -780,6 +863,8 @@ mod tests {
         std::fs::write(sakura.join("model.onnx"), b"model").unwrap();
         assert!(discover_payload(&root).is_none());
         std::fs::write(sakura.join("manifest.json"), b"manifest").unwrap();
+        assert!(discover_payload(&root).is_none());
+        std::fs::write(sakura.join(continuation::MODEL_FILE), b"continuation").unwrap();
         assert_eq!(
             discover_payload(&root),
             Some((root.join("sakura_neural_worker.exe"), sakura))
@@ -841,10 +926,10 @@ mod gate_tests {
         )
     }
 
-    fn service(conversion: Arc<ConversionService>) -> LongConversionService {
+    fn service() -> LongConversionService {
         LongConversionService {
             shared: Arc::new(Shared {
-                conversion,
+                conversion: Arc::new(ConversionService::from_static_bytes(image()).unwrap()),
                 worker_path: PathBuf::new(),
                 model_directory: PathBuf::new(),
                 pending: Mutex::new(None),
@@ -863,16 +948,19 @@ mod gate_tests {
     /// positionally to the three exact candidates.
     fn select(
         service: &LongConversionService,
-        conversion: &ConversionService,
         reading: &str,
+        left: Left,
         local_index: usize,
         log_probabilities: &[f32],
     ) -> (Option<usize>, RerankState) {
+        let input = RerankInput { reading, left };
         let options = ConversionOptions {
             max_candidates: 3,
             ..ConversionOptions::default()
         };
-        conversion
+        service
+            .shared
+            .conversion
             .with_candidates(reading, options, |candidates| {
                 let model_count = candidates.len().min(Limits::MAX_CANDIDATES);
                 assert!(model_count >= 2, "fixture must produce >= 2 candidates");
@@ -884,6 +972,7 @@ mod gate_tests {
                         generation: 3,
                         reading_hash: fingerprint_bytes(reading.as_bytes()),
                         reading_bytes: reading.len() as u16,
+                        context_hash: input.context_hash(),
                     },
                     candidate_set: candidate_set_fingerprint(&candidates[..model_count]),
                     scores: candidates[..model_count]
@@ -897,7 +986,7 @@ mod gate_tests {
                     state: RerankState::Ready,
                 });
                 let selection =
-                    service.selection(1, 7, 3, reading, local_index, &candidates[..model_count]);
+                    service.selection(1, 7, 3, input, local_index, &candidates[..model_count]);
                 (
                     selection,
                     lock(&service.shared.result).as_ref().unwrap().state,
@@ -908,44 +997,96 @@ mod gate_tests {
 
     #[test]
     fn selection_applies_only_when_the_model_clears_the_margin() {
-        let conversion = Arc::new(ConversionService::from_static_bytes(image()).expect("service"));
-        let service = service(Arc::clone(&conversion));
+        let service = service();
         // 3.0 - 0.0 > 1.7: the model's exact-group winner replaces local.
         assert_eq!(
-            select(&service, &conversion, "かいしゃ", 0, &[0.0, 3.0, -1.0]),
+            select(&service, "かいしゃ", Left::EMPTY, 0, &[0.0, 3.0, -1.0]),
             (Some(1), RerankState::Applied)
         );
         // 1.5 - 0.0 < 1.7: same selection signal, different terminal state.
         assert_eq!(
-            select(&service, &conversion, "かいしゃ", 0, &[0.0, 1.5, -1.0]),
+            select(&service, "かいしゃ", Left::EMPTY, 0, &[0.0, 1.5, -1.0]),
             (None, RerankState::Kept)
         );
     }
 
     #[test]
+    fn standard_worker_routes_by_context_and_gates_against_the_local_slot() {
+        let service = service();
+        let reading = "かいしゃ";
+        let options = ConversionOptions::default();
+        let schedule =
+            |left| service.schedule(1, 7, 3, RerankInput { reading, left }, options, true);
+        let left = Left::from_commit("前文");
+        assert_eq!(schedule(Left::EMPTY), RerankState::Queued);
+        let empty = lock(&service.shared.pending).take().unwrap();
+        assert!(empty.left.encode().is_empty());
+        assert_eq!(
+            select(&service, reading, Left::EMPTY, 1, &[3.0, 1.0, -1.0]),
+            (Some(0), RerankState::Applied)
+        );
+        assert_eq!(schedule(left), RerankState::Queued);
+        let work = lock(&service.shared.pending).take().unwrap();
+        assert_eq!(work.left.encode(), left.encode());
+        let candidates = build_candidates(&service.shared.conversion, &work).unwrap();
+        let frame = encode_request(1, &candidates, &work.left.encode()).unwrap();
+        let Some(Frame::Request { context, .. }) =
+            sakura_rerank_proto::read_frame(&mut frame.as_slice()).unwrap()
+        else {
+            panic!("expected request")
+        };
+        assert_eq!(context.as_ref(), left.encode());
+        assert_eq!(
+            select(&service, reading, left, 1, &[3.0, 1.0, -1.0]),
+            (None, RerankState::Kept)
+        );
+        assert_eq!(
+            select(&service, reading, left, 1, &[4.0, 1.0, -1.0]),
+            (Some(0), RerankState::Applied)
+        );
+        lock(&service.shared.result).as_mut().unwrap().state = RerankState::Ready;
+        let other = RerankInput {
+            reading,
+            left: Left::from_commit("別の前文"),
+        };
+        service
+            .shared
+            .conversion
+            .with_candidates(
+                reading,
+                ConversionOptions {
+                    max_candidates: 3,
+                    ..options
+                },
+                |cs| {
+                    assert_eq!(service.selection(1, 7, 3, other, 1, cs), None);
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
     fn selection_keeps_agreement_and_out_of_prefix_local_choices() {
-        let conversion = Arc::new(ConversionService::from_static_bytes(image()).expect("service"));
-        let service = service(Arc::clone(&conversion));
+        let service = service();
         // The model's argmax is the local choice itself: kept, not applied.
         assert_eq!(
-            select(&service, &conversion, "かいしゃ", 0, &[3.0, 0.5, -1.0]),
+            select(&service, "かいしゃ", Left::EMPTY, 0, &[3.0, 0.5, -1.0]),
             (None, RerankState::Kept)
         );
         // A local index outside the scored prefix is never overridden.
         assert_eq!(
-            select(&service, &conversion, "かいしゃ", 3, &[0.0, 3.0, -1.0]),
+            select(&service, "かいしゃ", Left::EMPTY, 3, &[0.0, 3.0, -1.0]),
             (None, RerankState::Kept)
         );
     }
 
     #[test]
     fn selection_falls_back_when_nothing_is_scorable() {
-        let conversion = Arc::new(ConversionService::from_static_bytes(image()).expect("service"));
-        let service = service(Arc::clone(&conversion));
+        let service = service();
         // A reading the fixture dictionary does not cover produces only
         // fallback candidates, none of which have a neural group.
         assert_eq!(
-            select(&service, &conversion, "ぬぬぬ", 0, &[0.0, 0.0, 0.0]),
+            select(&service, "ぬぬぬ", Left::EMPTY, 0, &[0.0, 0.0, 0.0]),
             (None, RerankState::LocalFallback)
         );
     }

@@ -52,7 +52,16 @@ model was distilled from an ensemble of three models trained on the same rows
 contains learned weights only; no Wikipedia text is included in this
 repository or in the installer.
 
-Attribution: the training text is from Japanese Wikipedia, written by
+The separately trained continuation model
+(`neural/sakura-rerank-tiny-v1/continuation.onnx`, research.5, seed 20260814)
+is distributed under the MIT License with the repository owner's approval
+on 2026-12-18 (#521). Its [training source report](https://github.com/tsuyoshi-otake/sakura-rerank/blob/v0.1.0-research.5/reports/issue-33-expanded-source-v1.json)
+records 89,371,414 characters from the same Japanese Wikipedia dump and
+10,628,674 characters from 546 works made available by
+[Aozora Bunko](https://www.aozora.gr.jp/) and its contributors.
+The installer contains the learned weights and no source texts.
+
+Attribution: the Wikipedia training text is from Japanese Wikipedia, written by
 Wikipedia contributors (https://ja.wikipedia.org/), and is available under the
 Creative Commons Attribution-ShareAlike 4.0 International License
 (https://creativecommons.org/licenses/by-sa/4.0/) and the GNU Free

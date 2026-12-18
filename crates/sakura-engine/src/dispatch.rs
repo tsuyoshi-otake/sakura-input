@@ -1266,7 +1266,10 @@ impl Dispatcher {
                 learning: self.learning.as_deref(),
                 input_history: self.input_history.as_deref(),
                 prediction: self.prediction.as_deref(),
-                long_conversion: self.long_conversion.as_deref(),
+                long_conversion: self
+                    .long_conversion
+                    .as_deref()
+                    .filter(|_| self.neural_reranker_scope != NeuralRerankerScope::Off),
                 long_conversion_owner: self.long_conversion_owner,
                 neural_reranker_scope: self.neural_reranker_scope,
                 prediction_enabled: session.prediction_enabled,
@@ -1278,6 +1281,7 @@ impl Dispatcher {
                 if key.ch.is_some() { "char" } else { "unbound" },
                 Action::name,
             );
+            session.set_continuation_active(services.long_conversion.is_some());
             let mode_before = session.mode();
             let preedit_before = if services.input_history.is_some() {
                 // The persisted before/after fields describe what the user saw,
@@ -2433,14 +2437,20 @@ mod associative_conversion_setting_tests {
     }
 }
 
+fn rerank_input(session: &Session) -> crate::long_conversion::RerankInput<'_> {
+    crate::long_conversion::RerankInput {
+        reading: session.preedit.as_str(),
+        left: session.continuation_left(),
+    }
+}
+
 fn schedule_long_conversion(session_id: SessionId, session: &Session, services: &KeyServices<'_>) {
     let Some(long_conversion) = services.long_conversion else {
         return;
     };
     if !session.host_policy().allows_local_worker() {
-        // Keep this admission check separate from AI/network policy. The
-        // shipped local worker receives only its bounded candidate snapshot;
-        // a future host policy may still choose to disable that local path.
+        // This local worker is independent of AI/network policy. Only ordinary
+        // hosts can supply previous-commit context (see Session).
         return;
     }
     let allow_short_reading = match services.neural_reranker_scope {
@@ -2463,7 +2473,7 @@ fn schedule_long_conversion(session_id: SessionId, session: &Session, services: 
         services.long_conversion_owner,
         session_id,
         session.prediction_generation,
-        session.preedit.as_str(),
+        rerank_input(session),
         options,
         allow_short_reading,
     );
@@ -5907,7 +5917,7 @@ fn begin_conversion(
                                 long_conversion_owner,
                                 session_id,
                                 session.prediction_generation,
-                                session.preedit.as_str(),
+                                rerank_input(session),
                                 preferred,
                                 &candidates[..direct_limit],
                             )
