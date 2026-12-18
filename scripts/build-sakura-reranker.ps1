@@ -152,6 +152,7 @@ try {
         -RuntimeNotices $runtimeNotices `
         -ModelLicense $modelLicense `
         -OutputDirectory $stageDirectory
+    & (Join-Path $PSScriptRoot 'stage-mitsume.ps1') -OutputDirectory $stageDirectory -WorkDirectory $workDirectory
 
     if ([IO.Directory]::Exists($outputDirectory)) {
         [IO.Directory]::Move($outputDirectory, $backupDirectory)

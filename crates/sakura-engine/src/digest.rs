@@ -1,4 +1,4 @@
-//! Windows-owned SHA-256 state for history publication validation.
+//! Windows-owned streaming SHA-256 state for local file validation.
 
 use std::io;
 use windows::Win32::Security::Cryptography::{

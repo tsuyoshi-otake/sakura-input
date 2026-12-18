@@ -14,6 +14,78 @@ use sakura_proto::types::CandidatePresentation;
 use sakura_proto::{CandidateKind, KeyCode, Modifiers, CANDIDATE_PAGE_SIZE};
 
 #[test]
+#[ignore = "requires staged nano and an installed system dictionary"]
+fn nano_worker_navigation_commits_whole_reading() {
+    use crate::long_conversion::LongConversionRuntime;
+    use std::time::{Duration, Instant};
+    let conversion = crate::dictionary::open(&PathBuf::from(
+        std::env::var_os("SAKURA_SYSTEM_DIC").unwrap(),
+    ))
+    .unwrap();
+    let runtime = LongConversionRuntime::start(
+        conversion.clone(),
+        std::env::var_os("SAKURA_NEURAL_WORKER").unwrap().into(),
+        std::env::var_os("SAKURA_NEURAL_MODEL_DIR").unwrap().into(),
+    )
+    .unwrap();
+    let service = runtime.service();
+    let (mut dispatcher, _prediction) =
+        phase_one_prediction_dispatcher(conversion, Arc::new(LearningService::memory()));
+    dispatcher.set_long_conversion(Some(service.clone()));
+    let mut out = OutputBuf::new();
+    let session = create_session(&mut dispatcher, &mut out, "editor.exe");
+    dispatcher.dispatch(
+        &Request::SetInputScope {
+            session,
+            scope: InputScope::Normal,
+        },
+        &mut out,
+    );
+    type_word(
+        &mut dispatcher,
+        session,
+        "kinouhashinnjukuniasobiniikimashita",
+        &mut out,
+    );
+    let state = dispatcher.sessions.get(session).unwrap();
+    assert_eq!(
+        state.preedit.as_str(),
+        "きのうはしんじゅくにあそびにいきました"
+    );
+    let generation = state.prediction_generation;
+    let owner = dispatcher.long_conversion_owner;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut delay = Duration::from_millis(5);
+    while service
+        .generated(owner, session, generation, rerank_input(state))
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "missing generation");
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(100));
+    }
+    for (o, s, g) in [
+        (owner + 1, session, generation),
+        (owner, session + 1, generation),
+        (owner, session, generation + 1),
+    ] {
+        assert!(service.generated(o, s, g, rerank_input(state)).is_none());
+    }
+    let send = |code| Request::SendKey {
+        session,
+        key: named_key(code),
+    };
+    dispatcher.dispatch(&send(KeyCode::Tab), &mut out);
+    assert_eq!(out.candidate_kind(), Some(CandidateKind::Suggestion));
+    assert_eq!(
+        out.candidate(0),
+        Some(("昨日は新宿に遊びに行きました", "Mitsume nano"))
+    );
+    dispatcher.dispatch(&send(KeyCode::Enter), &mut out);
+    assert_eq!(out.commit_text(), Some("昨日は新宿に遊びに行きました"));
+}
+
+#[test]
 #[ignore = "requires the staged release reranker and 2.0.43 dictionary"]
 fn continuation_worker_reaches_real_space_selection_and_commit() {
     use crate::long_conversion::{LongConversionRuntime, RerankState};

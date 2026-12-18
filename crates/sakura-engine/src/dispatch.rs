@@ -2023,6 +2023,34 @@ impl PredictionCacheWork<'_> {
 }
 
 impl PredictionCache {
+    /// Only explicit navigation admits new rows. Preserve every visible
+    /// index, and freeze the page once focused (including click targets).
+    fn include_generated(
+        &mut self,
+        id: SessionId,
+        session: &Session,
+        services: &KeyServices<'_>,
+        service: &LongConversionService,
+    ) {
+        let generation = session.prediction_generation;
+        if !self.attempted_for(id, generation) {
+            return;
+        }
+        let Some(rows) = service.generated(
+            services.long_conversion_owner,
+            id,
+            generation,
+            rerank_input(session),
+        ) else {
+            return;
+        };
+        if !self.has_result {
+            self.result.reset(0, id, generation);
+        }
+        self.result.append_generated(session.preedit.as_str(), rows);
+        self.has_result = self.project_rows(services.normalizer, session.mode);
+    }
+
     /// Project once, before the cache becomes visible to navigation, click,
     /// digit, history deletion and commit. All of them then share one order.
     fn project_rows(&mut self, normalizer: &Normalizer, mode: Mode) -> bool {
@@ -2441,6 +2469,15 @@ fn rerank_input(session: &Session) -> crate::long_conversion::RerankInput<'_> {
     crate::long_conversion::RerankInput {
         reading: session.preedit.as_str(),
         left: session.continuation_left(),
+        generate: session.prediction_enabled
+            && session.suggest_accept == SuggestAccept::Tab
+            && session.romaji.is_empty()
+            && !session.converting
+            && session.scope_classified()
+            && session.scope() == InputScope::Normal
+            && session.cross_commit_bridge().is_none()
+            && !session.shifted_ascii
+            && classify_conversion_input(session) == ConversionInputClass::Ordinary,
     }
 }
 
@@ -4560,6 +4597,13 @@ fn apply_action(
             {
                 out.consumed = false;
             } else {
+                if !session.suggestion_focused && prediction_is_eligible(session, services) {
+                    if let (Some(cache), Some(service)) =
+                        (prediction_cache.apply_mut(), services.long_conversion)
+                    {
+                        cache.include_generated(session_id, session, services, service);
+                    }
+                }
                 let candidates = prediction_cache
                     .candidates(session_id, session.prediction_generation)
                     .unwrap_or_default();

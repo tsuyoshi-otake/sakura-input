@@ -60,7 +60,11 @@ impl Preview {
             max_candidates: Limits::MAX_CANDIDATES,
             ..ConversionOptions::default()
         };
-        let input = || RerankInput { reading, left };
+        let input = || RerankInput {
+            reading,
+            left,
+            generate: false,
+        };
         let mut state = service.schedule(1, 1, generation, input(), options, true);
         if state == RerankState::Queued {
             let deadline = Instant::now() + Duration::from_secs(2);

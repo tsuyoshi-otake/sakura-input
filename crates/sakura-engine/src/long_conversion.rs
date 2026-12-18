@@ -1,17 +1,18 @@
 //! Optional long-reading reranking through the isolated ONNX worker.
 //!
 //! The key path only replaces a one-slot request. Dictionary conversion and
-//! model inference run on this module's single worker thread. Conversion never
+//! reranking run on one thread, with a separate optional generation lane.
+//! Conversion never
 //! waits for it: only an exact owner/session/generation/reading/candidate-set
 //! result can be consumed, otherwise the existing local ranking remains final.
 
-use sakura_rerank_proto::{Candidate as WireCandidate, Frame, Limits, Selection};
-use std::borrow::Cow;
-use std::io::{self, Read, Write};
+#[cfg(test)]
+use sakura_rerank_proto::Frame;
+use sakura_rerank_proto::{Limits, Selection};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,12 @@ use sakura_proto::SessionId;
 use sakura_values::Fingerprint;
 
 use crate::dictionary::ConversionService;
+
+mod nano;
+mod transport;
+use transport::ProcessClient;
+#[cfg(test)]
+use transport::{encode_request, read_worker_response};
 
 /// The engine entry point is also compiled by the separate ime-eval package.
 /// Only the engine library owns feature selection for its optional preview.
@@ -49,6 +56,7 @@ fn preview_only(directory: &Path) -> bool {
 pub(crate) struct RerankInput<'a> {
     pub reading: &'a str,
     pub left: Left,
+    pub generate: bool,
 }
 
 impl RerankInput<'_> {
@@ -98,6 +106,7 @@ struct RequestKey {
 struct WorkRequest {
     key: RequestKey,
     left: Left,
+    generate: bool,
     reading: String,
     options: ConversionOptions,
     /// `false` retains the original long-reading / multi-segment gate.  The
@@ -141,6 +150,7 @@ struct Shared {
     pending: Mutex<Option<WorkRequest>>,
     ready: Condvar,
     result: Mutex<Option<WorkResult>>,
+    generated: nano::Results,
     shutdown: AtomicBool,
     next_owner: AtomicU64,
     next_request: AtomicU64,
@@ -192,6 +202,7 @@ impl LongConversionService {
                 context_hash: input.context_hash(),
             },
             left: input.left,
+            generate: input.generate,
             reading: reading.to_owned(),
             options,
             allow_short_reading,
@@ -315,6 +326,7 @@ impl LongConversionRuntime {
             pending: Mutex::new(None),
             ready: Condvar::new(),
             result: Mutex::new(None),
+            generated: nano::Results::default(),
             shutdown: AtomicBool::new(false),
             next_owner: AtomicU64::new(1),
             next_request: AtomicU64::new(1),
@@ -354,7 +366,11 @@ fn discover_payload(directory: &Path) -> Option<(PathBuf, PathBuf)> {
 
 impl Drop for LongConversionRuntime {
     fn drop(&mut self) {
+        // Change the wait predicate under the same lock as Condvar::wait.
+        let mut pending = lock(&self.service.shared.pending);
         self.service.shared.shutdown.store(true, Ordering::Release);
+        pending.take();
+        drop(pending);
         self.service.shared.ready.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -363,6 +379,7 @@ impl Drop for LongConversionRuntime {
 }
 
 fn worker_loop(shared: Arc<Shared>) {
+    let generator = nano::Generator::start(&shared);
     let mut process: Option<ProcessClient> = None;
     let mut failures = 0u32;
     let mut retry_after = Instant::now();
@@ -382,7 +399,17 @@ fn worker_loop(shared: Arc<Shared>) {
         };
         let Some(work) = work else { continue };
 
-        let Some(candidates) = build_candidates(&shared.conversion, &work) else {
+        let candidates = build_candidates(&shared.conversion, &work);
+        if let Some(generator) = &generator {
+            if work.generate
+                && (work.allow_short_reading
+                    || work.reading.chars().count() >= MINIMUM_LONG_READING_CHARS
+                    || candidates.is_some())
+            {
+                generator.submit(&work);
+            }
+        }
+        let Some(candidates) = candidates else {
             publish_terminal(&shared, &work.key, RerankState::LocalFallback);
             continue;
         };
@@ -495,163 +522,6 @@ fn retry_delay(failures: u32, salt: u64) -> Duration {
     Duration::from_millis((base_ms + jitter).min(8_000))
 }
 
-struct ProcessClient {
-    child: Child,
-    input: ChildStdin,
-    responses: mpsc::Receiver<Result<WorkerResponse, String>>,
-    reader: Option<JoinHandle<()>>,
-}
-
-impl ProcessClient {
-    fn start(worker_path: &Path, model_directory: &Path) -> io::Result<Self> {
-        use std::os::windows::process::CommandExt;
-
-        let mode = "--stdio";
-        #[cfg(feature = "continuation-preview")]
-        let mode = if preview_only(model_directory) {
-            "--preview-stdio"
-        } else {
-            mode
-        };
-        let mut child = Command::new(worker_path)
-            .arg(mode)
-            .arg("--model-dir")
-            .arg(model_directory)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(crate::process_priority::HELPER_CREATION_FLAGS)
-            .spawn()?;
-        let Some(input) = child.stdin.take() else {
-            terminate_child(&mut child);
-            return Err(io::Error::other("neural worker stdin was not piped"));
-        };
-        let Some(mut output) = child.stdout.take() else {
-            terminate_child(&mut child);
-            return Err(io::Error::other("neural worker stdout was not piped"));
-        };
-        let (send, responses) = mpsc::channel();
-        let reader = match thread::Builder::new()
-            .name("sakura-neural-response".to_owned())
-            .spawn(move || loop {
-                let response = read_worker_response(&mut output).map_err(|error| error.to_string());
-                let terminal = response.is_err();
-                if send.send(response).is_err() || terminal {
-                    break;
-                }
-            }) {
-            Ok(reader) => reader,
-            Err(error) => {
-                terminate_child(&mut child);
-                return Err(error);
-            }
-        };
-        Ok(Self {
-            child,
-            input,
-            responses,
-            reader: Some(reader),
-        })
-    }
-
-    fn score(
-        &mut self,
-        request_id: u64,
-        candidates: &[ModelCandidate],
-        context: &[u8],
-    ) -> Result<Vec<CandidateScore>, RerankState> {
-        let frame =
-            encode_request(request_id, candidates, context).map_err(|_| RerankState::Failed)?;
-        self.input
-            .write_all(&frame)
-            .map_err(|_| RerankState::Failed)?;
-        self.input.flush().map_err(|_| RerankState::Failed)?;
-        let response = match self.responses.recv_timeout(WORKER_RESPONSE_TIMEOUT) {
-            Ok(response) => response.map_err(|_| RerankState::Failed)?,
-            Err(mpsc::RecvTimeoutError::Timeout) => return Err(RerankState::TimedOut),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(RerankState::Failed),
-        };
-        if response.request_id != request_id || response.status != 0 {
-            return Err(RerankState::Failed);
-        }
-        Ok(response.scores)
-    }
-}
-
-impl Drop for ProcessClient {
-    fn drop(&mut self) {
-        terminate_child(&mut self.child);
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-    }
-}
-
-fn terminate_child(child: &mut Child) {
-    if child.try_wait().ok().flatten().is_none() {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-}
-
-#[derive(Debug)]
-struct WorkerResponse {
-    request_id: u64,
-    status: u16,
-    scores: Vec<CandidateScore>,
-}
-
-fn encode_request(
-    request_id: u64,
-    candidates: &[ModelCandidate],
-    context: &[u8],
-) -> Result<Vec<u8>, String> {
-    if candidates.is_empty() || candidates.len() > Limits::MAX_CANDIDATES {
-        return Err("neural candidate count is out of bounds".to_owned());
-    }
-    let candidates = candidates
-        .iter()
-        .map(|candidate| WireCandidate {
-            fingerprint: candidate.fingerprint,
-            local_cost: candidate.local_cost.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-            text: Cow::Borrowed(candidate.text.as_str()),
-        })
-        .collect();
-    let frame = Frame::Request {
-        id: request_id,
-        context: Cow::Borrowed(context),
-        candidates,
-    };
-    let mut bytes = Vec::new();
-    sakura_rerank_proto::write_frame(&mut bytes, &frame)
-        .map_err(|error| format!("neural request encode failed: {error}"))?;
-    Ok(bytes)
-}
-fn read_worker_response(input: &mut impl Read) -> io::Result<WorkerResponse> {
-    match sakura_rerank_proto::read_frame(input)? {
-        Some(Frame::Response {
-            id, status, scores, ..
-        }) => Ok(WorkerResponse {
-            request_id: id,
-            status,
-            scores: scores
-                .into_iter()
-                .map(|score| CandidateScore {
-                    fingerprint: score.fingerprint,
-                    log_probability: score.value,
-                })
-                .collect(),
-        }),
-        Some(Frame::Request { .. }) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected rerank response",
-        )),
-        None => Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "missing rerank response",
-        )),
-    }
-}
 fn candidate_fingerprint(candidate: &ConversionCandidate) -> Fingerprint {
     let mut hash = fingerprint_bytes(candidate.text().as_bytes());
     hash = hash_bytes(hash, &candidate.cost.to_le_bytes());
@@ -939,6 +809,7 @@ mod gate_tests {
                 pending: Mutex::new(None),
                 ready: Condvar::new(),
                 result: Mutex::new(None),
+                generated: nano::Results::default(),
                 shutdown: AtomicBool::new(false),
                 next_owner: AtomicU64::new(1),
                 next_request: AtomicU64::new(1),
@@ -957,7 +828,11 @@ mod gate_tests {
         local_index: usize,
         log_probabilities: &[f32],
     ) -> (Option<usize>, RerankState) {
-        let input = RerankInput { reading, left };
+        let input = RerankInput {
+            reading,
+            left,
+            generate: false,
+        };
         let options = ConversionOptions {
             max_candidates: 3,
             ..ConversionOptions::default()
@@ -1019,8 +894,20 @@ mod gate_tests {
         let service = service();
         let reading = "かいしゃ";
         let options = ConversionOptions::default();
-        let schedule =
-            |left| service.schedule(1, 7, 3, RerankInput { reading, left }, options, true);
+        let schedule = |left| {
+            service.schedule(
+                1,
+                7,
+                3,
+                RerankInput {
+                    reading,
+                    left,
+                    generate: false,
+                },
+                options,
+                true,
+            )
+        };
         let left = Left::from_commit("前文");
         assert_eq!(schedule(Left::EMPTY), RerankState::Queued);
         let empty = lock(&service.shared.pending).take().unwrap();
@@ -1050,6 +937,7 @@ mod gate_tests {
         );
         lock(&service.shared.result).as_mut().unwrap().state = RerankState::Ready;
         let other = RerankInput {
+            generate: false,
             reading,
             left: Left::from_commit("別の前文"),
         };

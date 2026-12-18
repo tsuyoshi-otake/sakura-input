@@ -1,5 +1,15 @@
 # Third-party notices
 
+## Mitsume v1 nano
+
+The installer includes [Mitsume v1 nano](https://huggingface.co/sizumita/mitsume-v1-nano/tree/439969321d08f1a198bb0ce77cb933d98b35bd3f)
+and a CPU worker built from [mitsume-engine](https://github.com/sizumita/mitsume-engine/tree/2eb502377e1b4fcb04fdd3fa20f801dca2b86772)
+under Apache-2.0. The adapter is Sakura code. See `mitsume/NOTICES.txt` in the
+installed version or [the bundled notices](models/mitsume/NOTICES.txt) for
+the licenses, including ggml, the embedded Mozc and Unicode data and Rust dependencies.
+
+## Dictionary sources
+
 Sakura Input bundles derived dictionary data from the following pinned
 sources. `data/SOURCES.lock` is the machine-readable source of truth for the
 repository URLs, revisions, source paths, and transformation policy.

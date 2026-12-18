@@ -78,6 +78,8 @@ pub(crate) enum PredictionSource {
     System,
     /// A user dictionary completion.
     User,
+    /// Whole-reading Mitsume output with no dictionary provenance.
+    Generated,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +161,7 @@ impl PredictionResult {
         }
     }
 
-    fn reset(&mut self, sequence: u64, session: SessionId, generation: u64) {
+    pub(super) fn reset(&mut self, sequence: u64, session: SessionId, generation: u64) {
         self.sequence = sequence;
         self.session = session;
         self.generation = generation;
@@ -195,6 +197,24 @@ impl PredictionResult {
             }
         }
         self.len = next;
+    }
+
+    pub(crate) fn append_generated(&mut self, reading: &str, rows: Vec<String>) {
+        for surface in rows {
+            if self.len == MAX_SUGGESTIONS {
+                break;
+            }
+            let mut row = PredictionCandidate {
+                source: PredictionSource::Generated,
+                ..Default::default()
+            };
+            if row.reading.push_str(reading).is_ok()
+                && row.surface.push_str(&surface).is_ok()
+                && row.annotation.push_str("Mitsume nano").is_ok()
+            {
+                self.push(row);
+            }
+        }
     }
 
     fn contains_surface(&self, surface: &str) -> bool {

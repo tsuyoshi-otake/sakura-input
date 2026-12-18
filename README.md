@@ -141,13 +141,15 @@ Password、URL、Email、Digitsの入力スコープ、未分類・未知のス�
 
 ### 任意のローカル長文再順位付け
 
-通常のインストーラーには、変換候補を PC 内で比較する実験的なモデルが2つ入っています。既定では、読みが10文字以上、または先頭候補が3文節以上の通常変換が対象です。`Space` で変換するとき、候補を最大6件まで比較します。`Tab` で選ぶ予測候補には使いません。
+既定では、読みが10文字以上、または変換の先頭候補が3文節以上の通常入力で、PC 内のモデルを使います。`Space` での変換時に Sakura Rerank が候補を最大6件まで比較します。
+
+入力中に `Tab` で予測候補を選ぶときは、Mitsume v1 nano が読み全体から作った候補も、準備ができていれば一覧の空きに最大6件追加します。「Mitsume nano」の行を選び、`Enter` で確定します。既存の候補の順番は変えません。予測入力と Tab での選択が有効な場合に使えます。nano に渡すのは入力中の読みだけです。AVX2、F16C、FMA、BMI2 に対応した x64 CPU が必要です。起動直後や生成が間に合わない場合は従来の候補だけで操作できます。モデルの適用範囲を `off` にすると再順位付けと生成の両方が止まります。
 
 連想変換が有効で、同じ通常の入力欄で直前に確定した文脈を使える場合は `research.5` が働きます。直前の確定1回分の末尾最大64文字を文字 ID にして、同じ PC 内のワーカーに渡します。文末、入力欄の変更、確定取り消しなどで文脈を破棄します。アプリの文書は読み取らず、この機能のために入力内容を保存したり外部へ送信したりしません。文脈を使えない場合は従来の `#29` が候補を比較します。
 
 `sakura_neural_worker.exe` は `neural/sakura-rerank-tiny-v1/` の `model.onnx`（#29）、`continuation.onnx`（research.5）、`manifest.json` を検証します。判定には従来の選択とのスコア差を使い、#29 では 1.7、research.5 では 2.5841786861419678 を超えた場合だけ変更します。 ONNX Runtime はワーカー内だけに読み込みます。文脈や候補が異なる結果、間に合わなかった結果、異常応答は使いません。表示後の並べ替えはせず、ユーザー辞書や明示的な学習、完全一致キャッシュを優先します。[モデルの構成と検証](docs/continuation-preview.md)を参照してください。
 
-`15 MiB`のprivate working-set予算はTSF/engine本体の予算です。任意workerのprocess working setとcold/warm latencyはこの予算に含めず、Sakuraモデルについて別途計測します。モデルは自作物としてMITライセンスで配布承認済みです。一方、既存の評価記録ではGate A未通過で、final holdoutも未使用のため、品質合格を示すものではありません。リリース用payloadは `scripts/build-sakura-reranker.ps1` がモデル、研究manifest、worker、ONNX Runtimeを固定hashで検証して生成します。
+`15 MiB`のprivate working-set予算はTSF/engine本体の予算です。任意workerのprocess working setとcold/warm latencyはこの予算に含めず、Sakuraモデルについて別途計測します。Sakura Rerank の2モデルは自作物としてMITライセンスで配布承認済みです。Mitsume のモデルとエンジンには Apache License 2.0 が適用されます。一方、既存の評価記録ではGate A未通過で、final holdoutも未使用のため、品質合格を示すものではありません。リリース用payloadは `scripts/build-sakura-reranker.ps1` がモデル、研究manifest、worker、ONNX Runtimeを固定hashで検証して生成します。
 
 ## アンインストール
 

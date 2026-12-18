@@ -14,6 +14,9 @@ data/verb-collocation-edges.tsv whitespace=-blank-at-eol
 # The release reranker is a content-addressed runtime artifact. Never apply
 # newline or encoding conversion to its ONNX bytes or reviewed manifest.
 /models/**/*.onnx binary
+/models/mitsume/*.exe binary
+/models/mitsume/*.sha256 text eol=lf
+/models/mitsume/NOTICES.txt text eol=lf
 /models/*/research-manifest.json text eol=lf
 
 # The Issue #93 ranking comparison fixtures and baselines are pinned by
