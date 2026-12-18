@@ -1,17 +1,18 @@
 //! Optional long-reading reranking through the isolated ONNX worker.
 //!
 //! The key path only replaces a one-slot request. Dictionary conversion and
-//! model inference run on this module's single worker thread. Conversion never
+//! reranking run on one thread, with a separate optional generation lane.
+//! Conversion never
 //! waits for it: only an exact owner/session/generation/reading/candidate-set
 //! result can be consumed, otherwise the existing local ranking remains final.
 
-use sakura_rerank_proto::{Candidate as WireCandidate, Frame, Limits, Selection};
-use std::borrow::Cow;
-use std::io::{self, Read, Write};
+#[cfg(test)]
+use sakura_rerank_proto::Frame;
+use sakura_rerank_proto::{Limits, Selection};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -26,9 +27,55 @@ use sakura_values::Fingerprint;
 
 use crate::dictionary::ConversionService;
 
+mod nano;
+mod transport;
+use transport::ProcessClient;
+#[cfg(test)]
+use transport::{encode_request, read_worker_response};
+
+/// The engine entry point is also compiled by the separate ime-eval package.
+/// Only the engine library owns feature selection for its optional preview.
+pub const CONTINUATION_PREVIEW: bool = cfg!(feature = "continuation-preview");
+
+#[cfg(feature = "continuation-preview")]
+pub mod preview;
+
 const MINIMUM_LONG_READING_CHARS: usize = 10;
 const MINIMUM_SEGMENTED_READING_CHARS: usize = 3;
 const WORKER_RESPONSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+use sakura_rerank_proto::continuation::{self, Left};
+
+#[cfg(feature = "continuation-preview")]
+fn preview_only(directory: &Path) -> bool {
+    directory.file_name() == Some(continuation::DIRECTORY.as_ref())
+}
+
+/// Empty context selects the #29 model. The worker and engine choose from
+/// the same immutable snapshot and never apply the other model's threshold.
+pub(crate) struct RerankInput<'a> {
+    pub reading: &'a str,
+    pub left: Left,
+    pub generate: bool,
+}
+
+impl RerankInput<'_> {
+    fn margin(&self) -> f64 {
+        if self.left == Left::EMPTY {
+            Selection::LOCAL_OVERRIDE_MARGIN
+        } else {
+            continuation::CUTOFF
+        }
+    }
+
+    fn context_hash(&self) -> u64 {
+        self.left
+            .encoded_bytes()
+            .fold(0xCBF2_9CE4_8422_2325, |hash, byte| {
+                hash_bytes(hash, &[byte])
+            })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RerankState {
@@ -52,17 +99,26 @@ struct RequestKey {
     generation: u64,
     reading_hash: u64,
     reading_bytes: u16,
+    context_hash: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct WorkRequest {
     key: RequestKey,
+    left: Left,
+    generate: bool,
     reading: String,
     options: ConversionOptions,
     /// `false` retains the original long-reading / multi-segment gate.  The
     /// all-normal-conversions setting may opt into otherwise short readings,
     /// but never widens the worker's candidate-count or frame-size limits.
     allow_short_reading: bool,
+}
+
+impl std::fmt::Debug for WorkRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkRequest(<redacted>)")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +150,7 @@ struct Shared {
     pending: Mutex<Option<WorkRequest>>,
     ready: Condvar,
     result: Mutex<Option<WorkResult>>,
+    generated: nano::Results,
     shutdown: AtomicBool,
     next_owner: AtomicU64,
     next_request: AtomicU64,
@@ -106,6 +163,14 @@ pub struct LongConversionService {
 }
 
 impl LongConversionService {
+    #[cfg(all(test, feature = "dev-fixtures"))]
+    pub(crate) fn test_result_state(&self, generation: u64) -> Option<RerankState> {
+        lock(&self.shared.result)
+            .as_ref()
+            .filter(|r| r.key.generation == generation)
+            .map(|r| r.state)
+    }
+
     pub fn allocate_owner(&self) -> u64 {
         self.shared.next_owner.fetch_add(1, Ordering::Relaxed)
     }
@@ -115,11 +180,16 @@ impl LongConversionService {
         owner: u64,
         session: SessionId,
         generation: u64,
-        reading: &str,
+        input: RerankInput<'_>,
         options: ConversionOptions,
         allow_short_reading: bool,
     ) -> RerankState {
+        let reading = input.reading;
         if !reading_is_eligible(reading, allow_short_reading) || reading.len() > u16::MAX as usize {
+            return RerankState::NotEligible;
+        }
+        #[cfg(feature = "continuation-preview")]
+        if input.left == Left::EMPTY && preview_only(&self.shared.model_directory) {
             return RerankState::NotEligible;
         }
         let request = WorkRequest {
@@ -129,7 +199,10 @@ impl LongConversionService {
                 generation,
                 reading_hash: fingerprint_bytes(reading.as_bytes()),
                 reading_bytes: reading.len() as u16,
+                context_hash: input.context_hash(),
             },
+            left: input.left,
+            generate: input.generate,
             reading: reading.to_owned(),
             options,
             allow_short_reading,
@@ -148,16 +221,18 @@ impl LongConversionService {
         owner: u64,
         session: SessionId,
         generation: u64,
-        reading: &str,
+        input: RerankInput<'_>,
         local_index: usize,
         candidates: &[ConversionCandidate],
     ) -> Option<usize> {
+        let reading = input.reading;
         let expected_key = RequestKey {
             owner,
             session,
             generation,
             reading_hash: fingerprint_bytes(reading.as_bytes()),
             reading_bytes: u16::try_from(reading.len()).ok()?,
+            context_hash: input.context_hash(),
         };
         let mut result = lock(&self.shared.result);
         let result = result.as_mut()?;
@@ -184,7 +259,7 @@ impl LongConversionService {
         match neural_gated_choice(
             model_count,
             local_index,
-            Selection::LOCAL_OVERRIDE_MARGIN,
+            input.margin(),
             |index| scores[index].log_probability,
             |index| candidates[index].evidence_class().neural_group(),
         ) {
@@ -251,6 +326,7 @@ impl LongConversionRuntime {
             pending: Mutex::new(None),
             ready: Condvar::new(),
             result: Mutex::new(None),
+            generated: nano::Results::default(),
             shutdown: AtomicBool::new(false),
             next_owner: AtomicU64::new(1),
             next_request: AtomicU64::new(1),
@@ -272,16 +348,29 @@ impl LongConversionRuntime {
 
 fn discover_payload(directory: &Path) -> Option<(PathBuf, PathBuf)> {
     let worker = directory.join("sakura_neural_worker.exe");
+    #[cfg(feature = "continuation-preview")]
+    {
+        let preview = directory.join("neural").join(continuation::DIRECTORY);
+        if preview.is_dir() {
+            return (worker.is_file() && preview.join("model.onnx").is_file())
+                .then_some((worker, preview));
+        }
+    }
     let model = directory.join("neural").join("sakura-rerank-tiny-v1");
     (worker.is_file()
         && model.join("model.onnx").is_file()
+        && model.join(continuation::MODEL_FILE).is_file()
         && model.join("manifest.json").is_file())
     .then_some((worker, model))
 }
 
 impl Drop for LongConversionRuntime {
     fn drop(&mut self) {
+        // Change the wait predicate under the same lock as Condvar::wait.
+        let mut pending = lock(&self.service.shared.pending);
         self.service.shared.shutdown.store(true, Ordering::Release);
+        pending.take();
+        drop(pending);
         self.service.shared.ready.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -290,6 +379,7 @@ impl Drop for LongConversionRuntime {
 }
 
 fn worker_loop(shared: Arc<Shared>) {
+    let generator = nano::Generator::start(&shared);
     let mut process: Option<ProcessClient> = None;
     let mut failures = 0u32;
     let mut retry_after = Instant::now();
@@ -309,7 +399,17 @@ fn worker_loop(shared: Arc<Shared>) {
         };
         let Some(work) = work else { continue };
 
-        let Some(candidates) = build_candidates(&shared.conversion, &work) else {
+        let candidates = build_candidates(&shared.conversion, &work);
+        if let Some(generator) = &generator {
+            if work.generate
+                && (work.allow_short_reading
+                    || work.reading.chars().count() >= MINIMUM_LONG_READING_CHARS
+                    || candidates.is_some())
+            {
+                generator.submit(&work);
+            }
+        }
+        let Some(candidates) = candidates else {
             publish_terminal(&shared, &work.key, RerankState::LocalFallback);
             continue;
         };
@@ -331,10 +431,11 @@ fn worker_loop(shared: Arc<Shared>) {
         }
 
         let request_id = shared.next_request.fetch_add(1, Ordering::Relaxed);
-        let response = process
-            .as_mut()
-            .expect("process was initialized")
-            .score(request_id, &candidates);
+        let response = process.as_mut().expect("process was initialized").score(
+            request_id,
+            &candidates,
+            &work.left.encode(),
+        );
         match response {
             Ok(scores) if scores.len() == candidates.len() => {
                 failures = 0;
@@ -421,150 +522,6 @@ fn retry_delay(failures: u32, salt: u64) -> Duration {
     Duration::from_millis((base_ms + jitter).min(8_000))
 }
 
-struct ProcessClient {
-    child: Child,
-    input: ChildStdin,
-    responses: mpsc::Receiver<Result<WorkerResponse, String>>,
-    reader: Option<JoinHandle<()>>,
-}
-
-impl ProcessClient {
-    fn start(worker_path: &Path, model_directory: &Path) -> io::Result<Self> {
-        use std::os::windows::process::CommandExt;
-
-        let mut child = Command::new(worker_path)
-            .arg("--stdio")
-            .arg("--model-dir")
-            .arg(model_directory)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(crate::process_priority::HELPER_CREATION_FLAGS)
-            .spawn()?;
-        let Some(input) = child.stdin.take() else {
-            terminate_child(&mut child);
-            return Err(io::Error::other("neural worker stdin was not piped"));
-        };
-        let Some(mut output) = child.stdout.take() else {
-            terminate_child(&mut child);
-            return Err(io::Error::other("neural worker stdout was not piped"));
-        };
-        let (send, responses) = mpsc::channel();
-        let reader = match thread::Builder::new()
-            .name("sakura-neural-response".to_owned())
-            .spawn(move || loop {
-                let response = read_worker_response(&mut output).map_err(|error| error.to_string());
-                let terminal = response.is_err();
-                if send.send(response).is_err() || terminal {
-                    break;
-                }
-            }) {
-            Ok(reader) => reader,
-            Err(error) => {
-                terminate_child(&mut child);
-                return Err(error);
-            }
-        };
-        Ok(Self {
-            child,
-            input,
-            responses,
-            reader: Some(reader),
-        })
-    }
-
-    fn score(
-        &mut self,
-        request_id: u64,
-        candidates: &[ModelCandidate],
-    ) -> Result<Vec<CandidateScore>, RerankState> {
-        let frame = encode_request(request_id, candidates).map_err(|_| RerankState::Failed)?;
-        self.input
-            .write_all(&frame)
-            .map_err(|_| RerankState::Failed)?;
-        self.input.flush().map_err(|_| RerankState::Failed)?;
-        let response = match self.responses.recv_timeout(WORKER_RESPONSE_TIMEOUT) {
-            Ok(response) => response.map_err(|_| RerankState::Failed)?,
-            Err(mpsc::RecvTimeoutError::Timeout) => return Err(RerankState::TimedOut),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(RerankState::Failed),
-        };
-        if response.request_id != request_id || response.status != 0 {
-            return Err(RerankState::Failed);
-        }
-        Ok(response.scores)
-    }
-}
-
-impl Drop for ProcessClient {
-    fn drop(&mut self) {
-        terminate_child(&mut self.child);
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-    }
-}
-
-fn terminate_child(child: &mut Child) {
-    if child.try_wait().ok().flatten().is_none() {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-}
-
-#[derive(Debug)]
-struct WorkerResponse {
-    request_id: u64,
-    status: u16,
-    scores: Vec<CandidateScore>,
-}
-
-fn encode_request(request_id: u64, candidates: &[ModelCandidate]) -> Result<Vec<u8>, String> {
-    if candidates.is_empty() || candidates.len() > Limits::MAX_CANDIDATES {
-        return Err("neural candidate count is out of bounds".to_owned());
-    }
-    let candidates = candidates
-        .iter()
-        .map(|candidate| WireCandidate {
-            fingerprint: candidate.fingerprint,
-            local_cost: candidate.local_cost.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-            text: Cow::Borrowed(candidate.text.as_str()),
-        })
-        .collect();
-    let frame = Frame::Request {
-        id: request_id,
-        context: Cow::Borrowed(&[]),
-        candidates,
-    };
-    let mut bytes = Vec::new();
-    sakura_rerank_proto::write_frame(&mut bytes, &frame)
-        .map_err(|error| format!("neural request encode failed: {error}"))?;
-    Ok(bytes)
-}
-fn read_worker_response(input: &mut impl Read) -> io::Result<WorkerResponse> {
-    match sakura_rerank_proto::read_frame(input)? {
-        Some(Frame::Response {
-            id, status, scores, ..
-        }) => Ok(WorkerResponse {
-            request_id: id,
-            status,
-            scores: scores
-                .into_iter()
-                .map(|score| CandidateScore {
-                    fingerprint: score.fingerprint,
-                    log_probability: score.value,
-                })
-                .collect(),
-        }),
-        Some(Frame::Request { .. }) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected rerank response",
-        )),
-        None => Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "missing rerank response",
-        )),
-    }
-}
 fn candidate_fingerprint(candidate: &ConversionCandidate) -> Fingerprint {
     let mut hash = fingerprint_bytes(candidate.text().as_bytes());
     hash = hash_bytes(hash, &candidate.cost.to_le_bytes());
@@ -780,6 +737,8 @@ mod tests {
         std::fs::write(sakura.join("model.onnx"), b"model").unwrap();
         assert!(discover_payload(&root).is_none());
         std::fs::write(sakura.join("manifest.json"), b"manifest").unwrap();
+        assert!(discover_payload(&root).is_none());
+        std::fs::write(sakura.join(continuation::MODEL_FILE), b"continuation").unwrap();
         assert_eq!(
             discover_payload(&root),
             Some((root.join("sakura_neural_worker.exe"), sakura))
@@ -841,15 +800,16 @@ mod gate_tests {
         )
     }
 
-    fn service(conversion: Arc<ConversionService>) -> LongConversionService {
+    fn service() -> LongConversionService {
         LongConversionService {
             shared: Arc::new(Shared {
-                conversion,
+                conversion: Arc::new(ConversionService::from_static_bytes(image()).unwrap()),
                 worker_path: PathBuf::new(),
                 model_directory: PathBuf::new(),
                 pending: Mutex::new(None),
                 ready: Condvar::new(),
                 result: Mutex::new(None),
+                generated: nano::Results::default(),
                 shutdown: AtomicBool::new(false),
                 next_owner: AtomicU64::new(1),
                 next_request: AtomicU64::new(1),
@@ -863,16 +823,23 @@ mod gate_tests {
     /// positionally to the three exact candidates.
     fn select(
         service: &LongConversionService,
-        conversion: &ConversionService,
         reading: &str,
+        left: Left,
         local_index: usize,
         log_probabilities: &[f32],
     ) -> (Option<usize>, RerankState) {
+        let input = RerankInput {
+            reading,
+            left,
+            generate: false,
+        };
         let options = ConversionOptions {
             max_candidates: 3,
             ..ConversionOptions::default()
         };
-        conversion
+        service
+            .shared
+            .conversion
             .with_candidates(reading, options, |candidates| {
                 let model_count = candidates.len().min(Limits::MAX_CANDIDATES);
                 assert!(model_count >= 2, "fixture must produce >= 2 candidates");
@@ -884,6 +851,7 @@ mod gate_tests {
                         generation: 3,
                         reading_hash: fingerprint_bytes(reading.as_bytes()),
                         reading_bytes: reading.len() as u16,
+                        context_hash: input.context_hash(),
                     },
                     candidate_set: candidate_set_fingerprint(&candidates[..model_count]),
                     scores: candidates[..model_count]
@@ -897,7 +865,7 @@ mod gate_tests {
                     state: RerankState::Ready,
                 });
                 let selection =
-                    service.selection(1, 7, 3, reading, local_index, &candidates[..model_count]);
+                    service.selection(1, 7, 3, input, local_index, &candidates[..model_count]);
                 (
                     selection,
                     lock(&service.shared.result).as_ref().unwrap().state,
@@ -908,44 +876,109 @@ mod gate_tests {
 
     #[test]
     fn selection_applies_only_when_the_model_clears_the_margin() {
-        let conversion = Arc::new(ConversionService::from_static_bytes(image()).expect("service"));
-        let service = service(Arc::clone(&conversion));
+        let service = service();
         // 3.0 - 0.0 > 1.7: the model's exact-group winner replaces local.
         assert_eq!(
-            select(&service, &conversion, "かいしゃ", 0, &[0.0, 3.0, -1.0]),
+            select(&service, "かいしゃ", Left::EMPTY, 0, &[0.0, 3.0, -1.0]),
             (Some(1), RerankState::Applied)
         );
         // 1.5 - 0.0 < 1.7: same selection signal, different terminal state.
         assert_eq!(
-            select(&service, &conversion, "かいしゃ", 0, &[0.0, 1.5, -1.0]),
+            select(&service, "かいしゃ", Left::EMPTY, 0, &[0.0, 1.5, -1.0]),
             (None, RerankState::Kept)
         );
     }
 
     #[test]
+    fn standard_worker_routes_by_context_and_gates_against_the_local_slot() {
+        let service = service();
+        let reading = "かいしゃ";
+        let options = ConversionOptions::default();
+        let schedule = |left| {
+            service.schedule(
+                1,
+                7,
+                3,
+                RerankInput {
+                    reading,
+                    left,
+                    generate: false,
+                },
+                options,
+                true,
+            )
+        };
+        let left = Left::from_commit("前文");
+        assert_eq!(schedule(Left::EMPTY), RerankState::Queued);
+        let empty = lock(&service.shared.pending).take().unwrap();
+        assert!(empty.left.encode().is_empty());
+        assert_eq!(
+            select(&service, reading, Left::EMPTY, 1, &[3.0, 1.0, -1.0]),
+            (Some(0), RerankState::Applied)
+        );
+        assert_eq!(schedule(left), RerankState::Queued);
+        let work = lock(&service.shared.pending).take().unwrap();
+        assert_eq!(work.left.encode(), left.encode());
+        let candidates = build_candidates(&service.shared.conversion, &work).unwrap();
+        let frame = encode_request(1, &candidates, &work.left.encode()).unwrap();
+        let Some(Frame::Request { context, .. }) =
+            sakura_rerank_proto::read_frame(&mut frame.as_slice()).unwrap()
+        else {
+            panic!("expected request")
+        };
+        assert_eq!(context.as_ref(), left.encode());
+        assert_eq!(
+            select(&service, reading, left, 1, &[3.0, 1.0, -1.0]),
+            (None, RerankState::Kept)
+        );
+        assert_eq!(
+            select(&service, reading, left, 1, &[4.0, 1.0, -1.0]),
+            (Some(0), RerankState::Applied)
+        );
+        lock(&service.shared.result).as_mut().unwrap().state = RerankState::Ready;
+        let other = RerankInput {
+            generate: false,
+            reading,
+            left: Left::from_commit("別の前文"),
+        };
+        service
+            .shared
+            .conversion
+            .with_candidates(
+                reading,
+                ConversionOptions {
+                    max_candidates: 3,
+                    ..options
+                },
+                |cs| {
+                    assert_eq!(service.selection(1, 7, 3, other, 1, cs), None);
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
     fn selection_keeps_agreement_and_out_of_prefix_local_choices() {
-        let conversion = Arc::new(ConversionService::from_static_bytes(image()).expect("service"));
-        let service = service(Arc::clone(&conversion));
+        let service = service();
         // The model's argmax is the local choice itself: kept, not applied.
         assert_eq!(
-            select(&service, &conversion, "かいしゃ", 0, &[3.0, 0.5, -1.0]),
+            select(&service, "かいしゃ", Left::EMPTY, 0, &[3.0, 0.5, -1.0]),
             (None, RerankState::Kept)
         );
         // A local index outside the scored prefix is never overridden.
         assert_eq!(
-            select(&service, &conversion, "かいしゃ", 3, &[0.0, 3.0, -1.0]),
+            select(&service, "かいしゃ", Left::EMPTY, 3, &[0.0, 3.0, -1.0]),
             (None, RerankState::Kept)
         );
     }
 
     #[test]
     fn selection_falls_back_when_nothing_is_scorable() {
-        let conversion = Arc::new(ConversionService::from_static_bytes(image()).expect("service"));
-        let service = service(Arc::clone(&conversion));
+        let service = service();
         // A reading the fixture dictionary does not cover produces only
         // fallback candidates, none of which have a neural group.
         assert_eq!(
-            select(&service, &conversion, "ぬぬぬ", 0, &[0.0, 0.0, 0.0]),
+            select(&service, "ぬぬぬ", Left::EMPTY, 0, &[0.0, 0.0, 0.0]),
             (None, RerankState::LocalFallback)
         );
     }

@@ -8,7 +8,7 @@ on:
       tag:
         description: Existing release tag (must match Cargo version)
         required: true
-        default: v2.0.43
+        default: v2.0.44
 
 permissions:
   contents: read
@@ -217,6 +217,23 @@ jobs:
         shell: pwsh
         run: ./scripts/build-installer.ps1
 
+      - name: Check both packaged rerankers in the release worker
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $root = 'artifacts/release/neural-payload'
+          $model = "$root/neural/sakura-rerank-tiny-v1"
+          $probe = & "$root/sakura_neural_worker.exe" --probe --model-dir $model
+          if ($LASTEXITCODE -ne 0) { throw 'Release worker rejected the staged models' }
+          $info = $probe | ConvertFrom-Json
+          $manifest = Get-Content "$model/manifest.json" -Raw | ConvertFrom-Json
+          if ($info.model_sha256 -cne $manifest.files[0].sha256 -or
+              $info.continuation.model -cne 'Sakura-Rerank-Continuation-research.5' -or
+              $info.continuation.model_sha256 -cne $manifest.continuation.sha256 -or
+              $info.continuation.cutoff -ne $manifest.continuation.cutoff) {
+            throw 'Worker did not confirm both models and the continuation cutoff'
+          }
+
       - name: Prove source checkout remained clean
         shell: pwsh
         run: |
@@ -257,6 +274,8 @@ jobs:
             'scripts/inflection-detail-report.ps1',
             'scripts/build-sakura-reranker.ps1',
             'scripts/stage-sakura-rerank.ps1',
+            'scripts/stage-mitsume.ps1',
+            'models/mitsume/runtime.sha256',
             'scripts/sign-release.ps1',
             'scripts/write-release-manifest.ps1',
             'scripts/sign-update-manifest.ps1',
@@ -468,6 +487,8 @@ jobs:
             'scripts/inflection-detail-report.ps1',
             'scripts/build-sakura-reranker.ps1',
             'scripts/stage-sakura-rerank.ps1',
+            'scripts/stage-mitsume.ps1',
+            'models/mitsume/runtime.sha256',
             'scripts/sign-release.ps1',
             'scripts/write-release-manifest.ps1',
             'scripts/sign-update-manifest.ps1',
@@ -622,10 +643,12 @@ jobs:
           foreach ($name in @('sakura_tsf.dll', 'sakura_engine.exe', 'sakura_ai_worker.exe', 'sakura_renderer.exe', 'sakura_pad_session.exe', 'sakura_regtool.exe', 'sakura_logon.exe', 'sakura_settings.exe', 'sakura_settings_payload.exe', 'sakura_neural_worker.exe')) {
             [IO.File]::Copy((Join-Path $release $name), (Join-Path 'release-bundle/payload' $name), $true)
           }
+          Copy-Item -LiteralPath 'artifacts/release/neural-payload/mitsume' -Destination 'release-bundle/payload/mitsume' -Recurse
           [IO.Directory]::CreateDirectory('release-bundle/payload/neural/sakura-rerank-tiny-v1') | Out-Null
           [IO.Directory]::CreateDirectory('release-bundle/payload/licenses') | Out-Null
           [IO.File]::Copy('artifacts/release/neural-payload/onnxruntime.dll', 'release-bundle/payload/onnxruntime.dll', $true)
           [IO.File]::Copy('artifacts/release/neural-payload/neural/sakura-rerank-tiny-v1/model.onnx', 'release-bundle/payload/neural/sakura-rerank-tiny-v1/model.onnx', $true)
+          [IO.File]::Copy('artifacts/release/neural-payload/neural/sakura-rerank-tiny-v1/continuation.onnx', 'release-bundle/payload/neural/sakura-rerank-tiny-v1/continuation.onnx', $true)
           [IO.File]::Copy('artifacts/release/neural-payload/neural/sakura-rerank-tiny-v1/manifest.json', 'release-bundle/payload/neural/sakura-rerank-tiny-v1/manifest.json', $true)
           foreach ($name in @('onnxruntime-MIT.txt', 'onnxruntime-ThirdPartyNotices.txt', 'sakura-rerank-tiny-v1-MIT.txt')) {
             [IO.File]::Copy((Join-Path 'artifacts/release/neural-payload/licenses' $name), (Join-Path 'release-bundle/payload/licenses' $name), $true)

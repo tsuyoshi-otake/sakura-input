@@ -8,9 +8,11 @@ use std::{
 };
 
 use ort::{
-    session::{builder::GraphOptimizationLevel, Session},
+    session::{builder::GraphOptimizationLevel, Session, SessionOutputs},
     value::{Tensor, TensorElementType, ValueType},
 };
+
+pub(crate) mod continuation;
 
 pub const CONTEXT_LENGTH: usize = 64;
 pub const READING_LENGTH: usize = 32;
@@ -22,6 +24,7 @@ static ORT_INITIALIZED: OnceLock<Result<(), ()>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
+    ContinuationModel,
     CurrentExecutable,
     MissingExecutableParent,
     OrtInitialize,
@@ -38,6 +41,9 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
+            Self::ContinuationModel => {
+                "local continuation model is unavailable or does not match its pin"
+            }
             Self::CurrentExecutable => "unable to resolve worker executable",
             Self::MissingExecutableParent => "worker executable has no parent directory",
             Self::OrtInitialize => "unable to initialize ONNX Runtime",
@@ -102,23 +108,8 @@ impl ModelRuntime {
     }
 
     fn load_from(model_bytes: &[u8], executable: &Path) -> Result<Self, Error> {
-        initialize_ort(executable)?;
-        let session = Session::builder()
-            .map_err(|_| Error::SessionBuild)?
-            .with_intra_threads(1)
-            .map_err(|_| Error::SessionBuild)?
-            .with_inter_threads(1)
-            .map_err(|_| Error::SessionBuild)?
-            .with_parallel_execution(false)
-            .map_err(|_| Error::SessionBuild)?
-            .with_optimization_level(GraphOptimizationLevel::Level2)
-            .map_err(|_| Error::SessionBuild)?
-            .commit_from_memory(model_bytes)
-            .map_err(|_| Error::SessionBuild)?;
-        validate_ort_contract(&session)?;
-        Ok(Self {
-            session: Mutex::new(session),
-        })
+        let session = load_session(model_bytes, executable, validate_model_contract)?;
+        Ok(Self { session })
     }
 
     pub fn scores(&self, inputs: &Inputs, deadline: Instant) -> Result<Vec<f32>, Error> {
@@ -157,19 +148,23 @@ impl ModelRuntime {
                 "candidate_mask" => candidate_mask,
             ])
             .map_err(|_| Error::Inference)?;
-        check_deadline(deadline)?;
-        let output = outputs.get("scores").ok_or(Error::OutputContract)?;
-        let (shape, values) = output
-            .try_extract_tensor::<f32>()
-            .map_err(|_| Error::OutputContract)?;
-        if shape.as_ref() != [1, TOP_K as i64] || values.len() != TOP_K {
-            return Err(Error::OutputContract);
-        }
-        if values.iter().any(|value| !value.is_finite()) {
-            return Err(Error::OutputNonFinite);
-        }
-        Ok(values.to_vec())
+        extract_scores(&outputs, deadline)
     }
+}
+
+fn extract_scores(outputs: &SessionOutputs<'_>, deadline: Instant) -> Result<Vec<f32>, Error> {
+    check_deadline(deadline)?;
+    let output = outputs.get("scores").ok_or(Error::OutputContract)?;
+    let (shape, values) = output
+        .try_extract_tensor::<f32>()
+        .map_err(|_| Error::OutputContract)?;
+    if shape.as_ref() != [1, TOP_K as i64] || values.len() != TOP_K {
+        return Err(Error::OutputContract);
+    }
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(Error::OutputNonFinite);
+    }
+    Ok(values.to_vec())
 }
 
 pub fn sibling_dll(executable: &Path) -> Result<PathBuf, Error> {
@@ -186,7 +181,24 @@ fn initialize_ort(executable: &Path) -> Result<(), Error> {
     result.as_ref().map_err(|_| Error::OrtInitialize).copied()
 }
 
-fn validate_ort_contract(session: &Session) -> Result<(), Error> {
+fn load_session(
+    model_bytes: &[u8],
+    executable: &Path,
+    validate: fn(&[TensorMetadata<'_>], &[TensorMetadata<'_>]) -> Result<(), Error>,
+) -> Result<Mutex<Session>, Error> {
+    initialize_ort(executable)?;
+    let session = Session::builder()
+        .map_err(|_| Error::SessionBuild)?
+        .with_intra_threads(1)
+        .map_err(|_| Error::SessionBuild)?
+        .with_inter_threads(1)
+        .map_err(|_| Error::SessionBuild)?
+        .with_parallel_execution(false)
+        .map_err(|_| Error::SessionBuild)?
+        .with_optimization_level(GraphOptimizationLevel::Level2)
+        .map_err(|_| Error::SessionBuild)?
+        .commit_from_memory(model_bytes)
+        .map_err(|_| Error::SessionBuild)?;
     let inputs = session
         .inputs()
         .iter()
@@ -197,7 +209,8 @@ fn validate_ort_contract(session: &Session) -> Result<(), Error> {
         .iter()
         .map(outlet_metadata)
         .collect::<Result<Vec<_>, _>>()?;
-    validate_model_contract(&inputs, &outputs)
+    validate(&inputs, &outputs)?;
+    Ok(Mutex::new(session))
 }
 
 fn outlet_metadata(outlet: &ort::value::Outlet) -> Result<TensorMetadata<'_>, Error> {

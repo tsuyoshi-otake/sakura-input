@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "dictc"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "dictc-core",
  "sakura-core",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "dictc-core"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "flate2",
  "quick-xml",
@@ -427,11 +427,11 @@ checksum = "60a357793950651c4ed0f3f52338f53b2f809f32d83a07f72909fa13e4c6c1e3"
 
 [[package]]
 name = "sakura-ai-proto"
-version = "2.0.43"
+version = "2.0.44"
 
 [[package]]
 name = "sakura-ai-worker"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "sakura-ai-proto",
  "serde_json",
@@ -440,18 +440,18 @@ dependencies = [
 
 [[package]]
 name = "sakura-candidate-sweep"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "sakura-core",
 ]
 
 [[package]]
 name = "sakura-context-proto"
-version = "2.0.43"
+version = "2.0.44"
 
 [[package]]
 name = "sakura-context-research"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "sakura-context-proto",
  "sakura-values",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "sakura-conversion-eval"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "dictc-core",
  "sakura-core",
@@ -473,14 +473,14 @@ dependencies = [
 
 [[package]]
 name = "sakura-core"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "sakura-values",
 ]
 
 [[package]]
 name = "sakura-engine"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "dictc-core",
  "sakura-ai-proto",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "sakura-ime-eval"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "dictc-core",
  "sakura-core",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "sakura-install-maintenance"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "sakura-reg",
  "windows",
@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "sakura-ipc"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "sakura-proto",
  "windows",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "sakura-logon"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "sakura-install-maintenance",
  "sakura-reg",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "sakura-neural-worker"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "ort",
  "sakura-rerank-proto",
@@ -551,18 +551,18 @@ dependencies = [
 
 [[package]]
 name = "sakura-oracles"
-version = "2.0.43"
+version = "2.0.44"
 
 [[package]]
 name = "sakura-pad-session-proto"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "zeroize",
 ]
 
 [[package]]
 name = "sakura-pad-worker"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -576,14 +576,14 @@ dependencies = [
 
 [[package]]
 name = "sakura-proto"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "sakura-values",
 ]
 
 [[package]]
 name = "sakura-reg"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "windows",
  "windows-core",
@@ -591,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "sakura-regtool"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "sakura-install-maintenance",
  "sakura-ipc",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "sakura-renderer"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "sakura-ipc",
  "sakura-pad-session-proto",
@@ -614,14 +614,14 @@ dependencies = [
 
 [[package]]
 name = "sakura-rerank-proto"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "sakura-values",
 ]
 
 [[package]]
 name = "sakura-settings"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "sakura-ai-proto",
  "sakura-core",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "sakura-store"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "sakura-values",
  "windows",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "sakura-tsf"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "sakura-ipc",
  "sakura-proto",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "sakura-user-prefs"
-version = "2.0.43"
+version = "2.0.44"
 dependencies = [
  "sakura-reg",
  "windows",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "sakura-values"
-version = "2.0.43"
+version = "2.0.44"
 
 [[package]]
 name = "serde"

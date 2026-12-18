@@ -33,6 +33,7 @@ pub(crate) mod correction;
 #[path = "../tests/unit/developer_history_order_tests.rs"]
 mod developer_history_order;
 pub mod dictionary;
+mod digest;
 pub mod dispatch;
 pub mod event_log;
 pub mod fault_injection;

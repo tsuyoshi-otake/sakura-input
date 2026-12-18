@@ -1,5 +1,15 @@
 # Third-party notices
 
+## Mitsume v1 nano
+
+The installer includes [Mitsume v1 nano](https://huggingface.co/sizumita/mitsume-v1-nano/tree/439969321d08f1a198bb0ce77cb933d98b35bd3f)
+and a CPU worker built from [mitsume-engine](https://github.com/sizumita/mitsume-engine/tree/2eb502377e1b4fcb04fdd3fa20f801dca2b86772)
+under Apache-2.0. The adapter is Sakura code. See `mitsume/NOTICES.txt` in the
+installed version or [the bundled notices](models/mitsume/NOTICES.txt) for
+the licenses, including ggml, the embedded Mozc and Unicode data and Rust dependencies.
+
+## Dictionary sources
+
 Sakura Input bundles derived dictionary data from the following pinned
 sources. `data/SOURCES.lock` is the machine-readable source of truth for the
 repository URLs, revisions, source paths, and transformation policy.
@@ -52,7 +62,16 @@ model was distilled from an ensemble of three models trained on the same rows
 contains learned weights only; no Wikipedia text is included in this
 repository or in the installer.
 
-Attribution: the training text is from Japanese Wikipedia, written by
+The separately trained continuation model
+(`neural/sakura-rerank-tiny-v1/continuation.onnx`, research.5, seed 20260814)
+is distributed under the MIT License with the repository owner's approval
+on 2026-12-18 (#521). Its [training source report](https://github.com/tsuyoshi-otake/sakura-rerank/blob/v0.1.0-research.5/reports/issue-33-expanded-source-v1.json)
+records 89,371,414 characters from the same Japanese Wikipedia dump and
+10,628,674 characters from 546 works made available by
+[Aozora Bunko](https://www.aozora.gr.jp/) and its contributors.
+The installer contains the learned weights and no source texts.
+
+Attribution: the Wikipedia training text is from Japanese Wikipedia, written by
 Wikipedia contributors (https://ja.wikipedia.org/), and is available under the
 Creative Commons Attribution-ShareAlike 4.0 International License
 (https://creativecommons.org/licenses/by-sa/4.0/) and the GNU Free

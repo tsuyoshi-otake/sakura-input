@@ -71,9 +71,9 @@ en.UnsafeInstallLocation=This install location can be modified by standard users
 #ifndef AppBuildId
 #define AppBuildId "dev"
 #endif
-#define AppProductVersion "2.0.43"
+#define AppProductVersion "2.0.44"
 #ifndef AppVersionedDir
-#define AppVersionedDir "{app}\versions\2.0.43-dev"
+#define AppVersionedDir "{app}\versions\2.0.44-dev"
 #endif
 #ifndef IncludeJapaneseWordNet
 #define IncludeJapaneseWordNet 0
@@ -91,8 +91,8 @@ en.UnsafeInstallLocation=This install location can be modified by standard users
 ; The normal installer always includes the content-addressed Sakura reranker.
 ; A missing, stale, or partially staged payload is a compile-time failure.
 #include "..\artifacts\release\neural-payload\neural\sakura-rerank-tiny-v1\manifest.iss"
-#if NeuralPayloadCount != 7
-#error Sakura reranker installer manifest must describe exactly seven payload files
+#if NeuralPayloadCount != 8
+#error Sakura reranker installer manifest must describe exactly eight payload files
 #endif
 
 [Setup]
@@ -198,9 +198,17 @@ Source: "..\THIRD_PARTY_LICENSES\smile-chat-public-MIT.txt"; DestDir: "{#AppVers
 ; The reranker remains isolated from the TSF DLL and engine. The worker and
 ; ONNX Runtime are sibling files; the model and its strict runtime manifest
 ; live in the fixed neural subdirectory discovered by the engine.
+Source: "..\artifacts\release\neural-payload\mitsume\sakura_nano_worker.exe"; DestDir: "{#AppVersionedDir}\mitsume"; Flags: ignoreversion
+Source: "..\artifacts\release\neural-payload\mitsume\nano\config.json"; DestDir: "{#AppVersionedDir}\mitsume\nano"; Flags: ignoreversion
+Source: "..\artifacts\release\neural-payload\mitsume\nano\english.dat"; DestDir: "{#AppVersionedDir}\mitsume\nano"; Flags: ignoreversion
+Source: "..\artifacts\release\neural-payload\mitsume\nano\model.safetensors"; DestDir: "{#AppVersionedDir}\mitsume\nano"; Flags: ignoreversion
+Source: "..\artifacts\release\neural-payload\mitsume\nano\vocab.json"; DestDir: "{#AppVersionedDir}\mitsume\nano"; Flags: ignoreversion
+Source: "..\artifacts\release\neural-payload\mitsume\nano\lexicon.dict"; DestDir: "{#AppVersionedDir}\mitsume\nano"; Flags: ignoreversion
+Source: "..\artifacts\release\neural-payload\mitsume\NOTICES.txt"; DestDir: "{#AppVersionedDir}\mitsume"; Flags: ignoreversion
 Source: "..\artifacts\release\neural-payload\sakura_neural_worker.exe"; DestDir: "{#AppVersionedDir}"; Flags: ignoreversion
 Source: "..\artifacts\release\neural-payload\onnxruntime.dll"; DestDir: "{#AppVersionedDir}"; Flags: ignoreversion
 Source: "..\artifacts\release\neural-payload\neural\sakura-rerank-tiny-v1\model.onnx"; DestDir: "{#AppVersionedDir}\neural\sakura-rerank-tiny-v1"; Flags: ignoreversion
+Source: "..\artifacts\release\neural-payload\neural\sakura-rerank-tiny-v1\continuation.onnx"; DestDir: "{#AppVersionedDir}\neural\sakura-rerank-tiny-v1"; Flags: ignoreversion
 Source: "..\artifacts\release\neural-payload\neural\sakura-rerank-tiny-v1\manifest.json"; DestDir: "{#AppVersionedDir}\neural\sakura-rerank-tiny-v1"; Flags: ignoreversion
 Source: "..\artifacts\release\neural-payload\licenses\onnxruntime-MIT.txt"; DestDir: "{#AppVersionedDir}\licenses"; Flags: ignoreversion
 Source: "..\artifacts\release\neural-payload\licenses\onnxruntime-ThirdPartyNotices.txt"; DestDir: "{#AppVersionedDir}\licenses"; Flags: ignoreversion
@@ -454,7 +462,8 @@ begin
     VerifyNeuralPayloadFile('{#NeuralPayload3Path}', '{#NeuralPayload3Sha256}', {#NeuralPayload3Bytes}) and
     VerifyNeuralPayloadFile('{#NeuralPayload4Path}', '{#NeuralPayload4Sha256}', {#NeuralPayload4Bytes}) and
     VerifyNeuralPayloadFile('{#NeuralPayload5Path}', '{#NeuralPayload5Sha256}', {#NeuralPayload5Bytes}) and
-    VerifyNeuralPayloadFile('{#NeuralPayload6Path}', '{#NeuralPayload6Sha256}', {#NeuralPayload6Bytes});
+    VerifyNeuralPayloadFile('{#NeuralPayload6Path}', '{#NeuralPayload6Sha256}', {#NeuralPayload6Bytes}) and
+    VerifyNeuralPayloadFile('{#NeuralPayload7Path}', '{#NeuralPayload7Sha256}', {#NeuralPayload7Bytes});
   if not Result then
   begin
     SuppressibleMsgBox(

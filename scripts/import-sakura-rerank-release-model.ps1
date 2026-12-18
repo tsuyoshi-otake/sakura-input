@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$SourceModel,
-    [Parameter(Mandatory)][string]$SourceResearchManifest
+    [Parameter(Mandatory)][string]$SourceResearchManifest,
+    [switch]$Continuation
 )
 
 Set-StrictMode -Version Latest
@@ -11,6 +12,14 @@ $expectedModelSha256 = 'a58ebea1257cdc2507b02acb8b7e958181f05577fb629d7928eb1f02
 $expectedModelBytes = 7467219L
 $expectedResearchManifestSha256 = '42fbc5af761194b01375dd71e6e34a71ea028a9d9f5337e4c861ee25cbaebed3'
 $expectedResearchManifestBytes = 32864L
+$directory = 'sakura-rerank-tiny-v1'
+if ($Continuation) {
+    $directory = 'sakura-continuation-research.5'
+    $expectedModelSha256 = 'c16f4305d7db7e059545c9972e891ba68e3e897da1169ec49445fc0a3cf9f62e'
+    $expectedModelBytes = 5449502L
+    $expectedResearchManifestSha256 = '33e8d190b1f82b15e2893bdbbe3154b7a3c6c03d2bd30bad97b7155598236da3'
+    $expectedResearchManifestBytes = 9291L
+}
 
 function Get-Sha256 {
     param([Parameter(Mandatory)][string]$Path)
@@ -47,7 +56,7 @@ function Resolve-ExpectedFile {
 $model = Resolve-ExpectedFile $SourceModel $expectedModelBytes $expectedModelSha256 'Sakura FP32 model'
 $researchManifest = Resolve-ExpectedFile $SourceResearchManifest $expectedResearchManifestBytes $expectedResearchManifestSha256 'Sakura research manifest'
 $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$destination = Join-Path $repositoryRoot 'models\sakura-rerank-tiny-v1'
+$destination = Join-Path $repositoryRoot "models\$directory"
 $modelDestination = Join-Path $destination 'model.onnx'
 $manifestDestination = Join-Path $destination 'research-manifest.json'
 

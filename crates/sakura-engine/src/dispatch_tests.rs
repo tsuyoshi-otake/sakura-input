@@ -14,6 +14,228 @@ use sakura_proto::types::CandidatePresentation;
 use sakura_proto::{CandidateKind, KeyCode, Modifiers, CANDIDATE_PAGE_SIZE};
 
 #[test]
+#[ignore = "requires staged nano and an installed system dictionary"]
+fn nano_worker_navigation_commits_whole_reading() {
+    use crate::long_conversion::LongConversionRuntime;
+    use std::time::{Duration, Instant};
+    let conversion = crate::dictionary::open(&PathBuf::from(
+        std::env::var_os("SAKURA_SYSTEM_DIC").unwrap(),
+    ))
+    .unwrap();
+    let runtime = LongConversionRuntime::start(
+        conversion.clone(),
+        std::env::var_os("SAKURA_NEURAL_WORKER").unwrap().into(),
+        std::env::var_os("SAKURA_NEURAL_MODEL_DIR").unwrap().into(),
+    )
+    .unwrap();
+    let service = runtime.service();
+    let (mut dispatcher, _prediction) =
+        phase_one_prediction_dispatcher(conversion, Arc::new(LearningService::memory()));
+    dispatcher.set_long_conversion(Some(service.clone()));
+    let mut out = OutputBuf::new();
+    let session = create_session(&mut dispatcher, &mut out, "editor.exe");
+    dispatcher.dispatch(
+        &Request::SetInputScope {
+            session,
+            scope: InputScope::Normal,
+        },
+        &mut out,
+    );
+    type_word(
+        &mut dispatcher,
+        session,
+        "kinouhashinnjukuniasobiniikimashita",
+        &mut out,
+    );
+    let state = dispatcher.sessions.get(session).unwrap();
+    assert_eq!(
+        state.preedit.as_str(),
+        "きのうはしんじゅくにあそびにいきました"
+    );
+    let generation = state.prediction_generation;
+    let owner = dispatcher.long_conversion_owner;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut delay = Duration::from_millis(5);
+    while service
+        .generated(owner, session, generation, rerank_input(state))
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "missing generation");
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(100));
+    }
+    for (o, s, g) in [
+        (owner + 1, session, generation),
+        (owner, session + 1, generation),
+        (owner, session, generation + 1),
+    ] {
+        assert!(service.generated(o, s, g, rerank_input(state)).is_none());
+    }
+    let send = |code| Request::SendKey {
+        session,
+        key: named_key(code),
+    };
+    dispatcher.dispatch(&send(KeyCode::Tab), &mut out);
+    assert_eq!(out.candidate_kind(), Some(CandidateKind::Suggestion));
+    assert_eq!(
+        out.candidate(0),
+        Some(("昨日は新宿に遊びに行きました", "Mitsume nano"))
+    );
+    dispatcher.dispatch(&send(KeyCode::Enter), &mut out);
+    assert_eq!(out.commit_text(), Some("昨日は新宿に遊びに行きました"));
+}
+
+#[test]
+#[ignore = "requires the staged release reranker and 2.0.43 dictionary"]
+fn continuation_worker_reaches_real_space_selection_and_commit() {
+    use crate::long_conversion::{LongConversionRuntime, RerankState};
+    use std::time::{Duration, Instant};
+    let dir = PathBuf::from(
+        std::env::var_os("SAKURA_NEURAL_MODEL_DIR").expect("release model directory"),
+    );
+    let worker = PathBuf::from(std::env::var_os("SAKURA_NEURAL_WORKER").expect("release worker"));
+    let dictionary = PathBuf::from(std::env::var_os("SAKURA_SYSTEM_DIC").expect("dictionary"));
+    let installed = crate::dictionary::open(&dictionary).unwrap();
+    // The installed dictionary already prefers this spelling with grammatical
+    // carry. A small dictionary without that connection tests an actual override.
+    let entries = dictc_core::parse_entries(
+        "context.tsv",
+        concat!(
+            "# license: MIT\nreading\tsurface\tleft_id\tright_id\tword_cost\tprediction_cost\tflags\tannotation\n",
+            "しんしすてむ\t新システム\t1\t1\t100\t-\t\tfixture\n",
+            "に\tに\t1\t1\t100\t-\t\tfixture\n",
+            "いこう\t以降\t1\t1\t100\t-\t\tfixture\n",
+            "いこう\t移行\t1\t1\t110\t-\t\tfixture\n",
+            "いこう\t意向\t1\t1\t1600\t-\t\tfixture\n",
+            "あいうえおかきくけこ\t以降\t1\t1\t100\t-\t\tlong fixture\n",
+            "あいうえおかきくけこ\t移行\t1\t1\t110\t-\t\tlong fixture\n",
+            "あいうえおかきくけこ\t意向\t1\t1\t1600\t-\t\tlong fixture\n",
+        ),
+    ).unwrap();
+    let matrix = dictc_core::parse_connection(
+        "matrix.tsv",
+        "# license: MIT\nclasses\t2\ndefault\t0\n",
+        false,
+    )
+    .unwrap();
+    let data = dictc_core::compile(&entries, &matrix)
+        .unwrap()
+        .into_boxed_slice();
+    let fixture = Arc::new(ConversionService::from_static_bytes(Box::leak(data)).unwrap());
+    // With identical candidate features, only admission changes between
+    // short and ten-character readings. The worker never gets the reading.
+    let default_scope = Preferences::default().neural_reranker_scope;
+    let all = NeuralRerankerScope::AllNormalConversions;
+    let long = "aiueokakikukeko";
+    for (conversion, scope, keys, expected) in [
+        (installed, all, "ikou", Some(RerankState::Kept)),
+        (fixture.clone(), all, "ikou", Some(RerankState::Applied)),
+        (
+            fixture.clone(),
+            default_scope,
+            "ikou",
+            Some(RerankState::LocalFallback),
+        ),
+        (
+            fixture.clone(),
+            default_scope,
+            long,
+            Some(RerankState::Applied),
+        ),
+        (fixture, NeuralRerankerScope::Off, long, None),
+    ] {
+        let runtime =
+            LongConversionRuntime::start(Arc::clone(&conversion), worker.clone(), dir.clone())
+                .unwrap();
+        let service = runtime.service();
+        let mut dispatcher = Dispatcher::new_with_configuration(
+            conversion,
+            Arc::new(LearningService::memory()),
+            Preferences {
+                neural_reranker_scope: scope,
+                prediction_enabled: false,
+                ..Preferences::default()
+            },
+        )
+        .unwrap();
+        dispatcher.set_long_conversion(Some(Arc::clone(&service)));
+        let mut out = OutputBuf::new();
+        let session = create_session(&mut dispatcher, &mut out, "editor.exe");
+        dispatcher.dispatch(
+            &Request::SetInputScope {
+                session,
+                scope: InputScope::Normal,
+            },
+            &mut out,
+        );
+        type_word(&mut dispatcher, session, "shinnsisutemuni", &mut out);
+        dispatcher.dispatch(
+            &Request::SendKey {
+                session,
+                key: named_key(KeyCode::Space),
+            },
+            &mut out,
+        );
+        dispatcher.dispatch(
+            &Request::SendKey {
+                session,
+                key: named_key(KeyCode::Enter),
+            },
+            &mut out,
+        );
+        let state = dispatcher.sessions.get(session).unwrap();
+        assert!(out.commit_text() == Some("新システムに"));
+        assert_eq!(
+            state.continuation_left() == sakura_rerank_proto::continuation::Left::EMPTY,
+            scope == NeuralRerankerScope::Off
+        );
+        assert!(state.cross_commit_bridge().is_none());
+        type_word(&mut dispatcher, session, keys, &mut out);
+        let generation = dispatcher
+            .sessions
+            .get(session)
+            .unwrap()
+            .prediction_generation;
+        if expected.is_some() {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut pause = Duration::from_millis(2);
+            while service.test_result_state(generation).is_none() && Instant::now() < deadline {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
+            let ready = if expected == Some(RerankState::LocalFallback) {
+                RerankState::LocalFallback
+            } else {
+                RerankState::Ready
+            };
+            assert_eq!(service.test_result_state(generation), Some(ready));
+        }
+        let selected = if matches!(expected, Some(RerankState::Applied | RerankState::Kept)) {
+            "移行"
+        } else {
+            "以降"
+        };
+        dispatcher.dispatch(
+            &Request::SendKey {
+                session,
+                key: named_key(KeyCode::Space),
+            },
+            &mut out,
+        );
+        assert_eq!(out.preedit_text(), selected);
+        assert_eq!(service.test_result_state(generation), expected);
+        dispatcher.dispatch(
+            &Request::SendKey {
+                session,
+                key: named_key(KeyCode::Enter),
+            },
+            &mut out,
+        );
+        assert_eq!(out.commit_text(), Some(selected));
+    }
+}
+
+#[test]
 fn issue_498_final_particle_only_protects_the_same_stem() {
     assert!(protect_final_particle(
         "はれよ",

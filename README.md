@@ -141,15 +141,15 @@ Password、URL、Email、Digitsの入力スコープ、未分類・未知のス�
 
 ### 任意のローカル長文再順位付け
 
-Issue #32 の実験的 neural reranker は、自作の `Sakura-Rerank-Tiny-v1` を Rust worker からローカル実行します。旧 DeBERTa Tiny の実装と配布経路は除去済みです。Sakuraモデル、worker、ONNX Runtimeは通常installerに同梱し、既定では長い読みの通常変換だけに適用します。候補生成器や `Tab` の推測候補ではなく、既存の最大6件の辞書N-best候補だけをlistwiseに再順位付けします。workerまたはモデルが存在しない、manifest不一致、起動・IPC・推論が失敗する、または結果が期限内にreadyでないときは、入力を待たずに従来のローカル順位で変換します。
+既定では、読みが10文字以上、または変換の先頭候補が3文節以上の通常入力で、PC 内のモデルを使います。`Space` での変換時に Sakura Rerank が候補を最大6件まで比較します。
 
-この機能は Rust 製の `sakura_neural_worker.exe` を `sakura_engine.exe` と同じディレクトリから遅延起動し、`neural/sakura-rerank-tiny-v1/` の `model.onnx` と `manifest.json` を使います。workerは同じディレクトリのONNX Runtime DLLを動的に読み込みます。TSF DLLとengine本体にML runtimeやモデルを読み込ませません。workerとの通信は同一マシン内の標準入出力IPCだけで、クラウド送信、入力内容の診断ログへの記録、自動アップロードは行いません。
+入力中に `Tab` で予測候補を選ぶときは、Mitsume v1 nano が読み全体から作った候補も、準備ができていれば一覧の空きに最大6件追加します。「Mitsume nano」の行を選び、`Enter` で確定します。既存の候補の順番は変えません。予測入力と Tab での選択が有効な場合に使えます。nano に渡すのは入力中の読みだけです。AVX2、F16C、FMA、BMI2 に対応した x64 CPU が必要です。起動直後や生成が間に合わない場合は従来の候補だけで操作できます。モデルの適用範囲を `off` にすると再順位付けと生成の両方が止まります。
 
-manifestは固定モデル名、contract version、ONNX opset/runtime、研究manifestのSHA-256、Gate A失敗・final holdout未使用、MITライセンスと配布承認、artifactのサイズとSHA-256をworker起動時に厳密検証します。さらにworkerは `model.onnx` をworker本体にコンパイル済みのSHA-256とサイズ（manifest.rsの `MODEL_SHA256` / `MODEL_BYTES`）と照合し、ファイルを一度だけ読み込んで、その検証済みのバイト列そのものをONNX Runtimeへ読み込ませます。入力はprotocol v1で既に渡していた候補表記とlocal costだけです。最大6候補、表記32 Unicode scalar、固定feature 7次元に制限し、上限超過時は従来順位へ戻します。同梱モデルは sakura-rerank Issue #29 の蒸留モデル（#440）で、モデルの選んだ候補とローカル選択のscore差が1.7を超えるときだけ候補を置き換えます。これは誤置換を減らすための確信度ゲートで、置き換える回数は従来のモデルより少なくなります。
+連想変換が有効で、同じ通常の入力欄で直前に確定した文脈を使える場合は `research.5` が働きます。直前の確定1回分の末尾最大64文字を文字 ID にして、同じ PC 内のワーカーに渡します。文末、入力欄の変更、確定取り消しなどで文脈を破棄します。アプリの文書は読み取らず、この機能のために入力内容を保存したり外部へ送信したりしません。文脈を使えない場合は従来の `#29` が候補を比較します。
 
-engine は分類済みの `Normal` scope にある通常変換の読みをローカルで候補 snapshot にし、worker へは再順位付けに必要な候補 snapshot だけを渡します。Password、URL、Email、Digits、未知または未分類の scope、直接入力、`test_only` 入力、短い読み、候補が 1 件だけの場合は除外されます。候補 UI を表示した後には、遅い worker 結果で順位を並べ替えません。モデルの結果は session、composition generation、reading、candidate set が完全一致する場合だけ利用し、明示的な学習・完全一致 cache・ユーザー辞書の優先順位を上書きしません。
+`sakura_neural_worker.exe` は `neural/sakura-rerank-tiny-v1/` の `model.onnx`（#29）、`continuation.onnx`（research.5）、`manifest.json` を検証します。判定には従来の選択とのスコア差を使い、#29 では 1.7、research.5 では 2.5841786861419678 を超えた場合だけ変更します。 ONNX Runtime はワーカー内だけに読み込みます。文脈や候補が異なる結果、間に合わなかった結果、異常応答は使いません。表示後の並べ替えはせず、ユーザー辞書や明示的な学習、完全一致キャッシュを優先します。[モデルの構成と検証](docs/continuation-preview.md)を参照してください。
 
-`15 MiB`のprivate working-set予算はTSF/engine本体の予算です。任意workerのprocess working setとcold/warm latencyはこの予算に含めず、Sakuraモデルについて別途計測します。モデルは自作物としてMITライセンスで配布承認済みです。一方、既存の評価記録ではGate A未通過で、final holdoutも未使用のため、品質合格を示すものではありません。リリース用payloadは `scripts/build-sakura-reranker.ps1` がモデル、研究manifest、worker、ONNX Runtimeを固定hashで検証して生成します。
+`15 MiB`のprivate working-set予算はTSF/engine本体の予算です。任意workerのprocess working setとcold/warm latencyはこの予算に含めず、Sakuraモデルについて別途計測します。Sakura Rerank の2モデルは自作物としてMITライセンスで配布承認済みです。Mitsume のモデルとエンジンには Apache License 2.0 が適用されます。一方、既存の評価記録ではGate A未通過で、final holdoutも未使用のため、品質合格を示すものではありません。リリース用payloadは `scripts/build-sakura-reranker.ps1` がモデル、研究manifest、worker、ONNX Runtimeを固定hashで検証して生成します。
 
 ## アンインストール
 
@@ -157,7 +157,7 @@ Windows の「インストールされているアプリ」からアンインス
 
 ## ライセンス
 
-プログラム本体と自作の `Sakura-Rerank-Tiny-v1` は [MIT License](LICENSE) です。配布する辞書由来データとONNX Runtimeのライセンス・出典は [Third-party notices](THIRD_PARTY_NOTICES.md)、[Mozc 辞書 notice](THIRD_PARTY_LICENSES/mozc-dictionary.txt)、[smile-chat public glossary notice](THIRD_PARTY_LICENSES/smile-chat-public-MIT.txt) に記載しています。ONNX Runtimeの原文ライセンスとthird-party noticesは、固定した公式archiveからinstallerの `licenses` directoryへコピーします。
+プログラム本体と自作の `Sakura-Rerank-Tiny-v1` と `research.5` は [MIT License](LICENSE) です。配布する辞書由来データとONNX Runtimeのライセンス・出典は [Third-party notices](THIRD_PARTY_NOTICES.md)、[Mozc 辞書 notice](THIRD_PARTY_LICENSES/mozc-dictionary.txt)、[smile-chat public glossary notice](THIRD_PARTY_LICENSES/smile-chat-public-MIT.txt) に記載しています。ONNX Runtimeの原文ライセンスとthird-party noticesは、固定した公式archiveからinstallerの `licenses` directoryへコピーします。
 
 ## 開発者向け
 

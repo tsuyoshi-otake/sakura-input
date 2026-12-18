@@ -1,3 +1,4 @@
+use sakura_rerank_proto::continuation;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,6 +11,8 @@ use std::{
 pub const MODEL_ID: &str = "Sakura-Rerank-Tiny-v1-issue29-distilled";
 pub const SOURCE_MANIFEST_SHA256: &str =
     "42fbc5af761194b01375dd71e6e34a71ea028a9d9f5337e4c861ee25cbaebed3";
+const CONTINUATION_REPORT_SHA256: &str =
+    "33e8d190b1f82b15e2893bdbbe3154b7a3c6c03d2bd30bad97b7155598236da3";
 pub const RUNTIME_STATUS: &str = "release_experimental_gate_a_failed";
 pub const MODEL_LICENSE: &str = "MIT";
 // Reviewed model pins. These must stay equal to the values in
@@ -42,6 +45,7 @@ struct Manifest {
     status: String,
     model: Model,
     selection: Selection,
+    continuation: Continuation,
     runtime: Runtime,
     research: Research,
     files: Vec<Artifact>,
@@ -67,6 +71,19 @@ struct Model {
 struct Selection {
     rule: String,
     margin: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Continuation {
+    id: String,
+    source_manifest_sha256: String,
+    cutoff: f64,
+    path: String,
+    bytes: usize,
+    sha256: String,
+    artifact_distribution_authorized: bool,
+    license: String,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +133,18 @@ pub fn validate(dir: &Path) -> Result<ValidatedManifest, String> {
         || manifest.raw_stable_ids_in_manifest
     {
         return Err("manifest identity mismatch".into());
+    }
+    let next = &manifest.continuation;
+    if next.id != continuation::MODEL_ID
+        || next.source_manifest_sha256 != CONTINUATION_REPORT_SHA256
+        || next.cutoff != continuation::CUTOFF
+        || next.path != continuation::MODEL_FILE
+        || next.bytes != continuation::MODEL_BYTES
+        || next.sha256 != continuation::MODEL_SHA256
+        || !next.artifact_distribution_authorized
+        || next.license != MODEL_LICENSE
+    {
+        return Err("continuation manifest mismatch".into());
     }
     if manifest.selection.rule != sakura_rerank_proto::Selection::RULE
         || manifest.selection.margin != sakura_rerank_proto::Selection::LOCAL_OVERRIDE_MARGIN
@@ -196,16 +225,26 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         fs::write(path.join("model.onnx"), model).unwrap();
-        let manifest = format!(
-            "{{\"files\":[{{\"bytes\":{},\"path\":\"model.onnx\",\"sha256\":\"{}\"}}],\"manifest_kind\":\"sakura_rerank_runtime_model\",\"model\":{{\"contract_version\":2,\"format\":\"onnx-fp32\",\"id\":\"{}\",\"opset\":18}},\"raw_stable_ids_in_manifest\":false,\"raw_text_in_manifest\":false,\"research\":{{\"artifact_distribution_authorized\":true,\"final_holdout_used\":false,\"gate_a_status\":\"gate_a_failed\",\"license\":\"{}\",\"source_manifest_sha256\":\"{}\"}},\"runtime\":{{\"name\":\"onnxruntime\",\"version\":\"1.28.0\"}},\"schema_version\":1,\"selection\":{{\"margin\":1.7,\"rule\":\"{}\"}},\"status\":\"{}\"}}",
-            model.len(),
-            hex(&path.join("model.onnx")).unwrap(),
-            MODEL_ID,
-            MODEL_LICENSE,
-            SOURCE_MANIFEST_SHA256,
-            sakura_rerank_proto::Selection::RULE,
-            RUNTIME_STATUS,
-        );
+        let manifest = serde_json::json!({
+            "files": [{"bytes": model.len(), "path": "model.onnx", "sha256": hex(&path.join("model.onnx")).unwrap()}],
+            "manifest_kind": "sakura_rerank_runtime_model",
+            "model": {"contract_version": 2, "format": "onnx-fp32", "id": MODEL_ID, "opset": 18},
+            "raw_stable_ids_in_manifest": false, "raw_text_in_manifest": false,
+            "research": {
+                "artifact_distribution_authorized": true, "final_holdout_used": false,
+                "gate_a_status": "gate_a_failed", "license": MODEL_LICENSE,
+                "source_manifest_sha256": SOURCE_MANIFEST_SHA256,
+            },
+            "continuation": {
+                "id": continuation::MODEL_ID, "source_manifest_sha256": CONTINUATION_REPORT_SHA256,
+                "cutoff": continuation::CUTOFF, "path": continuation::MODEL_FILE,
+                "bytes": continuation::MODEL_BYTES, "sha256": continuation::MODEL_SHA256,
+                "artifact_distribution_authorized": true, "license": MODEL_LICENSE,
+            },
+            "runtime": {"name": "onnxruntime", "version": "1.28.0"},
+            "schema_version": 1, "selection": {"margin": 1.7, "rule": sakura_rerank_proto::Selection::RULE},
+            "status": RUNTIME_STATUS,
+        }).to_string();
         fs::write(path.join("manifest.json"), manifest).unwrap();
         path
     }
@@ -289,6 +328,60 @@ mod tests {
         assert!(validate(&path).is_err());
         fs::remove_dir_all(path).unwrap();
         assert!(validate(Path::new("missing-model-directory")).is_err());
+    }
+
+    #[test]
+    fn continuation_identity_cutoff_and_distribution_are_mandatory() {
+        let path = directory();
+        let file = path.join("manifest.json");
+        let original: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for (field, value) in [
+            ("id", serde_json::json!(MODEL_ID)),
+            ("cutoff", serde_json::json!(1.7)),
+            (
+                "source_manifest_sha256",
+                serde_json::json!(SOURCE_MANIFEST_SHA256),
+            ),
+            ("sha256", serde_json::json!(MODEL_SHA256)),
+            ("bytes", serde_json::json!(MODEL_BYTES)),
+            ("path", serde_json::json!("model.onnx")),
+            ("license", serde_json::json!("unknown")),
+            ("artifact_distribution_authorized", serde_json::json!(false)),
+        ] {
+            let mut changed = original.clone();
+            changed["continuation"][field] = value;
+            fs::write(&file, changed.to_string()).unwrap();
+            assert_eq!(
+                validate(&path).unwrap_err(),
+                "continuation manifest mismatch"
+            );
+        }
+        let mut legacy = original;
+        legacy.as_object_mut().unwrap().remove("continuation");
+        fs::write(&file, legacy.to_string()).unwrap();
+        assert!(validate(&path).is_err());
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn continuation_release_pins_match_both_tracked_artifacts() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/sakura-continuation-research.5");
+        let report = dir.join("research-manifest.json");
+        assert_eq!(hex(&report).unwrap(), CONTINUATION_REPORT_SHA256);
+        let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+        assert_eq!(
+            report["rules"]["20260814"]["cutoff"].as_f64(),
+            Some(continuation::CUTOFF)
+        );
+        assert_eq!(report["onnx"]["20260814"], continuation::MODEL_SHA256);
+        let model = dir.join("model.onnx");
+        assert_eq!(
+            model.metadata().unwrap().len() as usize,
+            continuation::MODEL_BYTES
+        );
+        assert_eq!(hex(&model).unwrap(), continuation::MODEL_SHA256);
     }
 
     /// M1: a consistently rewritten model + manifest is rejected by the pin.

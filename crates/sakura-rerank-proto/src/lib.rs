@@ -1,5 +1,7 @@
 //! Shared bounded Sakura reranker protocol v1.
 
+pub mod continuation;
+
 use sakura_values::Fingerprint;
 use std::borrow::Cow;
 use std::io::{self, Read, Write};

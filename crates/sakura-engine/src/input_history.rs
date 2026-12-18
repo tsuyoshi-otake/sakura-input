@@ -23,10 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::digest::Sha256;
 use sakura_store::crypto::{DpapiSealer, Sealer};
 use sakura_values::{AiTextOperation, AiTextStatus, InputScope};
-mod digest;
-use digest::Sha256;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
 };

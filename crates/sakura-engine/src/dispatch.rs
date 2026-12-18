@@ -1266,7 +1266,10 @@ impl Dispatcher {
                 learning: self.learning.as_deref(),
                 input_history: self.input_history.as_deref(),
                 prediction: self.prediction.as_deref(),
-                long_conversion: self.long_conversion.as_deref(),
+                long_conversion: self
+                    .long_conversion
+                    .as_deref()
+                    .filter(|_| self.neural_reranker_scope != NeuralRerankerScope::Off),
                 long_conversion_owner: self.long_conversion_owner,
                 neural_reranker_scope: self.neural_reranker_scope,
                 prediction_enabled: session.prediction_enabled,
@@ -1278,6 +1281,7 @@ impl Dispatcher {
                 if key.ch.is_some() { "char" } else { "unbound" },
                 Action::name,
             );
+            session.set_continuation_active(services.long_conversion.is_some());
             let mode_before = session.mode();
             let preedit_before = if services.input_history.is_some() {
                 // The persisted before/after fields describe what the user saw,
@@ -2019,6 +2023,34 @@ impl PredictionCacheWork<'_> {
 }
 
 impl PredictionCache {
+    /// Only explicit navigation admits new rows. Preserve every visible
+    /// index, and freeze the page once focused (including click targets).
+    fn include_generated(
+        &mut self,
+        id: SessionId,
+        session: &Session,
+        services: &KeyServices<'_>,
+        service: &LongConversionService,
+    ) {
+        let generation = session.prediction_generation;
+        if !self.attempted_for(id, generation) {
+            return;
+        }
+        let Some(rows) = service.generated(
+            services.long_conversion_owner,
+            id,
+            generation,
+            rerank_input(session),
+        ) else {
+            return;
+        };
+        if !self.has_result {
+            self.result.reset(0, id, generation);
+        }
+        self.result.append_generated(session.preedit.as_str(), rows);
+        self.has_result = self.project_rows(services.normalizer, session.mode);
+    }
+
     /// Project once, before the cache becomes visible to navigation, click,
     /// digit, history deletion and commit. All of them then share one order.
     fn project_rows(&mut self, normalizer: &Normalizer, mode: Mode) -> bool {
@@ -2433,14 +2465,29 @@ mod associative_conversion_setting_tests {
     }
 }
 
+fn rerank_input(session: &Session) -> crate::long_conversion::RerankInput<'_> {
+    crate::long_conversion::RerankInput {
+        reading: session.preedit.as_str(),
+        left: session.continuation_left(),
+        generate: session.prediction_enabled
+            && session.suggest_accept == SuggestAccept::Tab
+            && session.romaji.is_empty()
+            && !session.converting
+            && session.scope_classified()
+            && session.scope() == InputScope::Normal
+            && session.cross_commit_bridge().is_none()
+            && !session.shifted_ascii
+            && classify_conversion_input(session) == ConversionInputClass::Ordinary,
+    }
+}
+
 fn schedule_long_conversion(session_id: SessionId, session: &Session, services: &KeyServices<'_>) {
     let Some(long_conversion) = services.long_conversion else {
         return;
     };
     if !session.host_policy().allows_local_worker() {
-        // Keep this admission check separate from AI/network policy. The
-        // shipped local worker receives only its bounded candidate snapshot;
-        // a future host policy may still choose to disable that local path.
+        // This local worker is independent of AI/network policy. Only ordinary
+        // hosts can supply previous-commit context (see Session).
         return;
     }
     let allow_short_reading = match services.neural_reranker_scope {
@@ -2463,7 +2510,7 @@ fn schedule_long_conversion(session_id: SessionId, session: &Session, services: 
         services.long_conversion_owner,
         session_id,
         session.prediction_generation,
-        session.preedit.as_str(),
+        rerank_input(session),
         options,
         allow_short_reading,
     );
@@ -4550,6 +4597,13 @@ fn apply_action(
             {
                 out.consumed = false;
             } else {
+                if !session.suggestion_focused && prediction_is_eligible(session, services) {
+                    if let (Some(cache), Some(service)) =
+                        (prediction_cache.apply_mut(), services.long_conversion)
+                    {
+                        cache.include_generated(session_id, session, services, service);
+                    }
+                }
                 let candidates = prediction_cache
                     .candidates(session_id, session.prediction_generation)
                     .unwrap_or_default();
@@ -5907,7 +5961,7 @@ fn begin_conversion(
                                 long_conversion_owner,
                                 session_id,
                                 session.prediction_generation,
-                                session.preedit.as_str(),
+                                rerank_input(session),
                                 preferred,
                                 &candidates[..direct_limit],
                             )

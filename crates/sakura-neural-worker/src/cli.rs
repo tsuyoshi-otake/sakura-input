@@ -3,15 +3,28 @@ use std::path::PathBuf;
 pub enum Command {
     Stdio(PathBuf),
     Probe(PathBuf),
+    #[cfg(feature = "continuation-preview")]
+    PreviewStdio(PathBuf),
+    #[cfg(feature = "continuation-preview")]
+    PreviewProbe(PathBuf),
     SelfTest,
 }
+
+fn is_mode(flag: &str) -> bool {
+    #[cfg(feature = "continuation-preview")]
+    if matches!(flag, "--preview-stdio" | "--preview-probe") {
+        return true;
+    }
+    matches!(flag, "--stdio" | "--probe" | "--self-test")
+}
+
 pub fn parse(a: &[String]) -> Result<Command, &'static str> {
     let mut m = None;
     let mut p = None;
     let mut i = 1;
     while i < a.len() {
         match a[i].as_str() {
-            "--stdio" | "--probe" | "--self-test" => {
+            flag if is_mode(flag) => {
                 if m.replace(a[i].as_str()).is_some() {
                     return Err("duplicate mode");
                 }
@@ -30,6 +43,10 @@ pub fn parse(a: &[String]) -> Result<Command, &'static str> {
     match (m, p) {
         (Some("--stdio"), Some(x)) => Ok(Command::Stdio(x)),
         (Some("--probe"), Some(x)) => Ok(Command::Probe(x)),
+        #[cfg(feature = "continuation-preview")]
+        (Some("--preview-stdio"), Some(x)) => Ok(Command::PreviewStdio(x)),
+        #[cfg(feature = "continuation-preview")]
+        (Some("--preview-probe"), Some(x)) => Ok(Command::PreviewProbe(x)),
         (Some("--self-test"), None) => Ok(Command::SelfTest),
         _ => Err("invalid command"),
     }
@@ -66,5 +83,17 @@ mod tests {
             p(&["x", "--self-test", "--force-tier", "avx2"]),
             Err("unknown argument")
         );
+    }
+
+    #[test]
+    fn preview_requires_an_explicit_mode_model_and_opt_in_build() {
+        for flag in ["--preview-stdio", "--preview-probe"] {
+            assert!(p(&["x", flag]).is_err());
+            assert!(p(&["x", "--probe", flag, "--model-dir", "m"]).is_err());
+            assert_eq!(
+                p(&["x", flag, "--model-dir", "m"]).is_ok(),
+                cfg!(feature = "continuation-preview")
+            );
+        }
     }
 }

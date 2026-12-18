@@ -11,11 +11,15 @@ publish = false
 name = "sakura_neural_worker"
 path = "src/main.rs"
 
+[features]
+continuation-preview = ["sakura-rerank-proto/continuation-preview"]
+
 [dependencies]
 sakura-rerank-proto.workspace = true
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["load-dynamic"] }
 serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = "=1.0.157"
+# The approved research.5 cutoff must round-trip to the exact compiled f64.
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 sha2 = "=0.10.9"
 
 [lints]
