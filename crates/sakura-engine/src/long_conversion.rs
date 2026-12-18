@@ -26,6 +26,10 @@ use sakura_values::Fingerprint;
 
 use crate::dictionary::ConversionService;
 
+/// The engine entry point is also compiled by the separate ime-eval package.
+/// Only the engine library owns feature selection for its optional preview.
+pub const CONTINUATION_PREVIEW: bool = cfg!(feature = "continuation-preview");
+
 #[cfg(feature = "continuation-preview")]
 pub mod preview;
 

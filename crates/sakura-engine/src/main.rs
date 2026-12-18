@@ -29,10 +29,10 @@ const EXIT_ALREADY_RUNNING: i32 = 2;
 const EXIT_UNSUPPORTED_CPU: i32 = 3;
 
 fn main() {
-    #[cfg(feature = "continuation-preview")]
-    if std::env::args_os()
-        .skip(1)
-        .eq(["--probe-continuation-preview"])
+    if sakura_engine::long_conversion::CONTINUATION_PREVIEW
+        && std::env::args_os()
+            .skip(1)
+            .eq(["--probe-continuation-preview"])
     {
         println!("continuation-preview-5");
         return;
