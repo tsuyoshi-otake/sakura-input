@@ -78,7 +78,7 @@ pub(crate) enum PredictionSource {
     System,
     /// A user dictionary completion.
     User,
-    /// Whole-reading Mitsume output with no dictionary provenance.
+    /// Whole-reading answer with no single dictionary entry identity.
     Generated,
 }
 
@@ -197,6 +197,24 @@ impl PredictionResult {
             }
         }
         self.len = next;
+    }
+
+    /// Show a usable local answer while the asynchronous worker is busy.
+    /// This row has no history deletion or single-entry detail identity.
+    pub(crate) fn preview_conversion(
+        &mut self,
+        reading: &str,
+        candidate: &sakura_core::ConversionCandidate,
+    ) -> bool {
+        let mut row = PredictionCandidate {
+            source: PredictionSource::Generated,
+            right_id: candidate.segments().last().map_or(0, |s| s.right_id),
+            ..Default::default()
+        };
+        row.reading.push_str(reading).is_ok()
+            && row.surface.push_str(candidate.text()).is_ok()
+            && row.annotation.push_str("変換").is_ok()
+            && self.push(row)
     }
 
     pub(crate) fn append_generated(&mut self, reading: &str, rows: Vec<String>) {

@@ -301,6 +301,26 @@ impl CandidateProjection {
         self.visible_count
     }
 
+    /// Move only new representatives to the opening page. Duplicates keep
+    /// the dictionary row and metadata chosen during normalization.
+    pub(crate) fn insert_extras(&mut self, first_raw: usize, at: usize) {
+        let first = self.visible_to_raw[..self.visible_count]
+            .partition_point(|&raw| usize::from(raw) < first_raw);
+        if first <= at || first == self.visible_count {
+            return;
+        }
+        let n = self.visible_count - first;
+        self.visible_to_raw[at..self.visible_count].rotate_right(n);
+        for index in &mut self.raw_to_visible[..self.raw_count] {
+            let i = usize::from(*index);
+            if (first..self.visible_count).contains(&i) {
+                *index = (at + (i - first)) as u16;
+            } else if (at..first).contains(&i) {
+                *index += n as u16;
+            }
+        }
+    }
+
     pub(crate) const fn is_complete(&self) -> bool {
         !self.truncated
     }

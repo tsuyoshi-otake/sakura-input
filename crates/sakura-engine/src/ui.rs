@@ -1086,6 +1086,52 @@ impl UiBoard {
             .then_some((request.revision, request.candidate_index))
     }
 
+    /// Refresh an existing passive page without ever taking UI ownership.
+    /// A click queued against the old rows must win even if it arrived
+    /// between the server's poll and the completed worker response.
+    pub(crate) fn refresh_preview(
+        &self,
+        connection: u64,
+        session: SessionId,
+        output: &OutputBuf,
+        learning_generation: u64,
+    ) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.stopping
+            || !state.has_candidates
+            || state.candidate_owner != Some((connection, session))
+            || state.candidates.kind != CandidateKind::Suggestion
+            || state.candidates.presentation != CandidatePresentation::Compact
+            || state.candidate_learning_generation != learning_generation
+            || state
+                .pending_candidate_commit
+                .is_some_and(|click| click.revision == state.revision)
+            || !CandidateSnapshot::output_is_valid(output)
+            || output.candidate_kind() != Some(CandidateKind::Suggestion)
+            || output.candidate_presentation() != Some(CandidatePresentation::Compact)
+        {
+            return false;
+        }
+        if state.candidates.matches_output(output) {
+            return true;
+        }
+        if !state.candidates.copy_from_output(output) {
+            state.has_candidates = false;
+            state.candidate_owner = None;
+            state.renderer_visible = false;
+            state.anchor = None;
+            state.document = None;
+        }
+        state.candidate_detail.clear();
+        state.revision = state.revision.wrapping_add(1);
+        let published = state.has_candidates;
+        drop(state);
+        self.changed.notify_all();
+        published
+    }
+
     /// Atomically consumes the exact intent immediately before dispatcher
     /// mutation. Polling alone never consumes it, so a temporarily busy TSF
     /// callback can try again on its next bounded timer tick.

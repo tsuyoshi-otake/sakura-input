@@ -94,6 +94,25 @@ fn real_nano_commit(trigger: KeyCode) {
             .as_deref(),
         Some("昨日は新宿に遊びに行きました")
     );
+    let board = crate::ui::UiBoard::new();
+    board.publish_output_from(
+        dispatcher.ui_owner(),
+        session,
+        &out,
+        dispatcher.observed_learning_generation,
+    );
+    let profiles = dispatcher.app_profiles.clone();
+    dispatcher.refresh_preview(
+        session,
+        &board,
+        &Preferences::default(),
+        &profiles,
+        &mut out,
+    );
+    let page = board.wait_past(0).0.candidates.unwrap();
+    assert!(page.is_suggestion_preview());
+    assert_eq!(page.items[0].text, "昨日は新宿に遊びに行きました");
+    assert_eq!(page.items[0].annotation, "Mitsume nano");
     dispatcher.dispatch(&send(trigger), &mut out);
     if trigger == KeyCode::Tab {
         assert_eq!(out.candidate_kind(), Some(CandidateKind::Suggestion));
@@ -103,6 +122,13 @@ fn real_nano_commit(trigger: KeyCode) {
         );
     } else {
         assert_eq!(out.candidate_kind(), Some(CandidateKind::Conversion));
+        assert_eq!(out.preedit_text(), "機能は新宿に遊びに行きました");
+        let next = usize::from(out.selected_candidate().unwrap()) + 1;
+        assert_eq!(
+            out.candidate(next),
+            Some(("昨日は新宿に遊びに行きました", "Mitsume nano"))
+        );
+        dispatcher.dispatch(&send(KeyCode::Down), &mut out);
         assert_eq!(out.preedit_text(), "昨日は新宿に遊びに行きました");
     }
     dispatcher.dispatch(&send(KeyCode::Enter), &mut out);

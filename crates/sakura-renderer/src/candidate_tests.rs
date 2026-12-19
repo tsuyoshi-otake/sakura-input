@@ -182,6 +182,26 @@ fn item(text: &str, annotation: &str) -> Candidate {
 }
 
 #[test]
+fn digit_contrast_tracks_keyboard_ownership_on_both_pages() {
+    for colors in [crate::theme::light_palette(), crate::theme::dark_palette()] {
+        for kind in [CandidateKind::Suggestion, CandidateKind::Conversion] {
+            let mut page = candidates(vec![item("候補", "")], 0, kind);
+            page.presentation = CandidatePresentation::Compact;
+            let muted = number_color(colors, &page, false);
+            assert_ne!(muted, colors.ink);
+            assert_eq!(number_label(0), "1.");
+            if kind == CandidateKind::Conversion {
+                page.presentation = CandidatePresentation::UnfocusedPage;
+                assert_eq!(number_color(colors, &page, true), muted);
+            }
+            page.presentation = CandidatePresentation::Expanded;
+            assert_eq!(number_color(colors, &page, false), colors.ink);
+            assert_eq!(number_color(colors, &page, true), colors.selected_ink);
+        }
+    }
+}
+
+#[test]
 fn prediction_focus_and_conversion_have_distinct_labels_and_stable_rows() {
     let items = (0..9).map(|_| item("候補", "")).collect();
     let mut page = candidates(items, 0, CandidateKind::Suggestion);

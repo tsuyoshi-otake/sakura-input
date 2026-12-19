@@ -45,6 +45,7 @@ impl LongConversionService {
         })
     }
 
+    #[cfg(all(test, feature = "dev-fixtures"))]
     pub(crate) fn generated_top(
         &self,
         owner: u64,

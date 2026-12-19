@@ -1445,17 +1445,9 @@ fn draw(
         };
         text(
             dc,
-            if candidates.is_suggestion_preview() {
-                ""
-            } else {
-                number_label(global_index.saturating_sub(page.start))
-            },
+            number_label(global_index.saturating_sub(page.start)),
             number_rect,
-            if selected {
-                palette.selected_ink
-            } else {
-                palette.annotation
-            },
+            number_color(palette, candidates, selected),
             DT_RIGHT,
         );
 
@@ -2104,6 +2096,23 @@ fn page_rail(footer: RECT, candidates: &CandidateList, layout: Layout) -> PageRa
                 .saturating_add(thumb_height),
             ..track
         },
+    }
+}
+
+fn number_color(palette: Palette, candidates: &CandidateList, selected: bool) -> COLORREF {
+    let active = candidates.presentation == sakura_proto::types::CandidatePresentation::Expanded;
+    if active || palette.grid.is_none() {
+        return if selected {
+            palette.selected_ink
+        } else {
+            palette.ink
+        };
+    }
+    // Muted neutral on light and dark surfaces. High contrast keeps system inks.
+    if palette.surface.0 & 0xff > 128 {
+        crate::theme::rgb(0x98, 0x98, 0x98)
+    } else {
+        crate::theme::rgb(0xA0, 0xA0, 0xA0)
     }
 }
 

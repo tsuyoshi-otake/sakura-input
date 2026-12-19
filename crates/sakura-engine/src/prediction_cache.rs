@@ -14,6 +14,8 @@ pub(super) struct PredictionCache {
     pub(super) session: SessionId,
     pub(super) generation: u64,
     pub(super) has_result: bool,
+    preview_polls: u8,
+    pub(super) local_preview: bool,
     result: PredictionResult,
 }
 
@@ -84,8 +86,60 @@ impl PredictionCacheWork<'_> {
 }
 
 impl PredictionCache {
-    /// Only explicit navigation admits new rows. Preserve every visible
-    /// index, and freeze the page once focused (including click targets).
+    /// A real, selectable local conversion keeps the TSF layout lease alive
+    /// when there are no prefix hits. It is replaced only before focus.
+    fn prepare_preview(&mut self, id: SessionId, session: &Session, services: &KeyServices<'_>) {
+        self.preview_polls = 0;
+        self.local_preview = false;
+        let input = rerank_input(session);
+        let short = services.neural_reranker_scope == NeuralRerankerScope::AllNormalConversions;
+        if services.long_conversion.is_none()
+            || !input.generate
+            || session.mode != Mode::Hiragana
+            || !crate::long_conversion::reading_is_eligible(input.reading, short)
+            || (self.has_result
+                && self.result.candidates().len() == crate::prediction::MAX_SUGGESTIONS)
+        {
+            return;
+        }
+        if !self.has_result {
+            let Some(conversion) = services.conversion else {
+                return;
+            };
+            let mut options =
+                conversion_options(session, session.carry_right_id(), services.learning);
+            options.max_candidates = 2;
+            self.result.reset(0, id, session.prediction_generation);
+            self.local_preview = conversion
+                .with_candidates(input.reading, options, |rows| {
+                    rows.first().is_some_and(|first| {
+                        (short
+                            || crate::long_conversion::long_enough(input.reading)
+                            || (rows.len() > 1 && first.segments().len() >= 3))
+                            && self.result.preview_conversion(input.reading, first)
+                    })
+                })
+                .unwrap_or(false);
+            self.has_result =
+                self.local_preview && self.project_rows(services.normalizer, session.mode);
+        }
+        if self.has_result {
+            // Piggyback on existing candidate click polls. No new timer or worker.
+            self.preview_polls = 64;
+        }
+    }
+
+    fn merge_answers(&mut self, id: SessionId, session: &Session, rows: Vec<String>) {
+        let replace = !self.has_result || self.local_preview;
+        if replace {
+            self.result.reset(0, id, session.prediction_generation);
+        }
+        self.result.append_generated(session.preedit.as_str(), rows);
+        self.has_result = self.project_rows(&session.normalizer, session.mode);
+        self.local_preview = false;
+        self.preview_polls = 0;
+    }
+
     pub(super) fn include_generated(
         &mut self,
         id: SessionId,
@@ -97,19 +151,14 @@ impl PredictionCache {
         if !self.attempted_for(id, generation) {
             return;
         }
-        let Some(rows) = service.generated(
+        if let Some(rows) = service.generated(
             services.long_conversion_owner,
             id,
             generation,
             rerank_input(session),
-        ) else {
-            return;
-        };
-        if !self.has_result {
-            self.result.reset(0, id, generation);
+        ) {
+            self.merge_answers(id, session, rows);
         }
-        self.result.append_generated(session.preedit.as_str(), rows);
-        self.has_result = self.project_rows(services.normalizer, session.mode);
     }
 
     /// Project once, before the cache becomes visible to navigation, click,
@@ -139,6 +188,8 @@ impl PredictionCache {
             session: 0,
             generation: 0,
             has_result: false,
+            preview_polls: 0,
+            local_preview: false,
             result: PredictionResult::default(),
         }
     }
@@ -148,6 +199,8 @@ impl PredictionCache {
         self.explicit_retry_attempted = false;
         self.session = 0;
         self.generation = 0;
+        self.preview_polls = 0;
+        self.local_preview = false;
         self.has_result = false;
     }
 
@@ -263,8 +316,89 @@ pub(super) fn refresh_prediction(
         && cache.result.generation() == generation
         && !cache.result.is_empty()
         && cache.project_rows(services.normalizer, session.mode);
-    if !available {
-        cache.has_result = false;
+    cache.has_result = available;
+    cache.prepare_preview(session_id, session, services);
+    session.show_suggestions(cache.has_result);
+}
+
+impl Dispatcher {
+    pub(crate) fn pending_preview(&self, id: SessionId) -> bool {
+        self.prediction_cache.preview_polls > 0 && self.prediction_cache.session == id
     }
-    session.show_suggestions(available);
+
+    /// Executed on the session's own connection. Stage both the replacement
+    /// page and its commit mapping until the board accepts this owner.
+    pub(crate) fn refresh_preview(
+        &mut self,
+        id: SessionId,
+        board: &crate::ui::UiBoard,
+        preferences: &Preferences,
+        profiles: &[AppProfile],
+        out: &mut OutputBuf,
+    ) {
+        if !self.pending_preview(id) {
+            return;
+        }
+        self.prediction_cache.preview_polls -= 1;
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let generation = session.prediction_generation;
+        if !session.suggestions_visible
+            || session.suggestion_focused
+            || session.converting
+            || !session.prediction_enabled
+            || !session.host_policy().allows_local_worker()
+            || !self.prediction_cache.attempted_for(id, generation)
+            || self.neural_reranker_scope == NeuralRerankerScope::Off
+            || self.neural_reranker_scope != preferences.neural_reranker_scope
+            || self.prediction_enabled != preferences.prediction_enabled
+            || self.suggest_accept != preferences.suggest_accept
+            || self.normalizer != preferences.normalizer
+            || self.app_profiles.as_ref() != profiles
+            || self
+                .learning
+                .as_ref()
+                .is_some_and(|s| s.generation() != self.observed_learning_generation)
+        {
+            self.prediction_cache.preview_polls = 0;
+            return;
+        }
+        let Some(rows) = self.long_conversion.as_ref().and_then(|service| {
+            service.generated(
+                self.long_conversion_owner,
+                id,
+                generation,
+                rerank_input(session),
+            )
+        }) else {
+            return;
+        };
+        self.prediction_cache.preview_polls = 0;
+        let mut next = self.prediction_cache.clone();
+        next.merge_answers(id, session, rows);
+        if !next.has_result {
+            return;
+        }
+        out.clear();
+        let view = PredictionCacheWork::Probe {
+            cache: &next,
+            stale: false,
+        };
+        let mut preview = session.clone();
+        if render_suggestions(
+            id,
+            &mut preview,
+            &session.normalizer,
+            self.conversion.as_deref(),
+            &view,
+            &mut self.scratch,
+            out,
+        )
+        .is_ok()
+            && board.refresh_preview(self.ui_owner(), id, out, self.observed_learning_generation)
+        {
+            self.prediction_cache = next;
+        }
+    }
 }

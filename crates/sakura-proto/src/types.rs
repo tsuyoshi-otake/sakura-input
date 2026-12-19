@@ -241,14 +241,26 @@ pub enum CandidatePresentation {
     Compact = 0,
     /// Show the bounded current candidate page.
     Expanded = 1,
+    /// Renderer page carried over to conversion before digit navigation.
+    /// The local default is selected but digits still type literal text.
+    UnfocusedPage = 2,
 }
 
 impl CandidatePresentation {
     /// Every presentation, in declaration order.
-    pub const ALL: [CandidatePresentation; 2] = [
+    pub const ALL: [CandidatePresentation; 3] = [
         CandidatePresentation::Compact,
         CandidatePresentation::Expanded,
+        CandidatePresentation::UnfocusedPage,
     ];
+
+    /// Keep the host response readable by already-loaded TSF DLLs.
+    pub(crate) fn for_host(self) -> Self {
+        match self {
+            Self::UnfocusedPage => Self::Expanded,
+            other => other,
+        }
+    }
 
     /// Encodes as the independent candidate-list presentation byte.
     pub fn encode<S: Sink>(self, w: &mut S) -> Result<(), Error> {
@@ -260,6 +272,7 @@ impl CandidatePresentation {
         match r.read_u8()? {
             0 => Ok(Self::Compact),
             1 => Ok(Self::Expanded),
+            2 => Ok(Self::UnfocusedPage),
             _ => Err(Error::BadEnum),
         }
     }
@@ -1080,7 +1093,7 @@ mod tests {
     #[test]
     fn candidate_presentation_decode_is_strict() {
         let mut buf = Vec::new();
-        VecSink::new(&mut buf).write_u8(2).expect("write");
+        VecSink::new(&mut buf).write_u8(3).expect("write");
         let mut r = Reader::new(&buf);
         assert_eq!(CandidatePresentation::decode(&mut r), Err(Error::BadEnum));
     }
@@ -1104,7 +1117,7 @@ mod tests {
             .expect("encode candidate list");
         // The role remains a valid conversion byte. Corrupt only the distinct
         // presentation byte that immediately follows it.
-        buf[1] = 2;
+        buf[1] = 3;
 
         let mut r = Reader::new(&buf);
         assert_eq!(CandidateList::decode(&mut r), Err(Error::BadEnum));

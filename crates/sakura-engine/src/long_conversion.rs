@@ -402,9 +402,7 @@ fn worker_loop(shared: Arc<Shared>) {
         let candidates = build_candidates(&shared.conversion, &work);
         if let Some(generator) = &generator {
             if work.generate
-                && (work.allow_short_reading
-                    || work.reading.chars().count() >= MINIMUM_LONG_READING_CHARS
-                    || candidates.is_some())
+                && (work.allow_short_reading || long_enough(&work.reading) || candidates.is_some())
             {
                 generator.submit(&work);
             }
@@ -474,7 +472,7 @@ fn build_candidates(
         .with_candidates(&work.reading, options, |candidates| {
             if candidates.len() < 2
                 || (!work.allow_short_reading
-                    && (work.reading.chars().count() < MINIMUM_LONG_READING_CHARS
+                    && (!long_enough(&work.reading)
                         && candidates
                             .first()
                             .map_or(0, |candidate| candidate.segments().len())
@@ -498,11 +496,15 @@ fn build_candidates(
         .flatten()
 }
 
+pub(crate) fn long_enough(reading: &str) -> bool {
+    reading.chars().count() >= MINIMUM_LONG_READING_CHARS
+}
+
 fn reading_can_have_three_segments(reading: &str) -> bool {
     reading.chars().count() >= MINIMUM_SEGMENTED_READING_CHARS
 }
 
-fn reading_is_eligible(reading: &str, allow_short_reading: bool) -> bool {
+pub(crate) fn reading_is_eligible(reading: &str, allow_short_reading: bool) -> bool {
     !reading.is_empty() && (allow_short_reading || reading_can_have_three_segments(reading))
 }
 

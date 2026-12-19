@@ -1,23 +1,16 @@
-//! Admission of a ready whole-reading answer on the first ordinary Space.
-//! A dictionary match keeps its own segments, learning key and lexical tail.
-//! A new surface has no lexical authority and occupies one retained row.
+//! Space keeps the dictionary selection. Only selectable, distinct whole
+//! alternatives are pinned for the opening segment and its live page.
 use super::{
-    protect_final_particle, CandidateEvidence, ConversionCandidate, ConversionSegment, FixedStr,
-    Mode, Session, MAX_PREEDIT_BYTES,
+    protect_final_particle, CandidateEvidence, ConversionCandidate, FixedStr, Mode, Session,
+    MAX_PREEDIT_BYTES,
 };
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Choice<'a> {
-    Local(usize),
-    Whole(&'a str, ConversionSegment),
-}
-
-pub(super) fn choose<'a>(
+pub(super) fn admit(
     session: &Session,
-    surface: &'a str,
+    surface: &str,
     direct: &[ConversionCandidate],
     preferred: usize,
-) -> Option<Choice<'a>> {
+) -> Option<()> {
     let reading = session.preedit.as_str();
     let local = direct.get(preferred)?;
     if session.mode != Mode::Hiragana
@@ -30,6 +23,7 @@ pub(super) fn choose<'a>(
             .is_some()
         || surface.is_empty()
         || surface == reading
+        || surface == local.text()
         || direct
             .iter()
             .any(|c| c.evidence_class() == CandidateEvidence::ExactUser)
@@ -75,7 +69,7 @@ pub(super) fn choose<'a>(
         ) {
             return None;
         }
-        return Some(Choice::Local(index));
+        return Some(());
     }
 
     let mut normalized = FixedStr::<MAX_PREEDIT_BYTES>::new();
@@ -86,13 +80,5 @@ pub(super) fn choose<'a>(
     if normalized.is_empty() {
         return None;
     }
-    Some(Choice::Whole(
-        surface,
-        ConversionSegment {
-            reading_end: u16::try_from(reading.len()).ok()?,
-            text_end: u16::try_from(surface.len()).ok()?,
-            word_count: 1,
-            ..Default::default()
-        },
-    ))
+    Some(())
 }
