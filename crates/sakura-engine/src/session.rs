@@ -158,11 +158,19 @@ pub(crate) struct SessionRawRepairSelection {
     pub(crate) segment_count: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RetainedSource {
+    #[default]
+    DictionaryPath,
+    MitsumeNano,
+}
+
 /// A whole-reading path may contain a bunsetsu that an isolated, bounded
 /// search does not rediscover. Keep only those missing rows, packed into
 /// the same byte budget as the original candidate. A zero end is vacant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct RetainedSegment {
+    pub(crate) source: RetainedSource,
     start: u16,
     end: u16,
     pub(crate) right_id: u16,
@@ -1001,6 +1009,7 @@ impl Session {
         index: usize,
         segment: &ConversionSegment,
         surface: &str,
+        source: RetainedSource,
     ) -> Option<()> {
         if surface.is_empty()
             || self.segment_range(index)?
@@ -1020,6 +1029,7 @@ impl Session {
         let start = u16::try_from(text.len()).ok()?;
         text.push_str(surface).ok()?;
         rows[index] = RetainedSegment {
+            source,
             start,
             end: u16::try_from(text.len()).ok()?,
             right_id: segment.right_id,

@@ -40,16 +40,44 @@ impl LongConversionService {
         generation: u64,
         input: RerankInput<'_>,
     ) -> Option<Vec<String>> {
+        self.with_generated(owner, session, generation, input, |rows| {
+            Some(rows.to_vec())
+        })
+    }
+
+    pub(crate) fn generated_top(
+        &self,
+        owner: u64,
+        session: SessionId,
+        generation: u64,
+        input: RerankInput<'_>,
+    ) -> Option<String> {
+        self.with_generated(owner, session, generation, input, |rows| {
+            rows.first().cloned()
+        })
+    }
+
+    fn with_generated<T>(
+        &self,
+        owner: u64,
+        session: SessionId,
+        generation: u64,
+        input: RerankInput<'_>,
+        select: impl FnOnce(&[String]) -> Option<T>,
+    ) -> Option<T> {
+        if !input.generate {
+            return None;
+        }
         let results = lock(&self.shared.generated.0);
         let (request, rows) = results.as_ref()?;
         let key = &request.key;
-        (input.generate
-            && key.owner == owner
+        (key.owner == owner
             && key.session == session
             && key.generation == generation
             && request.text == input.reading
             && key.context_hash == input.context_hash())
-        .then(|| rows.clone())
+        .then(|| select(rows))
+        .flatten()
     }
 }
 
@@ -262,6 +290,29 @@ fn parse(line: &str) -> Option<Vec<String>> {
         rows.push(text.to_owned());
     }
     Some(rows)
+}
+
+#[cfg(all(test, feature = "dev-fixtures"))]
+impl LongConversionService {
+    /// Satisfy only a request admitted by the real key path. There is no
+    /// background consumer or reliance on thread timing in these tests.
+    pub(crate) fn test_nano_service() -> Arc<Self> {
+        Arc::new(super::gate_tests::service())
+    }
+
+    pub(crate) fn test_finish_nano(&self, surface: &str) -> bool {
+        let Some(work) = lock(&self.shared.pending).take().filter(|w| w.generate) else {
+            return false;
+        };
+        *lock(&self.shared.generated.0) = Some((
+            Reading {
+                key: work.key,
+                text: work.reading,
+            },
+            vec![surface.into()],
+        ));
+        true
+    }
 }
 
 #[cfg(test)]
