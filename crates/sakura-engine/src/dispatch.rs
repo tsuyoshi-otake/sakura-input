@@ -33,7 +33,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use sakura_core::conversion::{
     CandidateOrigin, ConversionInput, ConversionInputClass, CorrectionMap, CorrectionRun,
@@ -69,12 +68,10 @@ use crate::learning::{
     ForgetPredictionOutcome, LearningPreference, LearningService, StagedCorrection,
 };
 use crate::long_conversion::LongConversionService;
-use crate::prediction::{
-    PredictionCandidate, PredictionResult, PredictionService, PredictionSource,
-};
+use crate::prediction::{PredictionCandidate, PredictionService, PredictionSource};
 use crate::session::{
-    scope_is_sensitive, text_hash, RawProvenanceState, RetainedSegment, RetainedSource, Session,
-    SessionCrossCommitBridge, SessionTable,
+    scope_is_sensitive, text_hash, RawProvenanceState, RetainedSegment, Session,
+    SessionCrossCommitBridge, SessionTable, SpaceRows,
 };
 use crate::shift_ascii_space::{
     decide_shift_ascii_convert, ConversionTrigger, ShiftAsciiConvertDecision,
@@ -91,7 +88,6 @@ mod space_nano;
 /// for diagnostics. There is no released engine yet to track compatibility
 /// against, so it simply mirrors the workspace version.
 const ENGINE_VERSION: [u16; 3] = [1, 0, 0];
-const PREDICTION_TIMEOUT: Duration = Duration::from_millis(10);
 
 /// Why [`Dispatcher::new`] could not build itself from the shipped defaults.
 ///
@@ -592,7 +588,9 @@ impl Dispatcher {
         let keymap_changed = self
             .keymap_preset
             .is_some_and(|current| current != preferences.keymap_preset);
-        let prediction_policy_changed = self.prediction_enabled != preferences.prediction_enabled
+        let prediction_policy_changed = self.neural_reranker_scope
+            != preferences.neural_reranker_scope
+            || self.prediction_enabled != preferences.prediction_enabled
             || self.suggest_accept != preferences.suggest_accept
             || self.normalizer != preferences.normalizer
             || self.app_profiles.as_ref() != profiles.as_ref();
@@ -1949,175 +1947,11 @@ struct KeyWork<'a> {
     absorb_teardown_space: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PredictionCache {
-    attempted: bool,
-    explicit_retry_attempted: bool,
-    session: SessionId,
-    generation: u64,
-    has_result: bool,
-    result: PredictionResult,
-}
-
-/// Cache access granted to one key-resolution pass.
-///
-/// Apply owns the mutable cache and may refresh it. Probe only borrows the
-/// existing result and can make a stale generation appear empty. Keeping the
-/// two capabilities in distinct enum variants prevents a future Probe branch
-/// from accidentally clearing, filling, or requesting through the live cache,
-/// while avoiding a fixed-result clone on every physical test key.
-enum PredictionCacheWork<'a> {
-    Apply(&'a mut PredictionCache),
-    Probe {
-        cache: &'a PredictionCache,
-        stale: bool,
-    },
-}
-
-impl PredictionCacheWork<'_> {
-    fn candidates(
-        &self,
-        session: SessionId,
-        generation: u64,
-    ) -> Option<&[crate::prediction::PredictionCandidate]> {
-        match self {
-            Self::Apply(cache) => cache.candidates(session, generation),
-            Self::Probe { cache, stale } if !stale => cache.candidates(session, generation),
-            Self::Probe { .. } => None,
-        }
-    }
-
-    fn attempted_for(&self, session: SessionId, generation: u64) -> bool {
-        match self {
-            Self::Apply(cache) => cache.attempted_for(session, generation),
-            Self::Probe { cache, stale } if !stale => cache.attempted_for(session, generation),
-            Self::Probe { .. } => false,
-        }
-    }
-
-    fn explicit_retry_attempted_for(&self, session: SessionId, generation: u64) -> bool {
-        match self {
-            Self::Apply(cache) => cache.explicit_retry_attempted_for(session, generation),
-            Self::Probe { cache, stale } if !stale => {
-                cache.explicit_retry_attempted_for(session, generation)
-            }
-            Self::Probe { .. } => false,
-        }
-    }
-
-    fn clear(&mut self) {
-        if let Self::Apply(cache) = self {
-            cache.clear();
-        }
-    }
-
-    fn clear_if_session(&mut self, session: SessionId) {
-        if let Self::Apply(cache) = self {
-            cache.clear_if_session(session);
-        }
-    }
-
-    fn apply_mut(&mut self) -> Option<&mut PredictionCache> {
-        match self {
-            Self::Apply(cache) => Some(*cache),
-            Self::Probe { .. } => None,
-        }
-    }
-}
-
-impl PredictionCache {
-    /// Only explicit navigation admits new rows. Preserve every visible
-    /// index, and freeze the page once focused (including click targets).
-    fn include_generated(
-        &mut self,
-        id: SessionId,
-        session: &Session,
-        services: &KeyServices<'_>,
-        service: &LongConversionService,
-    ) {
-        let generation = session.prediction_generation;
-        if !self.attempted_for(id, generation) {
-            return;
-        }
-        let Some(rows) = service.generated(
-            services.long_conversion_owner,
-            id,
-            generation,
-            rerank_input(session),
-        ) else {
-            return;
-        };
-        if !self.has_result {
-            self.result.reset(0, id, generation);
-        }
-        self.result.append_generated(session.preedit.as_str(), rows);
-        self.has_result = self.project_rows(services.normalizer, session.mode);
-    }
-
-    /// Project once, before the cache becomes visible to navigation, click,
-    /// digit, history deletion and commit. All of them then share one order.
-    fn project_rows(&mut self, normalizer: &Normalizer, mode: Mode) -> bool {
-        let candidates = self.result.candidates();
-        let Ok(projection) =
-            CandidateProjection::build_prefix(candidates.len(), |index, surface| {
-                normalizer.normalize_into(candidates[index].surface(), mode, surface)
-            })
-        else {
-            return false;
-        };
-        self.result.retain_indices(|raw| {
-            projection
-                .visible_index(raw)
-                .and_then(|i| projection.raw_index(i))
-                == Some(raw)
-        });
-        !self.result.is_empty()
-    }
-
-    fn new() -> Self {
-        Self {
-            attempted: false,
-            explicit_retry_attempted: false,
-            session: 0,
-            generation: 0,
-            has_result: false,
-            result: PredictionResult::default(),
-        }
-    }
-
-    fn clear(&mut self) {
-        self.attempted = false;
-        self.explicit_retry_attempted = false;
-        self.session = 0;
-        self.generation = 0;
-        self.has_result = false;
-    }
-
-    fn clear_if_session(&mut self, session: SessionId) {
-        if self.attempted && self.session == session {
-            self.clear();
-        }
-    }
-
-    fn attempted_for(&self, session: SessionId, generation: u64) -> bool {
-        self.attempted && self.session == session && self.generation == generation
-    }
-
-    fn explicit_retry_attempted_for(&self, session: SessionId, generation: u64) -> bool {
-        self.attempted_for(session, generation) && self.explicit_retry_attempted
-    }
-
-    fn candidates(
-        &self,
-        session: SessionId,
-        generation: u64,
-    ) -> Option<&[crate::prediction::PredictionCandidate]> {
-        (self.has_result
-            && self.result.session() == session
-            && self.result.generation() == generation)
-            .then(|| self.result.candidates())
-    }
-}
+#[path = "prediction_cache.rs"]
+mod prediction_cache;
+use prediction_cache::{
+    prediction_is_eligible, refresh_prediction, PredictionCache, PredictionCacheWork,
+};
 
 fn repair_suppressed(session: &Session, learning: Option<&LearningService>) -> bool {
     if scope_is_sensitive(session.scope) || !session.scope_classified() {
@@ -2948,6 +2782,7 @@ fn project_repair_segment(
 
 #[derive(Clone, Copy, Default)]
 struct CommitSegmentMeta {
+    whole_reading: bool,
     right_id: u16,
     it_words: u8,
     total_words: u8,
@@ -2978,6 +2813,7 @@ fn candidate_meta(
         synthetic_exact: candidate.is_synthetic_exact(),
         raw_repair: candidate.origin() != CandidateOrigin::Direct,
         bridge_tail: conversion.cross_commit_tail(candidate),
+        whole_reading: false,
     }
 }
 
@@ -5116,6 +4952,7 @@ fn append_segment_surface(
 enum SegmentRow<'a> {
     Local(&'a ConversionCandidate),
     Retained(&'a str, RetainedSegment),
+    Whole(&'a str),
 }
 
 impl<'a> From<&'a ConversionCandidate> for SegmentRow<'a> {
@@ -5128,23 +4965,26 @@ impl<'a> SegmentRow<'a> {
     fn text(self) -> &'a str {
         match self {
             Self::Local(candidate) => candidate.text(),
-            Self::Retained(text, _) => text,
+            Self::Retained(text, _) | Self::Whole(text) => text,
         }
     }
 
     fn annotation(self) -> &'a str {
         match self {
             Self::Local(candidate) => candidate.annotation(),
-            Self::Retained(_, row) => match row.source {
-                RetainedSource::MitsumeNano => "Mitsume nano",
-                RetainedSource::DictionaryPath => "",
-            },
+            Self::Retained(_, _) => "",
+            Self::Whole(_) => "Mitsume nano",
         }
     }
 
     fn meta(self, service: &ConversionService) -> CommitSegmentMeta {
         match self {
             Self::Local(candidate) => candidate_meta(service, candidate),
+            Self::Whole(_) => CommitSegmentMeta {
+                whole_reading: true,
+                total_words: 1,
+                ..Default::default()
+            },
             Self::Retained(_, segment) => CommitSegmentMeta {
                 right_id: segment.right_id,
                 it_words: segment.it_words,
@@ -5190,6 +5030,7 @@ fn matching_predictions(
 struct SegmentRows<'a> {
     local: &'a [ConversionCandidate],
     retained: Option<(&'a str, RetainedSegment)>,
+    extras: Option<&'a SpaceRows>,
     order: PredictionOrder,
 }
 
@@ -5198,11 +5039,21 @@ impl<'a> SegmentRows<'a> {
         Self {
             local,
             retained: session.retained_segment(index),
+            extras: session.space_rows.as_ref().filter(|_| index == 0),
             order: session.prediction_order,
         }
     }
 
+    fn local_count(&self) -> usize {
+        (self.local.len() + usize::from(self.retained.is_some())).min(sakura_proto::MAX_CANDIDATES)
+    }
+
     fn at(&self, index: usize) -> SegmentRow<'a> {
+        if let Some(extra) = self.extras {
+            if let Some(offset) = index.checked_sub(self.local_count()) {
+                return SegmentRow::Whole(&extra.answers[offset]);
+            }
+        }
         match self.retained {
             Some((text, meta)) if index == 0 => SegmentRow::Retained(text, meta),
             Some(_) => SegmentRow::Local(&self.local[index - 1]),
@@ -5218,13 +5069,8 @@ impl<'a> SegmentRows<'a> {
         normalizer: &Normalizer,
         mode: Mode,
     ) -> Result<CandidateProjection, ProjectionError> {
-        let count = match (self.local.len(), self.retained) {
-            // Reserve one slot for the missing path, displacing only the
-            // final local row when the transport is already full.
-            (sakura_proto::MAX_CANDIDATES, Some(_)) => sakura_proto::MAX_CANDIDATES,
-            (len, Some(_)) => len + 1,
-            (len, None) => len,
-        };
+        let count = (self.local_count() + self.extras.map_or(0, |rows| rows.answers.len()))
+            .min(sakura_proto::MAX_CANDIDATES);
         let mut projection = CandidateProjection::build_prefix(count, |index, surface| {
             append_candidate_surface(
                 self.at(index),
@@ -5238,6 +5084,9 @@ impl<'a> SegmentRows<'a> {
         })?;
         if transform == SegmentTransform::None {
             self.order.apply(&mut projection);
+            if let Some(extra) = self.extras {
+                projection.insert_extras(self.local_count(), extra.insert_at);
+            }
         }
         Ok(projection)
     }
@@ -5291,6 +5140,7 @@ fn project_conversion_candidates(
     SegmentRows {
         local: candidates,
         retained: None,
+        extras: None,
         order: PredictionOrder::default(),
     }
     .project(raw_input, transform, cycle, normalizer, mode)
@@ -5590,6 +5440,11 @@ fn commit_converted_segments(
                     scratch,
                 )?;
             }
+            if override_candidate.meta.whole_reading {
+                context_right_id = 0;
+                total_words = 1;
+                break;
+            }
             context_right_id = override_candidate.meta.right_id;
             it_words = it_words.saturating_add(override_candidate.meta.it_words);
             total_words = total_words.saturating_add(override_candidate.meta.total_words);
@@ -5683,6 +5538,9 @@ fn commit_converted_segments(
                 context_right_id = meta.right_id;
                 it_words = it_words.saturating_add(meta.it_words);
                 total_words = total_words.saturating_add(meta.total_words);
+                if meta.whole_reading {
+                    break;
+                }
                 synthetic_exact_committed |= meta.synthetic_exact;
                 raw_repair_committed |= meta.raw_repair;
                 if index + 1 == count
@@ -5831,11 +5689,11 @@ fn begin_conversion(
     }
     let initial_context = session.carry_right_id();
     let options = conversion_options(session, initial_context, learning);
-    // Take at most one ready answer, before entering conversion. Subsequent
+    // Snapshot ready alternatives before entering conversion. Subsequent
     // navigation and commit use the pinned session rows, never the worker.
-    let nano = if trigger.is_space && initial_selection == 0 && raw_repair_plans.is_empty() {
+    let mut nano = if trigger.is_space && initial_selection == 0 && raw_repair_plans.is_empty() {
         long_conversion.and_then(|service| {
-            service.generated_top(
+            service.generated(
                 long_conversion_owner,
                 session_id,
                 session.prediction_generation,
@@ -5845,7 +5703,6 @@ fn begin_conversion(
     } else {
         None
     };
-    let mut retain_nano = false;
     session.begin_conversion(options.skip_input_repair);
     session.selected_candidate = initial_selection;
     let mut segments: FixedVec<ConversionSegment, MAX_SEGMENTS> = FixedVec::new();
@@ -5966,23 +5823,7 @@ fn begin_conversion(
                     direct_limit,
                     rejected,
                 );
-                let choice = nano
-                    .as_deref()
-                    .filter(|_| !authoritative && !preserve_exact_initial)
-                    .and_then(|surface| {
-                        space_nano::choose(session, surface, &candidates[..direct_limit], preferred)
-                    });
-                let mut selected = if let Some(choice) = choice {
-                    match choice {
-                        space_nano::Choice::Local(index) => index,
-                        space_nano::Choice::Whole(surface, segment) => {
-                            retain_nano = true;
-                            chosen_selection = 0;
-                            return selected_surface.push_str(surface).is_ok()
-                                && segments.push(segment).is_ok();
-                        }
-                    }
-                } else if preserve_exact_initial {
+                let mut selected = if preserve_exact_initial {
                     0
                 } else if !authoritative {
                     long_conversion
@@ -6052,6 +5893,18 @@ fn begin_conversion(
                 };
                 chosen_selection = i16::try_from(visible_selected).unwrap_or(i16::MAX);
                 let candidate = &candidates[raw_selected];
+                if let Some(rows) = &mut nano {
+                    rows.retain(|surface| {
+                        !preserve_exact_initial
+                            && space_nano::admit(
+                                session,
+                                surface,
+                                &candidates[..direct_limit],
+                                raw_selected,
+                            )
+                            .is_some()
+                    });
+                }
                 if selected_surface.push_str(candidate.text()).is_err() {
                     return false;
                 }
@@ -6133,16 +5986,7 @@ fn begin_conversion(
         scratch.clear();
         return Ok(());
     }
-    let selections = if retain_nano {
-        session
-            .retain_segment(
-                0,
-                &segments.as_slice()[0],
-                selected_surface.as_str(),
-                RetainedSource::MitsumeNano,
-            )
-            .map(|()| selections)
-    } else if segments.len() > 1 && raw_repair_plans.is_empty() {
+    let selections = if segments.len() > 1 && raw_repair_plans.is_empty() {
         conversion.and_then(|service| {
             initial_segment_selections(
                 session,
@@ -6156,7 +6000,14 @@ fn begin_conversion(
         Some(selections)
     };
     if let Some(selections) = selections {
-        if !previous_page.is_empty() {
+        if let Some(answers) = nano.filter(|v| !v.is_empty()) {
+            session.space_rows = Some(SpaceRows {
+                answers: answers.into(),
+                insert_at: selections[0].max(0) as usize + 1,
+                local: selections[0],
+            });
+        }
+        if !previous_page.is_empty() || session.space_rows.is_some() {
             session.continue_prediction_page(prediction_order);
         }
         for (index, selection) in selections.into_iter().enumerate().take(segments.len()) {
@@ -6243,7 +6094,7 @@ fn initial_segment_selections(
         )
         .ok()??;
         if retain {
-            session.retain_segment(index, segment, surface, RetainedSource::DictionaryPath)?;
+            session.retain_segment(index, segment, surface)?;
         }
         selections[index] = selection;
         right_id = next_right_id;
@@ -6744,98 +6595,6 @@ fn apply_alnum_char(
             Ok(())
         }
     }
-}
-
-fn prediction_is_eligible(session: &Session, services: &KeyServices<'_>) -> bool {
-    session.host_policy().allows_local_worker()
-        && services.prediction_enabled
-        && services.suggest_accept != SuggestAccept::Disabled
-        && services.prediction.is_some()
-        && !scope_is_sensitive(session.scope)
-        && !session.converting
-        && !session.shifted_ascii
-        && !session.preedit.is_empty()
-        && usize::from(session.cursor) == session.preedit.as_str().chars().count()
-}
-
-/// Runs one automatic request, or one bounded explicit retry, for a
-/// `(session, generation)` pair. A timeout is remembered as a terminal empty
-/// result until the preedit changes; an explicit PredictNext/Prev may reopen
-/// that terminal once, but never more than once for the same generation.
-fn refresh_prediction(
-    session_id: SessionId,
-    session: &mut Session,
-    services: &KeyServices<'_>,
-    cache: &mut PredictionCacheWork<'_>,
-    policy: ExecutionPolicy,
-    explicit_direction: Option<i16>,
-) {
-    if !prediction_is_eligible(session, services) {
-        session.hide_suggestions();
-        if policy.allows_prediction_cache_mutation() {
-            cache.clear_if_session(session_id);
-        }
-        return;
-    }
-    let generation = session.prediction_generation;
-    let attempted = cache.attempted_for(session_id, generation);
-    let can_retry = explicit_direction.is_some()
-        && attempted
-        && !cache.explicit_retry_attempted_for(session_id, generation)
-        && cache.candidates(session_id, generation).is_none();
-    if (!can_retry && attempted) || !policy.allows_prediction_request() {
-        return;
-    }
-
-    let Some(cache) = cache.apply_mut() else {
-        // Probe deliberately has no request or mutation capability. Its
-        // immutable view above is sufficient for action-consumption parity.
-        return;
-    };
-    if cache.attempted_for(session_id, generation) {
-        // The first automatic request already reached a terminal empty state.
-        // This flag is the fixed-capacity owner of the one explicit retry.
-        cache.explicit_retry_attempted = true;
-    } else {
-        cache.attempted = true;
-        cache.explicit_retry_attempted = false;
-        cache.session = session_id;
-        cache.generation = generation;
-    }
-    let learning_generation = services.learning.map(LearningService::generation);
-    cache.has_result = services.prediction.is_some_and(|service| {
-        service.request_into(
-            session_id,
-            generation,
-            session.preedit.as_str(),
-            session.domain_it_ratio_per_mille(),
-            session.input_support,
-            scope_is_sensitive(session.scope)
-                || !session.scope_classified
-                || services.learning.as_ref().is_some_and(|learning| {
-                    learning.is_repair_suppressed(session.preedit.as_str())
-                }),
-            PREDICTION_TIMEOUT,
-            &mut cache.result,
-        )
-    });
-    // A clear or commit in another connection may have changed history while
-    // the prediction worker was ranking. Never expose a result from the old
-    // epoch; the next key gets one bounded retry against current history.
-    if services.learning.map(LearningService::generation) != learning_generation {
-        cache.clear();
-        session.hide_suggestions();
-        return;
-    }
-    let available = cache.has_result
-        && cache.result.session() == session_id
-        && cache.result.generation() == generation
-        && !cache.result.is_empty()
-        && cache.project_rows(services.normalizer, session.mode);
-    if !available {
-        cache.has_result = false;
-    }
-    session.show_suggestions(available);
 }
 
 fn focus_prediction_after_refresh(
@@ -7573,6 +7332,7 @@ fn render_converted_segments(
     let mut pending_selections: [Option<i16>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
     let mut keys = SegmentKeys::default();
     let mut focused_left_context = context_right_id;
+    let mut restore_local = None;
     for (index, pending_selection) in pending_selections
         .iter_mut()
         .enumerate()
@@ -7667,6 +7427,16 @@ fn render_converted_segments(
             };
             scratch.clear();
             let selected_candidate = rows.at(raw_selected);
+            if rows.extras.is_some() && !matches!(selected_candidate, SegmentRow::Whole(_)) {
+                let before = (0..selected)
+                    .filter(|&i| {
+                        projection
+                            .raw_index(i)
+                            .is_some_and(|r| r >= rows.local_count())
+                    })
+                    .count();
+                restore_local = Some((selected - before) as i16);
+            }
             append_candidate_surface(
                 selected_candidate,
                 raw_segment,
@@ -7758,11 +7528,17 @@ fn render_converted_segments(
             Ok(Ok(Some((selected, rendered_chars, meta)))) => {
                 *pending_selection = Some(selected);
                 cursor = cursor.saturating_add(rendered_chars);
+                if meta.whole_reading {
+                    break;
+                }
                 context_right_id = meta.right_id;
             }
             Ok(Err(overflow)) => return Err(overflow),
             Ok(Ok(None)) | Err(_) => return Ok(false),
         }
+    }
+    if let (Some(extra), Some(local)) = (&mut session.space_rows, restore_local) {
+        extra.local = local;
     }
     session.focused_left_context = focused_left_context;
     for (index, selected) in pending_selections.into_iter().enumerate() {

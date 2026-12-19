@@ -158,11 +158,21 @@ pub(crate) struct SessionRawRepairSelection {
     pub(crate) segment_count: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum RetainedSource {
-    #[default]
-    DictionaryPath,
-    MitsumeNano,
+/// Extra rows belong only to the initial whole reading. Keep the underlying
+/// segment selection so editing a boundary never reuses a display index.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SpaceRows {
+    pub(crate) answers: std::sync::Arc<[String]>,
+    pub(crate) insert_at: usize,
+    pub(crate) local: i16,
+}
+
+impl std::fmt::Debug for SpaceRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpaceRows")
+            .field("count", &self.answers.len())
+            .finish()
+    }
 }
 
 /// A whole-reading path may contain a bunsetsu that an isolated, bounded
@@ -170,7 +180,6 @@ pub(crate) enum RetainedSource {
 /// the same byte budget as the original candidate. A zero end is vacant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct RetainedSegment {
-    pub(crate) source: RetainedSource,
     start: u16,
     end: u16,
     pub(crate) right_id: u16,
@@ -425,6 +434,7 @@ pub struct Session {
     conversion_presentation: CandidatePresentation,
     /// Bound to a single full-reading segment, like its visible selection.
     pub(crate) prediction_order: PredictionOrder,
+    pub(crate) space_rows: Option<SpaceRows>,
     /// Conversion candidates are visible as soon as conversion starts, but
     /// their numbered shortcuts are inactive until an explicit candidate
     /// navigation/expand/page action focuses the list. This is independent
@@ -544,6 +554,7 @@ impl Session {
             conversion_repair_suppressed: false,
             conversion_presentation: CandidatePresentation::Compact,
             prediction_order: PredictionOrder::default(),
+            space_rows: None,
             conversion_focused: false,
             conversion_rows: 0,
             prediction_generation: 0,
@@ -1009,7 +1020,6 @@ impl Session {
         index: usize,
         segment: &ConversionSegment,
         surface: &str,
-        source: RetainedSource,
     ) -> Option<()> {
         if surface.is_empty()
             || self.segment_range(index)?
@@ -1029,7 +1039,6 @@ impl Session {
         let start = u16::try_from(text.len()).ok()?;
         text.push_str(surface).ok()?;
         rows[index] = RetainedSegment {
-            source,
             start,
             end: u16::try_from(text.len()).ok()?,
             right_id: segment.right_id,
@@ -1060,6 +1069,7 @@ impl Session {
     }
 
     fn invalidate_resized_rows(&mut self, index: usize) {
+        self.space_rows = None;
         self.prediction_order = PredictionOrder::default();
         self.conversion_rows = 0;
         self.retype_auto_selection = None;
@@ -1151,7 +1161,7 @@ impl Session {
     /// Preserve the page when moving from predictions to conversion.
     /// Only explicit navigation gives the number keys to the list.
     pub(crate) fn continue_prediction_page(&mut self, order: PredictionOrder) {
-        self.conversion_presentation = CandidatePresentation::Expanded;
+        self.conversion_presentation = CandidatePresentation::UnfocusedPage;
         if self.segment_count() == 1 {
             self.prediction_order = order;
         }
@@ -1210,6 +1220,7 @@ impl Session {
     }
 
     pub(crate) fn clear_segments(&mut self) {
+        self.space_rows = None;
         self.prediction_order = PredictionOrder::default();
         self.conversion_rows = 0;
         self.retype_auto_selection = None;
@@ -1299,12 +1310,20 @@ impl Session {
         (start < end && end <= self.preedit.len()).then_some(start..end)
     }
 
+    fn discard_space_rows(&mut self) {
+        if let Some(rows) = self.space_rows.take() {
+            self.set_segment_selection(0, rows.local);
+            self.conversion_rows = 0;
+        }
+    }
+
     fn focus_segment(&mut self, index: u8) {
         if self.focused_segment == index {
             return;
         }
         self.conversion_rows = 0;
         self.suppress_raw_provenance();
+        self.discard_space_rows();
         self.focused_segment = index;
         self.selected_candidate = self.segment_selection(self.focused_segment());
     }
@@ -1365,6 +1384,7 @@ impl Session {
     }
 
     pub(crate) fn apply_segment_transform(&mut self, transform: SegmentTransform) {
+        self.discard_space_rows();
         self.retype_auto_selection = None;
         let index = self.focused_segment();
         let Some(stored) = self.segment_transforms.get_mut(index) else {

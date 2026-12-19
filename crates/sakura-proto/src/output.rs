@@ -812,7 +812,7 @@ impl OutputBuf {
         if self.has_candidates {
             w.write_u8(1)?;
             self.candidate_kind.encode(w)?;
-            self.candidate_presentation.encode(w)?;
+            self.candidate_presentation.for_host().encode(w)?;
             w.write_count(self.candidates.len())?;
             for span in self.candidates.as_slice() {
                 w.write_str(self.candidate_text(*span))?;
@@ -896,7 +896,7 @@ impl OutputBuf {
         let candidates = if self.has_candidates {
             Some(CandidateList {
                 kind: self.candidate_kind,
-                presentation: self.candidate_presentation,
+                presentation: self.candidate_presentation.for_host(),
                 items: self
                     .candidates
                     .as_slice()

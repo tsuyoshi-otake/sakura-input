@@ -1651,6 +1651,16 @@ fn serve(
             let pending = shared
                 .ui
                 .pending_candidate_commit(dispatcher.ui_owner(), session);
+            if pending.is_none() && dispatcher.pending_preview(session) {
+                let config = shared.configuration_snapshot();
+                dispatcher.refresh_preview(
+                    session,
+                    &shared.ui,
+                    &config.preferences,
+                    &config.profiles,
+                    &mut bufs.out,
+                );
+            }
             if let Err(fault) = send(
                 instance,
                 &Response::CandidateCommitPending { request: pending },
