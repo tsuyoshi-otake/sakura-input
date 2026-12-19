@@ -13,9 +13,22 @@ use sakura_core::UserDictionary;
 use sakura_proto::types::CandidatePresentation;
 use sakura_proto::{CandidateKind, KeyCode, Modifiers, CANDIDATE_PAGE_SIZE};
 
+#[path = "space_nano_tests.rs"]
+mod space_nano_tests;
+
 #[test]
 #[ignore = "requires staged nano and an installed system dictionary"]
 fn nano_worker_navigation_commits_whole_reading() {
+    real_nano_commit(KeyCode::Tab);
+}
+
+#[test]
+#[ignore = "requires staged nano and an installed system dictionary"]
+fn nano_worker_first_space_commits_whole_reading() {
+    real_nano_commit(KeyCode::Space);
+}
+
+fn real_nano_commit(trigger: KeyCode) {
     use crate::long_conversion::LongConversionRuntime;
     use std::time::{Duration, Instant};
     let conversion = crate::dictionary::open(&PathBuf::from(
@@ -75,12 +88,23 @@ fn nano_worker_navigation_commits_whole_reading() {
         session,
         key: named_key(code),
     };
-    dispatcher.dispatch(&send(KeyCode::Tab), &mut out);
-    assert_eq!(out.candidate_kind(), Some(CandidateKind::Suggestion));
     assert_eq!(
-        out.candidate(0),
-        Some(("昨日は新宿に遊びに行きました", "Mitsume nano"))
+        service
+            .generated_top(owner, session, generation, rerank_input(state))
+            .as_deref(),
+        Some("昨日は新宿に遊びに行きました")
     );
+    dispatcher.dispatch(&send(trigger), &mut out);
+    if trigger == KeyCode::Tab {
+        assert_eq!(out.candidate_kind(), Some(CandidateKind::Suggestion));
+        assert_eq!(
+            out.candidate(0),
+            Some(("昨日は新宿に遊びに行きました", "Mitsume nano"))
+        );
+    } else {
+        assert_eq!(out.candidate_kind(), Some(CandidateKind::Conversion));
+        assert_eq!(out.preedit_text(), "昨日は新宿に遊びに行きました");
+    }
     dispatcher.dispatch(&send(KeyCode::Enter), &mut out);
     assert_eq!(out.commit_text(), Some("昨日は新宿に遊びに行きました"));
 }

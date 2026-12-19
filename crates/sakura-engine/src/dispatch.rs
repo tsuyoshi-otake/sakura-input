@@ -73,7 +73,7 @@ use crate::prediction::{
     PredictionCandidate, PredictionResult, PredictionService, PredictionSource,
 };
 use crate::session::{
-    scope_is_sensitive, text_hash, RawProvenanceState, RetainedSegment, Session,
+    scope_is_sensitive, text_hash, RawProvenanceState, RetainedSegment, RetainedSource, Session,
     SessionCrossCommitBridge, SessionTable,
 };
 use crate::shift_ascii_space::{
@@ -81,6 +81,9 @@ use crate::shift_ascii_space::{
     ShiftAsciiConvertFacts,
 };
 use crate::ui;
+
+#[path = "space_nano.rs"]
+mod space_nano;
 
 /// Reported to a client that asks `Hello`. Not the protocol version (that is
 /// [`PROTOCOL_VERSION`], checked separately by `sakura_proto::decode_request`
@@ -2469,9 +2472,7 @@ fn rerank_input(session: &Session) -> crate::long_conversion::RerankInput<'_> {
     crate::long_conversion::RerankInput {
         reading: session.preedit.as_str(),
         left: session.continuation_left(),
-        generate: session.prediction_enabled
-            && session.suggest_accept == SuggestAccept::Tab
-            && session.romaji.is_empty()
+        generate: session.romaji.is_empty()
             && !session.converting
             && session.scope_classified()
             && session.scope() == InputScope::Normal
@@ -5134,7 +5135,10 @@ impl<'a> SegmentRow<'a> {
     fn annotation(self) -> &'a str {
         match self {
             Self::Local(candidate) => candidate.annotation(),
-            Self::Retained(..) => "",
+            Self::Retained(_, row) => match row.source {
+                RetainedSource::MitsumeNano => "Mitsume nano",
+                RetainedSource::DictionaryPath => "",
+            },
         }
     }
 
@@ -5827,6 +5831,21 @@ fn begin_conversion(
     }
     let initial_context = session.carry_right_id();
     let options = conversion_options(session, initial_context, learning);
+    // Take at most one ready answer, before entering conversion. Subsequent
+    // navigation and commit use the pinned session rows, never the worker.
+    let nano = if trigger.is_space && initial_selection == 0 && raw_repair_plans.is_empty() {
+        long_conversion.and_then(|service| {
+            service.generated_top(
+                long_conversion_owner,
+                session_id,
+                session.prediction_generation,
+                rerank_input(session),
+            )
+        })
+    } else {
+        None
+    };
+    let mut retain_nano = false;
     session.begin_conversion(options.skip_input_repair);
     session.selected_candidate = initial_selection;
     let mut segments: FixedVec<ConversionSegment, MAX_SEGMENTS> = FixedVec::new();
@@ -5947,7 +5966,23 @@ fn begin_conversion(
                     direct_limit,
                     rejected,
                 );
-                let mut selected = if preserve_exact_initial {
+                let choice = nano
+                    .as_deref()
+                    .filter(|_| !authoritative && !preserve_exact_initial)
+                    .and_then(|surface| {
+                        space_nano::choose(session, surface, &candidates[..direct_limit], preferred)
+                    });
+                let mut selected = if let Some(choice) = choice {
+                    match choice {
+                        space_nano::Choice::Local(index) => index,
+                        space_nano::Choice::Whole(surface, segment) => {
+                            retain_nano = true;
+                            chosen_selection = 0;
+                            return selected_surface.push_str(surface).is_ok()
+                                && segments.push(segment).is_ok();
+                        }
+                    }
+                } else if preserve_exact_initial {
                     0
                 } else if !authoritative {
                     long_conversion
@@ -6098,7 +6133,16 @@ fn begin_conversion(
         scratch.clear();
         return Ok(());
     }
-    let selections = if segments.len() > 1 && raw_repair_plans.is_empty() {
+    let selections = if retain_nano {
+        session
+            .retain_segment(
+                0,
+                &segments.as_slice()[0],
+                selected_surface.as_str(),
+                RetainedSource::MitsumeNano,
+            )
+            .map(|()| selections)
+    } else if segments.len() > 1 && raw_repair_plans.is_empty() {
         conversion.and_then(|service| {
             initial_segment_selections(
                 session,
@@ -6199,7 +6243,7 @@ fn initial_segment_selections(
         )
         .ok()??;
         if retain {
-            session.retain_segment(index, segment, surface)?;
+            session.retain_segment(index, segment, surface, RetainedSource::DictionaryPath)?;
         }
         selections[index] = selection;
         right_id = next_right_id;

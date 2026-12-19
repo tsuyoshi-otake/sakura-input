@@ -800,7 +800,7 @@ mod gate_tests {
         )
     }
 
-    fn service() -> LongConversionService {
+    pub(super) fn service() -> LongConversionService {
         LongConversionService {
             shared: Arc::new(Shared {
                 conversion: Arc::new(ConversionService::from_static_bytes(image()).unwrap()),
