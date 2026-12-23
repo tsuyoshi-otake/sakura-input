@@ -18,7 +18,7 @@ pub fn configuration() -> io::Result<PathBuf> {
 }
 
 pub fn user_dictionary() -> io::Result<PathBuf> {
-    Ok(local_root()?.join("userdict").join("user.tsv"))
+    Ok(local_root()?.join(sakura_store::USER_DICTIONARY_RELATIVE_PATH))
 }
 
 pub fn learning() -> io::Result<PathBuf> {
@@ -58,4 +58,19 @@ pub fn update_installer() -> io::Result<PathBuf> {
 
 pub fn update_log() -> io::Result<PathBuf> {
     Ok(local_root()?.join("update").join("install.log"))
+}
+
+#[cfg(test)]
+mod tests {
+    /// Settings' half of #530; the engine's half is the real-process test
+    /// `a_running_engine_converts_with_a_word_saved_to_the_documented_user_dictionary`.
+    #[test]
+    fn user_dictionary_is_saved_to_the_documented_path() {
+        let path = super::user_dictionary().expect("LOCALAPPDATA");
+        assert!(
+            path.ends_with(r"SakuraInput\userdict\user.tsv"),
+            "{}",
+            path.display()
+        );
+    }
 }
