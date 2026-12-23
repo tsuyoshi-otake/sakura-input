@@ -5,8 +5,8 @@ use std::io::{self, Read, Write};
 
 const REQUEST_MAGIC: &[u8; 4] = b"SAIR";
 const RESPONSE_MAGIC: &[u8; 4] = b"SAIS";
-const VERSION: u16 = 1;
-pub const MODEL: &str = "gpt-6-luna";
+/// v2 added the requested model ID (v1 workers knew a single fixed model).
+const VERSION: u16 = 2;
 pub const MAX_TEXT_BYTES: usize = 4 * 1024;
 pub const MAX_METADATA_BYTES: usize = 128;
 pub const MAX_ENDPOINT_BYTES: usize = 2 * 1024;
@@ -121,6 +121,7 @@ pub struct Request {
     pub style: Style,
     pub effort: Effort,
     pub service_tier: ServiceTier,
+    pub model: String,
     pub text: String,
 }
 
@@ -135,6 +136,7 @@ impl core::fmt::Debug for Request {
             .field("style", &self.style)
             .field("effort", &self.effort)
             .field("service_tier", &self.service_tier)
+            .field("model", &self.model)
             .field("endpoint_present", &!self.endpoint.is_empty())
             .field("api_key_present", &!self.api_key.is_empty())
             .field("text_bytes", &self.text.len())
@@ -158,6 +160,7 @@ pub struct Response {
 
 pub fn write_request(mut writer: impl Write, request: &Request) -> io::Result<()> {
     validate_text(&request.text)?;
+    validate_model(&request.model)?;
     writer.write_all(REQUEST_MAGIC)?;
     writer.write_all(&VERSION.to_le_bytes())?;
     writer.write_all(&request.id.to_le_bytes())?;
@@ -167,6 +170,7 @@ pub fn write_request(mut writer: impl Write, request: &Request) -> io::Result<()
     writer.write_all(&[request.style as u8])?;
     writer.write_all(&[request.effort as u8])?;
     writer.write_all(&[request.service_tier as u8])?;
+    write_string(&mut writer, &request.model, MAX_METADATA_BYTES)?;
     write_string(&mut writer, &request.endpoint, MAX_ENDPOINT_BYTES)?;
     write_string(&mut writer, &request.api_key, MAX_API_KEY_BYTES)?;
     write_string(&mut writer, &request.text, MAX_TEXT_BYTES)
@@ -181,6 +185,8 @@ pub fn read_request(mut reader: impl Read) -> io::Result<Request> {
     let style = Style::decode(read_u8(&mut reader)?)?;
     let effort = Effort::decode(read_u8(&mut reader)?)?;
     let service_tier = ServiceTier::decode(read_u8(&mut reader)?)?;
+    let model = read_string(&mut reader, MAX_METADATA_BYTES)?;
+    validate_model(&model)?;
     let endpoint = read_string(&mut reader, MAX_ENDPOINT_BYTES)?;
     let api_key = read_string(&mut reader, MAX_API_KEY_BYTES)?;
     let text = read_string(&mut reader, MAX_TEXT_BYTES)?;
@@ -195,6 +201,7 @@ pub fn read_request(mut reader: impl Read) -> io::Result<Request> {
         style,
         effort,
         service_tier,
+        model,
         text,
     })
 }
@@ -287,6 +294,21 @@ fn validate_text(text: &str) -> io::Result<()> {
     }
 }
 
+/// The ID becomes a JSON value and a Codex CLI argument, so it is limited to
+/// the characters model IDs use and can never look like an option.
+fn validate_model(model: &str) -> io::Result<()> {
+    let valid = model.len() <= MAX_METADATA_BYTES
+        && model.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte));
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid("invalid AI model ID"))
+    }
+}
+
 fn read_u8(reader: &mut impl Read) -> io::Result<u8> {
     let mut bytes = [0; 1];
     reader.read_exact(&mut bytes)?;
@@ -322,6 +344,8 @@ fn invalid(message: &'static str) -> io::Error {
 mod tests {
     use super::*;
 
+    const MODEL: &str = "gpt-6.3-astra";
+
     fn request(text: impl Into<String>) -> Request {
         Request {
             id: 9,
@@ -333,6 +357,7 @@ mod tests {
             style: Style::Polite,
             effort: Effort::Low,
             service_tier: ServiceTier::Priority,
+            model: MODEL.to_owned(),
             text: text.into(),
         }
     }
@@ -359,6 +384,27 @@ mod tests {
         wire.clear();
         write_response(&mut wire, &response).expect("encode response");
         assert_eq!(read_response(&wire[..]).expect("decode response"), response);
+    }
+
+    #[test]
+    fn model_ids_that_could_be_options_or_escape_json_are_refused_both_ways() {
+        let mut wire = Vec::new();
+        write_request(&mut wire, &request("text")).expect("encode request");
+        let start = wire
+            .windows(MODEL.len())
+            .position(|bytes| bytes == MODEL.as_bytes())
+            .expect("model on the wire");
+        wire[start] = b'-';
+        assert!(read_request(&wire[..]).is_err());
+
+        for model in ["", "-c", "gpt 6", "gpt\"6", "モデル"] {
+            let mut value = request("text");
+            value.model = model.to_owned();
+            assert!(write_request(Vec::new(), &value).is_err(), "{model:?}");
+        }
+        let mut value = request("text");
+        value.model = "m".repeat(MAX_METADATA_BYTES + 1);
+        assert!(write_request(Vec::new(), &value).is_err());
     }
 
     #[test]
@@ -521,7 +567,7 @@ mod tests {
         bad_magic[0] ^= 1;
         assert!(read_request(&bad_magic[..]).is_err());
         let mut bad_version = wire.clone();
-        bad_version[4..6].copy_from_slice(&2u16.to_le_bytes());
+        bad_version[4..6].copy_from_slice(&1u16.to_le_bytes());
         assert!(read_request(&bad_version[..]).is_err());
 
         let success = Response {

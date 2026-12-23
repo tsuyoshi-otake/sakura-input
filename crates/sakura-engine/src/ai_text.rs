@@ -189,6 +189,7 @@ impl AiTextService {
                     style: Style::Polite,
                     effort: Effort::Low,
                     service_tier: ServiceTier::ProviderDefault,
+                    model: String::new(),
                     text: source,
                 };
                 let result = run_worker_with_preferences(&worker, request, &cancel);
@@ -301,6 +302,7 @@ fn run_worker_with_preferences(
     cancel: &AtomicBool,
 ) -> AiTextResult {
     let preferences = user_preferences::read_ai_text_preferences();
+    request.model = preferences.model.id().to_owned();
     request.provider = map_provider(preferences.provider);
     request.endpoint = preferences.endpoint;
     request.auth = map_auth(preferences.auth);
@@ -311,6 +313,7 @@ fn run_worker_with_preferences(
             Ok(value) => value.unwrap_or_default(),
             Err(_) => {
                 let mut result = terminal(AiTextStatus::WorkerError, "credential_read");
+                result.model = request.model;
                 result.provider = provider_name(preferences.provider).to_owned();
                 result.style = style_name(preferences.style).to_owned();
                 return result;
@@ -324,6 +327,7 @@ fn run_worker_with_preferences(
     // SAFETY: zero is valid UTF-8, and the credential is not observed again.
     unsafe { request.api_key.as_bytes_mut() }.fill(0);
     request.api_key.clear();
+    result.model = request.model;
     result.provider = provider_name(preferences.provider).to_owned();
     result.style = style_name(preferences.style).to_owned();
     result
@@ -437,11 +441,12 @@ fn map_status(status: Status) -> AiTextStatus {
     }
 }
 
+/// `run_worker_with_preferences` fills in model, provider and style.
 fn terminal(status: AiTextStatus, code: &str) -> AiTextResult {
     AiTextResult {
         status,
         result: String::new(),
-        model: sakura_ai_proto::MODEL.to_owned(),
+        model: String::new(),
         provider: String::new(),
         style: String::new(),
         error_code: code.to_owned(),

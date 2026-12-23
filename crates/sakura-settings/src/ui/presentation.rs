@@ -818,6 +818,105 @@ mod tests {
         }
     }
 
+    fn wrapped_text_height(window: HWND, width: i32) -> i32 {
+        use windows::Win32::Graphics::Gdi::{
+            GetDC, ReleaseDC, SelectObject, DT_CALCRECT, DT_WORDBREAK, HGDIOBJ,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::WM_GETFONT;
+        let mut text: Vec<u16> = window_text(window).encode_utf16().collect();
+        let mut bounds = RECT {
+            right: width,
+            ..Default::default()
+        };
+        // SAFETY: the fixture owns the live label and its font. The DC is
+        // borrowed, restored and released before this function returns.
+        unsafe {
+            let dc = GetDC(Some(window));
+            let font = SendMessageW(window, WM_GETFONT, None, None);
+            let previous = SelectObject(dc, HGDIOBJ(font.0 as *mut c_void));
+            DrawTextW(dc, &mut text, &mut bounds, DT_CALCRECT | DT_WORDBREAK);
+            let _ = SelectObject(dc, previous);
+            let _ = ReleaseDC(Some(window), dc);
+        }
+        bounds.bottom
+    }
+
+    /// Two input-support switches reach only one of conversion and prediction
+    /// (Issues #284 and #64). The page must say so next to the switch.
+    #[test]
+    fn scope_notes_sit_below_their_switch_without_clipping_or_overlap() {
+        let mut fixture = NativeFixture::new();
+        let app = &mut fixture.app;
+        for dpi in [96, 120, 144, 192] {
+            let width = scale_dpi_value(WINDOW_WIDTH, 96, dpi).min(1366);
+            let height = scale_dpi_value(WINDOW_HEIGHT, 96, dpi).min(728);
+            app.apply_dpi_change(
+                dpi,
+                Some(RECT {
+                    left: 16,
+                    top: 16,
+                    right: 16 + width,
+                    bottom: 16 + height,
+                }),
+            );
+            app.show_panel(0);
+            for (topic, switch, note) in [
+                (
+                    INPUT_TOPIC_INPUT_REPAIR,
+                    app.general.input_support_advanced,
+                    "予測入力の候補にだけ使います。\r\n変換には使いません。",
+                ),
+                (
+                    INPUT_TOPIC_INPUT_SYMBOL,
+                    app.general.input_support_english_to_katakana,
+                    "変換にだけ使います。予測入力の候補には使いません。",
+                ),
+            ] {
+                app.show_topic_controls(topic);
+                let page = app
+                    .presentation
+                    .pages
+                    .iter()
+                    .find(|page| page.nodes.iter().any(|node| node.window == switch))
+                    .expect("page that owns the switch");
+                let label = page
+                    .nodes
+                    .iter()
+                    .map(|node| node.window)
+                    .find(|window| window_text(*window) == note)
+                    .unwrap_or_else(|| panic!("scope note is shown: {note}"));
+                let switch_rect = screen_rect(switch);
+                let label_rect = screen_rect(label);
+                let gap = label_rect.top - switch_rect.bottom;
+                assert!(
+                    (0..=scale_dpi_value(8, 96, dpi)).contains(&gap)
+                        && label_rect.left >= switch_rect.left
+                        && label_rect.right <= switch_rect.right,
+                    "note belongs to its switch at {dpi} DPI: {switch_rect:?}, {label_rect:?}"
+                );
+                let needed = wrapped_text_height(label, label_rect.right - label_rect.left);
+                assert!(
+                    needed > 0 && needed <= label_rect.bottom - label_rect.top,
+                    "note is not clipped at {dpi} DPI: needs {needed}, has {label_rect:?}"
+                );
+                for (index, first) in page.nodes.iter().enumerate() {
+                    for second in &page.nodes[index + 1..] {
+                        let (a, b) = (screen_rect(first.window), screen_rect(second.window));
+                        assert!(
+                            a.right <= b.left
+                                || b.right <= a.left
+                                || a.bottom <= b.top
+                                || b.bottom <= a.top,
+                            "{:?} and {:?} overlap at {dpi} DPI: {a:?}, {b:?}",
+                            window_text(first.window),
+                            window_text(second.window)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_native_form_keeps_actions_separate_and_reveals_keyboard_targets_at_supported_dpi() {
         let mut fixture = NativeFixture::new();

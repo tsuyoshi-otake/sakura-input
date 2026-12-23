@@ -118,7 +118,7 @@ fn an_unowned_empty_regular_lock_is_acquired() {
 }
 
 /// Step 3 detail: reopening behind an orphaned lock must not rewrite the
-/// existing store.
+/// existing store; it only appends to it.
 #[test]
 fn reopening_behind_an_orphaned_lock_keeps_the_store_untouched() {
     let history = temporary_history("preserve");
@@ -128,8 +128,14 @@ fn reopening_behind_an_orphaned_lock_keeps_the_store_untouched() {
 
     File::create(lock_path_for(&history)).expect("pre-place the orphaned lock");
     let service = InputHistoryService::open(&history).expect("reopen behind an orphaned lock");
-    assert_eq!(fs::read(&history).expect("reread store"), bytes);
+    // Opening queues an engine-start record for the writer thread, so read
+    // after it has stopped: the old bytes must still lead the file.
     service.stop().expect("stop service");
+    let reread = fs::read(&history).expect("reread store");
+    assert!(
+        reread.starts_with(&bytes),
+        "the existing store was rewritten"
+    );
     let _ = fs::remove_file(&history);
     let _ = fs::remove_file(lock_path_for(&history));
 }

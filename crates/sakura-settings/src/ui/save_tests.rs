@@ -166,6 +166,7 @@ struct Store {
     fail: Option<save::SaveStage>,
     calls: Vec<save::SaveStage>,
     credential_saved: bool,
+    ai_model: Option<AiModel>,
 }
 
 impl Store {
@@ -175,6 +176,7 @@ impl Store {
             fail,
             calls: Vec::new(),
             credential_saved: false,
+            ai_model: None,
         }
     }
 
@@ -196,13 +198,38 @@ impl save::SettingsStore for Store {
     fn ai_text_key(&mut self, _: AiTextKey) -> Result<(), String> {
         self.attempt(save::SaveStage::AiTextKey)
     }
-    fn ai_preferences(&mut self, _: &AiTextPreferences) -> Result<(), String> {
-        self.attempt(save::SaveStage::AiPreferences)
+    fn ai_preferences(&mut self, value: &AiTextPreferences) -> Result<(), String> {
+        self.attempt(save::SaveStage::AiPreferences)?;
+        self.ai_model = Some(value.model);
+        Ok(())
     }
     fn api_key(&mut self, _: &str) -> Result<(), String> {
         self.attempt(save::SaveStage::ApiKey)?;
         self.credential_saved = true;
         Ok(())
+    }
+}
+
+#[test]
+fn each_model_is_saved_and_an_unsupported_effort_blocks_every_write() {
+    let mut fixture = Fixture::new();
+    for (index, model) in AiModel::ALL.into_iter().enumerate() {
+        select_combo(fixture.app.general.ai_model, index);
+        for effort in [AiEffort::Low, AiEffort::None] {
+            select_combo(
+                fixture.app.general.ai_effort,
+                enum_index(&AiEffort::ALL, effort),
+            );
+            let mut store = Store::new(&fixture, None);
+            let saved = fixture.app.save_global_settings_to(&mut store);
+            if model.supports_effort(effort) {
+                saved.unwrap();
+                assert_eq!(store.ai_model, Some(model));
+            } else {
+                assert!(saved.unwrap_err().contains("Effort"));
+                assert!(store.calls.is_empty(), "{model:?} with {effort:?}");
+            }
+        }
     }
 }
 

@@ -4404,3 +4404,32 @@ Only phase 1 is to be integrated; phases 2 and 3 are stopped. With product learn
 - Withdrawn hypothesis: the first version of the test failed even with the fix, which looked like a stale conversion cache. The cause was the fixture dictionary, whose row for that reading costs less than a user noun.
 - Consequence for a release: words registered earlier start to take effect at once. In a conversion a user word costs its part-of-speech default with no bonus, so it can also enter longer readings and does not always lead.
 - Learning: distilled into `rules.md` (one path definition, tested at the documented path).
+
+## 2026-12-23 - A one-kana content word no longer beats a final ね / よ after a particle (#488; branch fix/488-particle-endings, base 46d12f9)
+
+- Symptom: after は, も, が, で, と and から, a closing よ / ね became 良, 夜, 音 or 寝 for nearly every noun of the public corpus. 2.0.37 covered only を, に, へ and より; 2.0.42 covered only learning and cache.
+- Root cause: the shipped connection costs make particle -> one-kana content word far cheaper than particle -> final particle.
+- Rejected first: widening the 2.0.37 ceiling. With the pass lines fixed beforehand only から passed; endings that were right (なのね, までよ, かもよ) broke, because a cheaper particle also wins against correct segmentations.
+- Fix: `yields_to_closing_particle` in `ranking/final_particle.rs`, applied in `word_edge_cost`. A one-kana system word that reads the closing ね / よ after a particle (classes 268-432) costs at least the connection to the final particle. No tuned constant, nothing gets cheaper.
+- Verification: 13,211 noun + ending rows, 6,237 wrong -> right and 0 right -> wrong; `accuracy-gate` 0 worse; the Space gate passes; core, engine and remaining workspace tests pass; the new test fails before the fix. 14 days of history (18,712 commits): 1 first row changed, for the better by hand review; `learning-replay` counts it as a loss because the wrong spelling had been committed as shown.
+- Not fixed: after の (`虫の音` would drop, and 0 history cases), adverbs (82 % against a 90 % line), conjunctions, and longer competitors (金, 萌音, 豊). For 25 of the 13,211 rows Space still skips the all-kana first row to the old spelling.
+- Learning: to correct a particle that loses, raise the competitor instead of lowering the particle. `accuracy-gate --accept` does not write `space.snapshot.tsv`, and new corpus rows need placeholder snapshot rows first. An example taken from the owner's history had reached a corpus row and two comments; search the diff for history words before finishing.
+
+## 2026-12-23 - Scope notes in settings (#284, #64) and a selectable AI text model (branch feat/284-ai-model-selection, base 46d12f9; no Issue for the model)
+
+- Symptom: two switches did not say where they apply: advanced repair affects prediction only, English spelling to katakana affects conversion only. AI text conversion was fixed to `gpt-6-luna`.
+- Change: one caption under each switch, no behavior change. The model is a combo with `gpt-6-luna` (default), `gpt-6.1-terra`, `gpt-6.2-sol` and `gpt-6.3-astra`. `AiModel::id` in `sakura-user-prefs` is the only owner of the IDs; the worker gets the ID in the request (AI protocol v2). Saving Sol or Astra with Effort `none` is refused before any write. The worker accepts a response from the requested ID or its dated snapshot only.
+- Verification: tests of the six affected crates pass (engine with `dev-fixtures`), clippy `-D warnings` and fmt are clean, notes are measured at 96/120/144/192 DPI, and the light and dark captures were viewed. Every interactive User32 test passed at least once, but no single run was fully green (17 of 18 in the last one).
+- Not verified: no request was sent with any of the new models, neither Responses API nor Codex CLI.
+- Learning: `cargo test -p sakura-settings --lib <ui test>` passes with 0 tests, because the UI module belongs to `--bin sakura_settings_payload`. Read the test count, not only PASS.
+- Learning: the interactive tests share the real mouse. In a traced `theme_combo` timeout the cursor was about 550 px from the click point although the test had not moved it; the popup was open and held capture. Leave the mouse alone during the run before suspecting the product.
+
+## 2026-12-24 - #528, #529 and #531 combined for 2.0.47; a history test raced its own writer thread
+
+- Method: the heads of #528 (49065b7) and #529 (df7a003) were merged onto main 3f5095c in one branch, as the multi-PR rule asks. The only conflict was the end of this journal; both records are kept.
+- Symptom: CI of #528 at 49065b7 failed in `reopening_behind_an_orphaned_lock_keeps_the_store_untouched` although #528 does not touch the history. The store read back had 302 bytes against 294.
+- Root cause: `InputHistoryService::open` queues an engine-start record for its writer thread. The test compared the whole file right after `open`, so a read during that append saw the extra 8-byte frame header. The product behavior is intended; the assertion was wrong.
+- Fix: the test stops the service first and then requires the old bytes to lead the file.
+- Verification: with a 300 ms wait before the read the old assertion fails every time; the new test passed 150 of 150 runs. On the combined tree before this test change: workspace tests 2,902 passed, 0 failed, 199 ignored; clippy, fmt, dependency rules, facade, dep-policy and IRV exit 0 (IRV warnings as on main).
+- Not verified: no request was sent with the three new AI text models; the release notes say so.
+- Learning: a store check right after a service opens must first stop or drain the writer, or compare the prefix only.

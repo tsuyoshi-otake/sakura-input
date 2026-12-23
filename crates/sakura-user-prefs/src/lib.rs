@@ -22,6 +22,7 @@ const AI_TEXT_KEY: &str = "AiTextKey";
 const AI_PROVIDER: &str = "AiProvider";
 const AI_ENDPOINT: &str = "AiEndpoint";
 const AI_AUTH: &str = "AiAuth";
+const AI_MODEL: &str = "AiModel";
 const AI_STYLE: &str = "AiStyle";
 const AI_EFFORT: &str = "AiEffort";
 const AI_SERVICE_TIER: &str = "AiServiceTier";
@@ -104,6 +105,47 @@ impl AiAuth {
             2 => Some(Self::None),
             _ => None,
         }
+    }
+}
+
+/// Models offered for AI text transformation, one per OpenAI tier. This is the
+/// only place that spells the API model IDs; the worker receives the ID as data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum AiModel {
+    #[default]
+    Luna = 0,
+    Terra = 1,
+    Sol = 2,
+    Astra = 3,
+}
+
+impl AiModel {
+    pub const ALL: [Self; 4] = [Self::Luna, Self::Terra, Self::Sol, Self::Astra];
+
+    pub const fn from_dword(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Luna),
+            1 => Some(Self::Terra),
+            2 => Some(Self::Sol),
+            3 => Some(Self::Astra),
+            _ => None,
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Luna => "gpt-6-luna",
+            Self::Terra => "gpt-6.1-terra",
+            Self::Sol => "gpt-6.2-sol",
+            Self::Astra => "gpt-6.3-astra",
+        }
+    }
+
+    /// Sol and Astra always reason: their published effort range starts at
+    /// `low`, and the API rejects `none`.
+    pub const fn supports_effort(self, effort: AiEffort) -> bool {
+        !matches!((self, effort), (Self::Sol | Self::Astra, AiEffort::None))
     }
 }
 
@@ -217,6 +259,7 @@ pub struct AiTextPreferences {
     pub provider: AiProvider,
     pub endpoint: String,
     pub auth: AiAuth,
+    pub model: AiModel,
     pub style: AiStyle,
     pub effort: AiEffort,
     pub service_tier: AiServiceTier,
@@ -229,6 +272,7 @@ impl Default for AiTextPreferences {
             provider,
             endpoint: provider.default_endpoint().to_owned(),
             auth: provider.default_auth(),
+            model: AiModel::default(),
             style: AiStyle::default(),
             effort: AiEffort::default(),
             service_tier: AiServiceTier::default(),
@@ -294,6 +338,12 @@ pub fn read_ai_text_preferences() -> AiTextPreferences {
         .flatten()
         .and_then(AiAuth::from_dword)
         .unwrap_or_else(|| provider.default_auth());
+    let model = key
+        .get_dword(AI_MODEL)
+        .ok()
+        .flatten()
+        .and_then(AiModel::from_dword)
+        .unwrap_or(defaults.model);
     let style = key
         .get_dword(AI_STYLE)
         .ok()
@@ -316,6 +366,7 @@ pub fn read_ai_text_preferences() -> AiTextPreferences {
         provider,
         endpoint,
         auth,
+        model,
         style,
         effort,
         service_tier,
@@ -327,6 +378,7 @@ pub fn write_ai_text_preferences(value: &AiTextPreferences) -> Result<()> {
     key.set_dword(AI_PROVIDER, value.provider as u32)?;
     key.set_string(Some(AI_ENDPOINT), value.endpoint.trim())?;
     key.set_dword(AI_AUTH, value.auth as u32)?;
+    key.set_dword(AI_MODEL, value.model as u32)?;
     key.set_dword(AI_STYLE, value.style as u32)?;
     key.set_dword(AI_EFFORT, value.effort as u32)?;
     key.set_dword(AI_SERVICE_TIER, value.service_tier as u32)
@@ -449,6 +501,37 @@ mod tests {
         }
         assert_eq!(AiStyle::from_dword(10), None);
         assert_eq!(AiStyle::from_dword(u32::MAX), None);
+    }
+
+    #[test]
+    fn models_keep_luna_as_default_and_expose_exact_api_ids() {
+        // An existing profile has no AiModel value and must keep its model.
+        assert_eq!(AiTextPreferences::default().model, AiModel::Luna);
+        assert_eq!(
+            AiModel::ALL.map(AiModel::id),
+            [
+                "gpt-6-luna",
+                "gpt-6.1-terra",
+                "gpt-6.2-sol",
+                "gpt-6.3-astra"
+            ]
+        );
+        for value in AiModel::ALL {
+            assert_eq!(AiModel::from_dword(value as u32), Some(value));
+        }
+        assert_eq!(AiModel::from_dword(4), None);
+        assert_eq!(AiModel::from_dword(u32::MAX), None);
+    }
+
+    #[test]
+    fn only_sol_and_astra_refuse_effort_none() {
+        for model in AiModel::ALL {
+            for effort in AiEffort::ALL {
+                let refused =
+                    effort == AiEffort::None && matches!(model, AiModel::Sol | AiModel::Astra);
+                assert_eq!(model.supports_effort(effort), !refused);
+            }
+        }
     }
 
     #[test]

@@ -1,22 +1,38 @@
-//! How a sentence-final `ね` / `よ` attaches to the case particle before it
-//! (#488).
+//! How a sentence-final `ね` / `よ` attaches to the particle before it (#488).
 //!
 //! The connection costs come from written text, where `をね` is rare, so a
 //! one-kana content word such as `寝` after `を` is far cheaper than the
-//! particle the user typed. Only the connection into the last word of the
-//! reading is capped, and only after the four case particles below: after
-//! `が`, `の`, `で` and `と` a sentence does end in a content word
-//! (`現在の値`). The measurement and the rejected wider rules are in
+//! particle the user typed. Two rules correct that, both only on the
+//! connection into the last word of the reading:
+//!
+//! - after the four case particles below, the connection into the final
+//!   particle is capped;
+//! - after any particle except 連体化 `の`, a one-kana content word read `ね` or
+//!   `よ` attaches no more cheaply than the final particle does (`今から夜`,
+//!   `先生と音`). Nothing becomes cheaper, so a reading that already ended in
+//!   the right word cannot lose it to a new particle path.
+//!
+//! `の` stays out because a phrase does end that way (`虫の音`). The
+//! measurements and the rejected wider rules are in
 //! `docs/decisions/issue-488-final-particle.md`.
 //!
 //! The class ids are Mozc's `id.def` at the revision pinned in
-//! `data/SOURCES.lock`; the `を ね` rows of `corpus/accuracy` fail if a
-//! dictionary update moves them.
+//! `data/SOURCES.lock`; the `を ね` and `と ね` rows of `corpus/accuracy` fail
+//! if a dictionary update moves them.
 
+use std::ops::RangeInclusive;
+
+/// 終助詞 `ね`.
+const FINAL_NE: u16 = 423;
+/// 終助詞 `よ`.
+const FINAL_YO: u16 = 430;
 /// 格助詞 `に`, `へ`, `より`, `を`.
 const CASE_PARTICLE_RIGHT_IDS: [u16; 4] = [372, 375, 378, 379];
-/// 終助詞 `ね`, `よ`.
-const FINAL_PARTICLE_LEFT_IDS: [u16; 2] = [423, 430];
+/// Every particle class except 連体化 `の` (433).
+const PARTICLE_RIGHT_IDS: RangeInclusive<u16> = 268..=432;
+/// Particles, auxiliaries and endings sit below this class, content words at
+/// or above it.
+const CONTENT_LEFT_ID_MIN: u16 = 500;
 /// Largest value that removed at least 90% of the broken endings in the
 /// measurement (2000 to 3500 were measured).
 const FINAL_PARTICLE_CONNECTION_CEILING: i64 = 3500;
@@ -29,7 +45,7 @@ pub(in crate::conversion) fn final_particle_connection(
     final_left_id: u16,
 ) -> i64 {
     if CASE_PARTICLE_RIGHT_IDS.contains(&previous_right_id)
-        && FINAL_PARTICLE_LEFT_IDS.contains(&final_left_id)
+        && [FINAL_NE, FINAL_YO].contains(&final_left_id)
     {
         connection.min(FINAL_PARTICLE_CONNECTION_CEILING)
     } else {
@@ -37,9 +53,54 @@ pub(in crate::conversion) fn final_particle_connection(
     }
 }
 
+/// Class of the final particle that reads the last kana of `reading`.
+pub(in crate::conversion) fn closing_particle(reading: &str) -> Option<u16> {
+    match reading.chars().next_back() {
+        Some('ね') => Some(FINAL_NE),
+        Some('よ') => Some(FINAL_YO),
+        _ => None,
+    }
+}
+
+/// Whether a content word that reads only the closing `ね` / `よ` must not
+/// attach to the word before it more cheaply than the final particle would.
+pub(in crate::conversion) fn yields_to_closing_particle(
+    previous_right_id: u16,
+    final_left_id: u16,
+) -> bool {
+    PARTICLE_RIGHT_IDS.contains(&previous_right_id) && final_left_id >= CONTENT_LEFT_ID_MIN
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{final_particle_connection, FINAL_PARTICLE_CONNECTION_CEILING};
+    use super::{
+        closing_particle, final_particle_connection, yields_to_closing_particle,
+        FINAL_PARTICLE_CONNECTION_CEILING,
+    };
+
+    #[test]
+    fn only_a_reading_that_ends_in_ne_or_yo_has_a_closing_particle() {
+        assert_eq!(closing_particle("あとね"), Some(423));
+        assert_eq!(closing_particle("いまからよ"), Some(430));
+        for reading in ["", "ねこ", "よる", "あとネ", "あとな"] {
+            assert_eq!(closing_particle(reading), None, "{reading}");
+        }
+    }
+
+    #[test]
+    fn a_content_word_yields_only_after_a_particle_other_than_no() {
+        // は, から, が, で, と, and both ends of the range.
+        for previous in [268, 283, 368, 369, 370, 371, 432] {
+            assert!(yields_to_closing_particle(previous, 701), "{previous}");
+            assert!(yields_to_closing_particle(previous, 500), "{previous}");
+            assert!(!yields_to_closing_particle(previous, 499), "{previous}");
+            assert!(!yields_to_closing_particle(previous, 423), "{previous}");
+        }
+        // BOS, 副詞, an auxiliary, 連体化 `の`, and a noun.
+        for previous in [0, 12, 267, 433, 1851] {
+            assert!(!yields_to_closing_particle(previous, 701), "{previous}");
+        }
+    }
 
     #[test]
     fn only_a_case_particle_before_a_final_particle_is_capped() {
