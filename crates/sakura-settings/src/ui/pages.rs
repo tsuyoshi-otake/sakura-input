@@ -89,7 +89,7 @@ pub(super) fn create_general_controls(
     let mut p = layout.page(
         parent,
         "AI文章変換",
-        "明示操作した文章だけをGPT-6 Lunaへ送信します。",
+        "明示操作した文章だけを選んだモデルへ送信します。",
         720,
     )?;
     let ai_text_panel = p.window();
@@ -99,8 +99,10 @@ pub(super) fn create_general_controls(
     for value in &ai_providers {
         add_combo(ai_provider, ai_provider_label(*value));
     }
-    p.row_label("モデル", 192)?;
-    p.edit(sakura_ai_proto::MODEL, R::new(248, 192, 304, 34), true)?;
+    let ai_model = p.row_combo("モデル", 192)?;
+    for value in AiModel::ALL {
+        add_combo(ai_model, value.id());
+    }
     p.text("Endpoint", R::new(0, 244, 552, 24), TextRole::Body)?;
     let ai_endpoint = p.edit("", R::new(0, 276, 552, 34), false)?;
     let ai_auth = p.row_combo("認証", 332)?;
@@ -207,23 +209,29 @@ pub(super) fn create_general_controls(
         parent,
         "入力誤りの自動修復",
         "ローマ字／カナ入力のミスを変換時に修正します。",
-        504,
+        536,
     )?;
     let input_repair_panel = p.window();
     let input_support_enabled = p.checkbox("入力支援を有効にする", R::new(0, 108, 552, 34))?;
     let input_support_commit_based =
         p.checkbox("確定内容に応じて修正する", R::new(0, 168, 276, 34))?;
     let input_support_advanced = p.checkbox("高度な自動修復を行う", R::new(288, 168, 264, 34))?;
-    let input_support_vowel_count = p.checkbox("母音の過不足", R::new(0, 220, 276, 34))?;
-    let input_support_consonant_extra = p.checkbox("子音の超過", R::new(288, 220, 264, 34))?;
-    let input_support_n_count = p.checkbox("Ｎの過不足", R::new(0, 272, 276, 34))?;
-    let input_support_dakuten_swap = p.checkbox("゛／゜の誤り", R::new(288, 272, 264, 34))?;
-    let input_support_tsu_sokuon = p.checkbox("つ→っ", R::new(0, 324, 276, 34))?;
-    let input_support_wa_wo = p.checkbox("わ→を", R::new(288, 324, 264, 34))?;
-    let input_support_small_u = p.checkbox("ぅ→う", R::new(0, 376, 276, 34))?;
+    // Conversion never generates the broad edit-1 variants (Issue #284).
+    p.text(
+        "予測入力の候補にだけ使います。\r\n変換には使いません。",
+        R::new(288, 204, 264, 44),
+        TextRole::Caption,
+    )?;
+    let input_support_vowel_count = p.checkbox("母音の過不足", R::new(0, 252, 276, 34))?;
+    let input_support_consonant_extra = p.checkbox("子音の超過", R::new(288, 252, 264, 34))?;
+    let input_support_n_count = p.checkbox("Ｎの過不足", R::new(0, 304, 276, 34))?;
+    let input_support_dakuten_swap = p.checkbox("゛／゜の誤り", R::new(288, 304, 264, 34))?;
+    let input_support_tsu_sokuon = p.checkbox("つ→っ", R::new(0, 356, 276, 34))?;
+    let input_support_wa_wo = p.checkbox("わ→を", R::new(288, 356, 264, 34))?;
+    let input_support_small_u = p.checkbox("ぅ→う", R::new(0, 408, 276, 34))?;
     let input_support_fuzzy_proper_nouns =
-        p.checkbox("あいまいな固有名詞", R::new(288, 376, 264, 34))?;
-    let input_support_reset = p.button("初期値に戻す", R::new(408, 444, 144, 34))?;
+        p.checkbox("あいまいな固有名詞", R::new(288, 408, 264, 34))?;
+    let input_support_reset = p.button("初期値に戻す", R::new(408, 476, 144, 34))?;
 
     let mut p = layout.page(
         parent,
@@ -236,6 +244,8 @@ pub(super) fn create_general_controls(
         "英単語のつづりをカタカナ語に変換する",
         R::new(0, 108, 552, 34),
     )?;
+    // Prediction does not look up English spellings (Issue #64).
+    p.helper("変換にだけ使います。予測入力の候補には使いません。", 144)?;
     p.section("長音・句読点の自動置換", 192)?;
     let input_support_period_after_digit =
         p.checkbox("句点（。）→ピリオド（．）", R::new(0, 232, 552, 34))?;
@@ -330,6 +340,7 @@ pub(super) fn create_general_controls(
         input_assist_shift_space,
         ai_text_key,
         ai_provider,
+        ai_model,
         ai_endpoint,
         ai_auth,
         ai_api_key,

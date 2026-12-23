@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use sakura_ai_proto::{Effort, Operation, Request, Status, Style, MAX_TEXT_BYTES, MODEL};
+use sakura_ai_proto::{Effort, Operation, Request, Status, Style, MAX_TEXT_BYTES};
 use serde_json::Value;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
@@ -46,7 +46,7 @@ pub fn execute(request: &Request) -> Execution {
         .arg("--sandbox")
         .arg("read-only")
         .arg("--model")
-        .arg(MODEL)
+        .arg(&request.model)
         .arg("--cd")
         .arg(workdir.path())
         .arg("--config")
@@ -133,7 +133,7 @@ pub fn execute(request: &Request) -> Execution {
     if output.len() as u64 > MAX_JSONL_BYTES {
         return terminal(Status::MalformedResponse, "codex_output_size", 1);
     }
-    match parse_jsonl(&output) {
+    match parse_jsonl(&output, &request.model) {
         Ok(success) => Execution {
             outcome: Outcome::Success(success),
             attempts: 1,
@@ -157,7 +157,7 @@ fn bounded_reader(
     })
 }
 
-fn parse_jsonl(bytes: &[u8]) -> Result<Success, &'static str> {
+fn parse_jsonl(bytes: &[u8], model: &str) -> Result<Success, &'static str> {
     if bytes.is_empty() {
         return Err("codex_empty_output");
     }
@@ -194,7 +194,7 @@ fn parse_jsonl(bytes: &[u8]) -> Result<Success, &'static str> {
     }
     Ok(Success {
         text: final_text,
-        model: MODEL.to_owned(),
+        model: model.to_owned(),
         input_tokens,
         output_tokens,
         cached_tokens,
@@ -420,10 +420,10 @@ mod tests {
 {"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":4,"output_tokens":3}}
 "#;
         assert_eq!(
-            parse_jsonl(jsonl.as_bytes()),
+            parse_jsonl(jsonl.as_bytes(), "gpt-6.3-astra"),
             Ok(Success {
                 text: "校正済み。".to_owned(),
-                model: MODEL.to_owned(),
+                model: "gpt-6.3-astra".to_owned(),
                 input_tokens: 12,
                 output_tokens: 3,
                 cached_tokens: 4,
@@ -433,9 +433,12 @@ mod tests {
 
     #[test]
     fn malformed_missing_and_oversized_results_fail_closed() {
-        assert_eq!(parse_jsonl(b"not-json"), Err("codex_output_json"));
         assert_eq!(
-            parse_jsonl(br#"{"type":"turn.completed","usage":{}}"#),
+            parse_jsonl(b"not-json", "gpt-6.3-astra"),
+            Err("codex_output_json")
+        );
+        assert_eq!(
+            parse_jsonl(br#"{"type":"turn.completed","usage":{}}"#, "gpt-6.3-astra"),
             Err("codex_missing_message")
         );
         let line = serde_json::json!({
@@ -443,7 +446,7 @@ mod tests {
             "item": {"type":"agent_message", "text":"x".repeat(MAX_TEXT_BYTES + 1)}
         });
         assert_eq!(
-            parse_jsonl(format!("{line}\n").as_bytes()),
+            parse_jsonl(format!("{line}\n").as_bytes(), "gpt-6.3-astra"),
             Err("codex_result_size")
         );
     }
