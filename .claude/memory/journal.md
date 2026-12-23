@@ -4392,3 +4392,13 @@ Only phase 1 is to be integrated; phases 2 and 3 are stopped. With product learn
 - Publish: scripts/publish-release.ps1 -Publish exit 0; published 2026-12-03T00:58:59Z, Latest, not a draft; assets installer 25,890,043 bytes (GitHub digest equals the manifest), manifest 519, signature 348; 1 valid pinned signature locally and on read-back. The releases/latest manifest reports 2.0.37, sequence 45.
 - Not done: installation on the owner's PC and an on-screen typed-input check.
 - Open: #488 stays open for noun and adverb endings; #498 stays open because this release did not raise measured real-usage accuracy.
+
+## 2026-12-23 - A one-kana content word no longer beats a final ね / よ after a particle (#488; branch fix/488-particle-endings, base 46d12f9)
+
+- Symptom: after は, も, が, で, と and から, a closing よ / ね became 良, 夜, 音 or 寝 for nearly every noun of the public corpus. 2.0.37 covered only を, に, へ and より; 2.0.42 covered only learning and cache.
+- Root cause: the shipped connection costs make particle -> one-kana content word far cheaper than particle -> final particle.
+- Rejected first: widening the 2.0.37 ceiling. With the pass lines fixed beforehand only から passed; endings that were right (なのね, までよ, かもよ) broke, because a cheaper particle also wins against correct segmentations.
+- Fix: `yields_to_closing_particle` in `ranking/final_particle.rs`, applied in `word_edge_cost`. A one-kana system word that reads the closing ね / よ after a particle (classes 268-432) costs at least the connection to the final particle. No tuned constant, nothing gets cheaper.
+- Verification: 13,211 noun + ending rows, 6,237 wrong -> right and 0 right -> wrong; `accuracy-gate` 0 worse; the Space gate passes; core, engine and remaining workspace tests pass; the new test fails before the fix. 14 days of history (18,712 commits): 1 first row changed, for the better by hand review; `learning-replay` counts it as a loss because the wrong spelling had been committed as shown.
+- Not fixed: after の (`虫の音` would drop, and 0 history cases), adverbs (82 % against a 90 % line), conjunctions, and longer competitors (金, 萌音, 豊). For 25 of the 13,211 rows Space still skips the all-kana first row to the old spelling.
+- Learning: to correct a particle that loses, raise the competitor instead of lowering the particle. `accuracy-gate --accept` does not write `space.snapshot.tsv`, and new corpus rows need placeholder snapshot rows first. An example taken from the owner's history had reached a corpus row and two comments; search the diff for history words before finishing.

@@ -11,10 +11,10 @@ use crate::preferences::ConversionMethod;
 use crate::user_dictionary::UserDictionary;
 
 use super::super::{
-    connection_cost, final_particle_connection, synthetic_run_cost, ConversionError,
-    ConversionOptions, Converter, LeftContextId, RightContextId, Surface,
-    BASE_DICTIONARY_EDGES_PER_READING, COUNTER_FORMS, COUNTER_WORD_COST, DEFAULT_NOUN_ID,
-    DIGIT_NOUN_ID, FALLBACK_WORD_COST, KATAKANA_BASE_COST, KATAKANA_COST_PER_CHAR,
+    closing_particle, connection_cost, final_particle_connection, synthetic_run_cost,
+    yields_to_closing_particle, ConversionError, ConversionOptions, Converter, LeftContextId,
+    RightContextId, Surface, BASE_DICTIONARY_EDGES_PER_READING, COUNTER_FORMS, COUNTER_WORD_COST,
+    DEFAULT_NOUN_ID, DIGIT_NOUN_ID, FALLBACK_WORD_COST, KATAKANA_BASE_COST, KATAKANA_COST_PER_CHAR,
     MAX_DICTIONARY_SURFACES_PER_READING, NONE, RUN_BASE_COST, RUN_COST_PER_CHAR,
 };
 
@@ -190,25 +190,40 @@ impl Converter {
     }
 
     /// Cost of the edge from a word ending in `previous_right_id` to the word
-    /// starting in `left_id` and ending at byte `end` of the reading. The
-    /// forward pass, the suffix estimate and the N-best search must price an
-    /// edge identically, so all three come here.
+    /// `surface` that starts in `left_id` and covers bytes `start..end` of the
+    /// reading. The forward pass, the suffix estimate and the N-best search
+    /// must price an edge identically, so all three come here.
     pub(in crate::conversion) fn word_edge_cost(
         &self,
         dictionary: &Dictionary<'_>,
         previous_right_id: u16,
         left_id: u16,
-        end: usize,
+        (start, end): (usize, usize),
+        surface: Surface,
     ) -> i64 {
         let connection = connection_cost(
             dictionary,
             RightContextId::new(previous_right_id),
             LeftContextId::new(left_id),
         );
-        if end == self.input_len && !self.open_end {
-            final_particle_connection(connection, previous_right_id, left_id)
-        } else {
-            connection
+        if end != self.input_len || self.open_end {
+            return connection;
+        }
+        let connection = final_particle_connection(connection, previous_right_id, left_id);
+        match self.closing_particle {
+            // A user's own one-kana word keeps the cost it was registered with.
+            Some(particle)
+                if end - start == 'ね'.len_utf8()
+                    && matches!(surface, Surface::Dictionary { .. })
+                    && yields_to_closing_particle(previous_right_id, left_id) =>
+            {
+                connection.max(connection_cost(
+                    dictionary,
+                    RightContextId::new(previous_right_id),
+                    LeftContextId::new(particle),
+                ))
+            }
+            _ => connection,
         }
     }
 
@@ -220,6 +235,7 @@ impl Converter {
         options: ConversionOptions,
         commit_repairs: &[FixedStr<MAX_PREEDIT_BYTES>],
     ) -> Result<(), ConversionError> {
+        self.closing_particle = closing_particle(reading);
         if options.method == ConversionMethod::SingleSegment {
             return self.build_single_segment_lattice(
                 dictionary,
@@ -949,7 +965,8 @@ impl Converter {
                         dictionary,
                         prior.right_id,
                         spec.left_id,
-                        spec.end,
+                        (spec.start, spec.end),
+                        spec.surface,
                     ))
                     .saturating_add(spec.local_cost);
                 if cost < best_cost {
@@ -1027,7 +1044,8 @@ impl Converter {
                                 dictionary,
                                 node.right_id,
                                 following.left_id,
-                                following.end,
+                                (following.start, following.end),
+                                following.surface,
                             )
                             .saturating_add(following.local_cost)
                             .saturating_add(following.suffix_cost);

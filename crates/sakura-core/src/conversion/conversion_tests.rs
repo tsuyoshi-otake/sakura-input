@@ -3567,3 +3567,82 @@ fn a_final_particle_after_a_case_particle_beats_the_cheaper_homograph() {
     assert_eq!(ranked("をねか", 8, false)[0].0, "尾根蚊");
     assert_eq!(ranked("をね", 8, true)[0].0, "尾根");
 }
+
+/// #488: `先生とね` came out as `先生と音`. A one-kana content word may not
+/// attach to a particle more cheaply than the final particle the user typed.
+#[test]
+fn a_one_kana_content_word_after_a_particle_yields_to_the_final_particle() {
+    let row = |reading, surface, cost| fixture_entry(reading, surface, cost, EntryFlags::NONE);
+    let class_of = |surface: &str| match surface {
+        "と" => 271,
+        "の" => 433,
+        "ね" => 423,
+        "よ" => 430,
+        _ => 505,
+    };
+    let bytes = synthetic_image_with_classes(
+        &[
+            row("と", "と", 0),
+            row("の", "の", 0),
+            row("ね", "ね", 23),
+            row("よ", "よ", 23),
+            row("ね", "音", 2937),
+            row("よ", "夜", 2937),
+            row("か", "蚊", 100),
+            row("とね", "刀根", 7000),
+        ],
+        Vec::new(),
+        class_of,
+        506,
+        &[
+            (271, 423, 5199),
+            (271, 430, 5199),
+            (271, 505, 1047),
+            (433, 423, 5199),
+            (433, 505, 1047),
+        ],
+    );
+    let dictionary = Dictionary::parse(&bytes).expect("dictionary");
+    let user = UserDictionary::parse_tsv(
+        "# format-version: 1\nreading\tsurface\tpos\tcomment\nね\t祢\tnoun\t\n",
+    )
+    .expect("user dictionary");
+    let mut converter = Converter::new();
+    let mut ranked =
+        |reading: &str, user: Option<&UserDictionary>, max_candidates: usize, open_end: bool| {
+            let options = ConversionOptions {
+                max_candidates,
+                open_end,
+                ..ConversionOptions::default()
+            };
+            converter
+                .convert_with_user_dictionary(&dictionary, user, reading, options)
+                .expect("conversion")
+                .iter()
+                .map(|candidate| (candidate.text().to_owned(), candidate.cost))
+                .collect::<Vec<_>>()
+        };
+    let rows = |expected: &[(&str, i64)]| {
+        expected
+            .iter()
+            .map(|(text, cost)| ((*text).to_owned(), *cost))
+            .collect::<Vec<_>>()
+    };
+
+    // One row comes from the forward pass; the longer list needs the N-best
+    // search and the suffix estimate to price the same edge. The content word
+    // stays selectable, and the particle's own cost does not change.
+    assert_eq!(ranked("とね", None, 1, false)[..1], rows(&[("とね", 5222)]));
+    assert_eq!(
+        ranked("とね", None, 8, false)[..3],
+        rows(&[("とね", 5222), ("刀根", 7000), ("と音", 8136)])
+    );
+    assert_eq!(ranked("とよ", None, 1, false)[..1], rows(&[("とよ", 5222)]));
+
+    // Unchanged: `の`, a ね inside the reading, a reading whose end is not
+    // known yet, and a one-kana word the user registered.
+    assert_eq!(ranked("のね", None, 8, false)[0], ("の音".to_owned(), 3984));
+    assert_eq!(ranked("とねか", None, 8, false)[0].0, "と音蚊");
+    assert_eq!(ranked("とね", None, 8, true)[0], ("と音".to_owned(), 3984));
+    assert_eq!(ranked("とね", Some(&user), 8, false)[0].0, "と祢");
+}
