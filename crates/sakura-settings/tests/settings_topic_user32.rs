@@ -1662,8 +1662,8 @@ fn input_method_radio_controls_are_physical_and_persist_to_the_engine_config() {
     });
     assert_eq!(
         basic_combos.len(),
-        3,
-        "basic page exposes the keymap, character-type and Sakura Pad ComboBoxes"
+        2,
+        "basic page exposes the keymap and character-type ComboBoxes"
     );
     let character_type = combo_beside_label(basic_panel, &basic_combos, "文字種");
     select_combo_item_with_mouse(&cursor, character_type, 2);

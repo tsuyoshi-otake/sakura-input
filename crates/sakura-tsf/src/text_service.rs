@@ -4458,13 +4458,16 @@ fn visible_text(preedit: &Preedit) -> String {
     text
 }
 
-/// Result for a request the TSF terminates without a worker response. The
-/// model must match `sakura_ai_proto::MODEL`, which this DLL does not link.
+/// Result for a request the TSF terminates without a worker response. It names
+/// the configured model, as the engine does for its own terminals.
 fn ai_terminal_result(status: AiTextStatus, error_code: &str) -> AiTextResult {
     AiTextResult {
         status,
         result: String::new(),
-        model: "gpt-6-luna".to_owned(),
+        model: sakura_user_prefs::read_ai_text_preferences()
+            .model
+            .id()
+            .to_owned(),
         provider: String::new(),
         style: String::new(),
         error_code: error_code.to_owned(),

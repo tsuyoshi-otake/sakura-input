@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::time::Instant;
 
-use sakura_ai_proto::{Provider, Request, Response, Status, MODEL};
+use sakura_ai_proto::{Provider, Request, Response, Status};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::JobObjects::{
@@ -70,7 +70,7 @@ fn terminal(request: &Request, started: Instant, execution: openai::Execution) -
             id: request.id,
             status,
             result: String::new(),
-            model: MODEL.to_owned(),
+            model: request.model.clone(),
             error_code: code.to_owned(),
             latency_ms: elapsed_ms(started),
             input_tokens: 0,
@@ -135,6 +135,7 @@ mod tests {
             style: sakura_ai_proto::Style::Polite,
             effort: sakura_ai_proto::Effort::Low,
             service_tier: sakura_ai_proto::ServiceTier::ProviderDefault,
+            model: "gpt-6.3-astra".to_owned(),
             text: "private".into(),
         };
         let response = terminal(
@@ -150,5 +151,6 @@ mod tests {
         );
         assert!(response.result.is_empty());
         assert_eq!(response.error_code, "api_error");
+        assert_eq!(response.model, "gpt-6.3-astra");
     }
 }

@@ -52,8 +52,8 @@ use sakura_settings::formats::DictionaryFormat;
 use sakura_settings::user_dictionary::{self, ImportMode};
 use sakura_settings::{diagnostics, input_history, learning, paths, updater};
 use sakura_user_prefs::{
-    self as user_preferences, AiAuth, AiEffort, AiProvider, AiServiceTier, AiStyle, AiTextKey,
-    AiTextPreferences,
+    self as user_preferences, AiAuth, AiEffort, AiModel, AiProvider, AiServiceTier, AiStyle,
+    AiTextKey, AiTextPreferences,
 };
 use windows::core::{Result as WindowsResult, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -261,6 +261,7 @@ struct GeneralControls {
     input_assist_shift_space: HWND,
     ai_text_key: HWND,
     ai_provider: HWND,
+    ai_model: HWND,
     ai_endpoint: HWND,
     ai_auth: HWND,
     ai_api_key: HWND,
@@ -1765,6 +1766,7 @@ impl App {
             .position(|candidate| *candidate == ai.provider)
             .unwrap_or(0);
         select_combo(self.general.ai_provider, provider_index);
+        select_combo(self.general.ai_model, enum_index(&AiModel::ALL, ai.model));
         set_text(self.general.ai_endpoint, &ai.endpoint);
         select_combo(self.general.ai_auth, enum_index(&AiAuth::ALL, ai.auth));
         set_text(self.general.ai_api_key, "");
@@ -1913,6 +1915,7 @@ impl App {
                 ai_endpoint
             },
             auth: enum_from_index(&AiAuth::ALL, combo_index(self.general.ai_auth), "認証")?,
+            model: enum_from_index(&AiModel::ALL, combo_index(self.general.ai_model), "モデル")?,
             style: enum_from_index(
                 &AiStyle::ALL,
                 combo_index(self.general.ai_style),
@@ -1929,6 +1932,9 @@ impl App {
                 "Tier",
             )?,
         };
+        if !ai_preferences.model.supports_effort(ai_preferences.effort) {
+            return Err("このモデルはEffortのnoneに未対応です。".to_owned());
+        }
         configuration.preferences.normalizer = self.normalizer_from_controls()?;
         let api_key = save::ApiKeyDraft::new(window_text(self.general.ai_api_key))?;
         Ok(save::PreparedSave {

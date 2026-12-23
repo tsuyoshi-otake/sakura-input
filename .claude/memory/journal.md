@@ -4392,3 +4392,12 @@ Only phase 1 is to be integrated; phases 2 and 3 are stopped. With product learn
 - Publish: scripts/publish-release.ps1 -Publish exit 0; published 2026-12-03T00:58:59Z, Latest, not a draft; assets installer 25,890,043 bytes (GitHub digest equals the manifest), manifest 519, signature 348; 1 valid pinned signature locally and on read-back. The releases/latest manifest reports 2.0.37, sequence 45.
 - Not done: installation on the owner's PC and an on-screen typed-input check.
 - Open: #488 stays open for noun and adverb endings; #498 stays open because this release did not raise measured real-usage accuracy.
+
+## 2026-12-23 - Scope notes in settings (#284, #64) and a selectable AI text model (branch feat/284-ai-model-selection, base 46d12f9; no Issue for the model)
+
+- Symptom: two switches did not say where they apply: advanced repair affects prediction only, English spelling to katakana affects conversion only. AI text conversion was fixed to `gpt-6-luna`.
+- Change: one caption under each switch, no behavior change. The model is a combo with `gpt-6-luna` (default), `gpt-6.1-terra`, `gpt-6.2-sol` and `gpt-6.3-astra`. `AiModel::id` in `sakura-user-prefs` is the only owner of the IDs; the worker gets the ID in the request (AI protocol v2). Saving Sol or Astra with Effort `none` is refused before any write. The worker accepts a response from the requested ID or its dated snapshot only.
+- Verification: tests of the six affected crates pass (engine with `dev-fixtures`), clippy `-D warnings` and fmt are clean, notes are measured at 96/120/144/192 DPI, and the light and dark captures were viewed. Every interactive User32 test passed at least once, but no single run was fully green (17 of 18 in the last one).
+- Not verified: no request was sent with any of the new models, neither Responses API nor Codex CLI.
+- Learning: `cargo test -p sakura-settings --lib <ui test>` passes with 0 tests, because the UI module belongs to `--bin sakura_settings_payload`. Read the test count, not only PASS.
+- Learning: the interactive tests share the real mouse. In a traced `theme_combo` timeout the cursor was about 550 px from the click point although the test had not moved it; the popup was open and held capture. Leave the mouse alone during the run before suspecting the product.
