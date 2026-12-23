@@ -299,8 +299,7 @@ pub fn default_path() -> io::Result<PathBuf> {
     })?;
     Ok(PathBuf::from(local)
         .join("SakuraInput")
-        .join("dictionary")
-        .join("user.tsv"))
+        .join(sakura_store::USER_DICTIONARY_RELATIVE_PATH))
 }
 
 #[cfg(all(test, feature = "dev-fixtures"))]

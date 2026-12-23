@@ -236,3 +236,6 @@ provenance; active work should load the smaller matching topic extracts above.
   fix, so choose the substitute evidence before measuring, not after (#488:
   0 of 8,547 commits ended in the target forms and the line was relaxed after
   the result).
+- A file that one program writes and another reads needs one path definition
+  and a test at the documented path: a missing file reads as empty, so a
+  mismatch raises no error (#530).
