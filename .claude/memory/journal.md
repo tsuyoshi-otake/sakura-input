@@ -4393,6 +4393,18 @@ Only phase 1 is to be integrated; phases 2 and 3 are stopped. With product learn
 - Not done: installation on the owner's PC and an on-screen typed-input check.
 - Open: #488 stays open for noun and adverb endings; #498 stays open because this release did not raise measured real-usage accuracy.
 
+## 2026-12-23 - Words registered in settings never reached a conversion (#530)
+
+- Symptom: a word added to the user dictionary was stored and listed by settings, but Space kept showing the old first row.
+- Root cause: settings wrote `%LOCALAPPDATA%\SakuraInput\userdict\user.tsv`, the path the guide and DESIGN.md 6.4 document, and the engine watched `%LOCALAPPDATA%\SakuraInput\dictionary\user.tsv`. The two differed since v1.0.0. The engine treats a missing file as an empty dictionary, so nothing was logged and no test met both ends.
+- Fix: `sakura_store::USER_DICTIONARY_RELATIVE_PATH` holds the documented path, and both programs build theirs from it. `sakura-store` already is the shared owner of the on-disk layout and both crates already depend on it. `SAKURA_USER_DICTIONARY` is unchanged.
+- Decision: nothing documented `dictionary\user.tsv`, so the engine no longer reads a file placed there, and neither moves nor deletes it; settings can import it. The uninstaller's purge removes the whole folder, so it covers both.
+- Verification: the new real-process test saves a word to the documented path while the engine runs; it fails on the old path and passes on the fix. The built settings program and engine with the 2.0.46 dictionary in a scratch profile: add, update and delete each reached the conversion in about 1 s or less; the installed 2.0.46 programs showed no change after 8 s. Workspace tests 2,893 passed, 0 failed, 199 ignored; clippy, fmt, dependency rules, facade, dep-policy and IRV exit 0 (IRV warnings only). Not run locally: release build, WOW64 TSF tests (`sakura-tsf` does not use the changed crates).
+- Independent verification: a fresh-context verifier passed 8 of 8 criteria. It rebuilt the old path in its own copy and saw the engine test fail there, saw the settings test fail with the engine's old folder in the constant, and repeated the end-to-end run with the 2.0.46 control.
+- Withdrawn hypothesis: the first version of the test failed even with the fix, which looked like a stale conversion cache. The cause was the fixture dictionary, whose row for that reading costs less than a user noun.
+- Consequence for a release: words registered earlier start to take effect at once. In a conversion a user word costs its part-of-speech default with no bonus, so it can also enter longer readings and does not always lead.
+- Learning: distilled into `rules.md` (one path definition, tested at the documented path).
+
 ## 2026-12-23 - Scope notes in settings (#284, #64) and a selectable AI text model (branch feat/284-ai-model-selection, base 46d12f9; no Issue for the model)
 
 - Symptom: two switches did not say where they apply: advanced repair affects prediction only, English spelling to katakana affects conversion only. AI text conversion was fixed to `gpt-6-luna`.

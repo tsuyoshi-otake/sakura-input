@@ -1066,6 +1066,77 @@ fn a_running_engine_applies_saved_conversion_method_to_real_candidates() {
     );
 }
 
+/// #530: settings saved the user dictionary to one path and the engine
+/// watched another, so a registered word never reached a conversion. The path
+/// is spelled out here because it is the documented one, not whatever either
+/// side currently resolves. The word is saved while the engine runs, as the
+/// settings window does.
+#[test]
+fn a_running_engine_converts_with_a_word_saved_to_the_documented_user_dictionary() {
+    const SURFACE: &str = "設定で登録した語";
+    let mut engine = Engine::spawn_isolated();
+    let mut client = engine.client();
+    let session = session_for(&mut client, "settings-user-dictionary-e2e.exe");
+    assert!(matches!(
+        client.call(
+            &Request::SetInputScope {
+                session,
+                scope: InputScope::Normal,
+            },
+            PATIENT,
+        ),
+        Ok(Response::Ok)
+    ));
+
+    let mut first_candidate = || {
+        let _ = client.call(&Request::Revert { session }, PATIENT);
+        for character in "sakura".chars() {
+            let key = char_key(character);
+            assert!(matches!(
+                client.call(&Request::SendKey { session, key }, PATIENT),
+                Ok(Response::Output(_))
+            ));
+        }
+        let key = named_key(KeyCode::Space);
+        match client.call(&Request::SendKey { session, key }, PATIENT) {
+            Ok(Response::Output(output)) => visible(output.preedit),
+            other => panic!("Space: expected Output, got {other:?}"),
+        }
+    };
+    let before = first_candidate();
+    assert_ne!(before, SURFACE);
+
+    let path = engine
+        .local_app_data()
+        .join("SakuraInput")
+        .join("userdict")
+        .join("user.tsv");
+    fs::create_dir_all(path.parent().expect("user dictionary parent")).expect("userdict");
+    let temporary = path.with_extension("e2e.tmp");
+    fs::write(
+        &temporary,
+        format!("reading\tsurface\tpos\tcomment\nさくら\t{SURFACE}\tnoun\t\n"),
+    )
+    .expect("write complete temporary user dictionary");
+    fs::rename(&temporary, &path).expect("publish complete user dictionary");
+
+    let deadline = Instant::now() + PATIENT;
+    let mut after = before;
+    while after != SURFACE && Instant::now() < deadline {
+        sleep(Duration::from_millis(50));
+        after = first_candidate();
+    }
+    assert_eq!(after, SURFACE, "the saved word never reached a conversion");
+
+    drop(client);
+    let cleanup = engine.cleanup().expect("owned engine cleanup");
+    assert!(
+        cleanup.status.success(),
+        "engine exited with {}",
+        cleanup.status
+    );
+}
+
 /// Developer-mode must hot-attach history on a live engine: after the settings
 /// watcher publishes ON, the next request boundary reports
 /// `InputHistoryStats.active`, and a Normal key becomes durable without an

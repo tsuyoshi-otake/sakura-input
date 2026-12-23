@@ -10,6 +10,7 @@ Defines the durable learning and developer-history formats once for engine, sett
 - `learning::LearningLog`: synchronous durable learning transactions, including the existing two-`fs::rename` publication, recovery, exact operation ordering, and receipt-bearing terminal outcomes. Learning publication does not sync the parent directory and does not use `ReplaceFileW`.
 - `input_history::persistence`: the 30-day retention rule, 64 MiB hard limit, pure age/order selection, canonical `input.bin` placement, transaction path, and exact `ReplaceFileW` replacement primitive.
 - On-disk history framing constants (`HISTORY_MAGIC`, header and frame-header lengths) so settings and engine share the same layout numbers. The DPAPI-framed file scan itself stays in settings; adding a store history `read_snapshot` would exceed the 31-function budget.
+- `USER_DICTIONARY_RELATIVE_PATH`: where settings writes and the engine watches the user dictionary. Its TSV format stays in `sakura-core`.
 - `crypto`: the `Sealer` boundary and current-user Windows DPAPI implementation.
 
 ## Must not own
