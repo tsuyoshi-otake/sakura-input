@@ -307,7 +307,8 @@ impl Converter {
                             dictionary,
                             lattice_node.right_id,
                             following.left_id,
-                            following.end,
+                            (following.start, following.end),
+                            following.surface,
                         ))
                         .saturating_add(following.local_cost);
                     let estimate = cost.saturating_add(following.suffix_cost);
