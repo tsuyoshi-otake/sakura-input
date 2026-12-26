@@ -524,3 +524,36 @@ reading	surface	left_id	right_id	word_cost	prediction_cost	flags	annotation
 はやくめがさめ	早く目が覚め	2454	701	9446	-		
 いえで	家で	1871	168	3180	4380	predict	
 のとりあつかい	の取り扱い	433	1841	3872	-		
+# Issue #537. Capture the part of a collocation that distinguishes the
+# reading, keeping both outer connection classes. A request or a work
+# task supports 朝一. Leave shopping at the morning market alone.
+あさいちでおねがい	朝一でお願い	1909	1841	9000	-		
+あさいちでかくにん	朝一で確認	1909	1841	7200	-		
+あさいちでれんらく	朝一で連絡	1909	1841	7700	-		
+あさいちでたいおう	朝一で対応	1909	1841	9200	-		
+あさいちでしりょう	朝一で資料	1909	1851	10280	-		
+あさいちにかいぎ	朝一に会議	1909	1841	9950	-		
+# Corporate greetings and company information, distinct from 記者の取材.
+きしゃのますます	貴社のますます	1851	16	11400	-		
+きしゃのごはってん	貴社のご発展	1851	1841	11550	-		
+きしゃのじぎょうないよう	貴社の事業内容	1851	1851	11390	-		
+きしゃのせいひん	貴社の製品	1851	1851	8850	-		
+きしゃのさいようじょうほう	貴社の採用情報	1851	1851	11330	-		
+きしゃのけいえいりねん	貴社の経営理念	1851	1851	11510	-		
+# Design choices involving inheritance and delegation.
+けいしょうよりもいじょう	継承よりも委譲	1841	1841	10780	-		
+けいしょうよりいじょう	継承より委譲	1841	1841	10290	-		
+けいしょうといじょう	継承と委譲	1841	1841	8960	-		
+けいしょうのかわりにいじょう	継承の代わりに委譲	1841	1841	14550	-		
+しょりをいじょう	処理を委譲	1841	1841	7250	-		
+# A weather condition licenses going, independently of migration terms.
+はれならいこう	晴れなら行こう	701	35	11350	-		
+# Keep the subject particle: the event follows a time of day. The
+# regular time expressions 昨日の夜 and 今日の朝 compete with these spans.
+よるにじしんが	夜に地震が	1909	369	8020	-		
+あさにじしんが	朝に地震が	1909	369	6810	-		
+ひるにじしんが	昼に地震が	1909	369	8990	-		
+しんやにじしんが	深夜に地震が	1909	369	9040	-		
+ゆうがたにじしんが	夕方に地震が	1909	369	8970	-		
+あけがたにじしんが	明け方に地震が	1909	369	10280	-		
+けさじしんが	今朝地震が	1851	369	8780	-		

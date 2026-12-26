@@ -7,6 +7,7 @@
 mod coherence;
 mod cost;
 mod final_particle;
+pub(in crate::conversion) mod homophone;
 pub(in crate::conversion) mod it_terms;
 mod quality_gate;
 mod tie_break;

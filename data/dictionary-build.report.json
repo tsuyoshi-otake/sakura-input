@@ -224,8 +224,8 @@
     },
     "conversion_priorities": {
       "file": "conversion-priorities.tsv",
-      "bytes": 34127,
-      "sha256": "cf9a66dff6824f6a2571cbabd40e7295b4d4b3e43b5e5aad6f917a09d2e054ed"
+      "bytes": 36378,
+      "sha256": "0f23eba891c96372697795e5d2f3acd5c4865eb0454df767e2bf9179fb6db19f"
     },
     "verb_collocation_edges": {
       "file": "verb-collocation-edges.tsv",
@@ -271,8 +271,8 @@
     },
     "dictionary": {
       "file": "system.dic",
-      "bytes": 46602852,
-      "sha256": "6a0657e20600fbc6b017117f152966d965e12a4861ed62239fd15ce630005f20"
+      "bytes": 46606156,
+      "sha256": "84e31cb309bcbfe042b7a7b6f50ff004d7ba23fe65df907e9c76774973dc4871"
     },
     "wordnet_report": {
       "file": "wordnet.report.json",
@@ -307,13 +307,13 @@
       },
       {
         "file": "02_活用語.tsv",
-        "bytes": 16627165,
-        "sha256": "96333247a1b355b834c1b6f7f038cea5dcaf8f0543453777c9ba5c0ba0df7650"
+        "bytes": 16627226,
+        "sha256": "d010501feca07ddb6737c3ba13bc49e4b038d8d636c0f8c4561bc38c2479d241"
       },
       {
         "file": "03_一般語.tsv",
-        "bytes": 6355386,
-        "sha256": "29ed5558f7c18f2f4259b2988be5036f9ee0c60dbd3522106fabbe130ecc347d"
+        "bytes": 6356980,
+        "sha256": "7547d62ffb644c6183c2972bd8e058442feed124d33b19bda8137a7037b28a28"
       },
       {
         "file": "04_慣用句・定型表現.tsv",

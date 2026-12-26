@@ -3568,6 +3568,59 @@ fn a_final_particle_after_a_case_particle_beats_the_cheaper_homograph() {
     assert_eq!(ranked("をね", 8, true)[0].0, "尾根");
 }
 
+/// #537: contextual prices must reach both search paths. Keep the competing
+/// spelling and the original segment boundary available for correction.
+#[test]
+fn homophone_cues_keep_the_alternative_and_the_verb_boundary() {
+    let row = |reading, surface, cost| fixture_entry(reading, surface, cost, EntryFlags::NONE);
+    let bytes = synthetic_image(
+        &[
+            row("くすりをかえたら", "薬を変えたら", 0),
+            row("せっていをかえたら", "設定を変えたら", 0),
+            row("なおった", "治った", 1000),
+            row("なおった", "直った", 1400),
+        ],
+        Vec::new(),
+    );
+    let dictionary = Dictionary::parse(&bytes).expect("dictionary");
+    let mut converter = Converter::new();
+    for (reading, first, second) in [
+        (
+            "せっていをかえたらなおった",
+            "設定を変えたら直った",
+            "設定を変えたら治った",
+        ),
+        (
+            "くすりをかえたらなおった",
+            "薬を変えたら治った",
+            "薬を変えたら直った",
+        ),
+    ] {
+        for max_candidates in [1, 8] {
+            let options = ConversionOptions {
+                max_candidates,
+                ..ConversionOptions::default()
+            };
+            let candidates = converter
+                .convert(&dictionary, reading, options)
+                .expect("convert");
+            assert_eq!(candidates[0].text(), first);
+            assert_eq!(candidates[0].segments().len(), 2);
+            if max_candidates > 1 {
+                assert_eq!(candidates[1].text(), second);
+            }
+        }
+    }
+    let open = ConversionOptions {
+        open_end: true,
+        ..ConversionOptions::default()
+    };
+    let candidates = converter
+        .convert(&dictionary, "せっていをかえたらなおった", open)
+        .expect("open segment");
+    assert_eq!(candidates[0].text(), "設定を変えたら治った");
+}
+
 /// #488: `先生とね` came out as `先生と音`. A one-kana content word may not
 /// attach to a particle more cheaply than the final particle the user typed.
 #[test]
