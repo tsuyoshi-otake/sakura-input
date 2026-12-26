@@ -24,6 +24,25 @@ impl HomophoneHint {
     /// not add an entry or remove an alternative.
     pub(in crate::conversion) fn at(before: &str, rest: &str) -> Option<Self> {
         let (reading, surface, discount) = match rest.chars().next()? {
+            'い' if rest.strip_prefix("いっかい").is_some_and(|action| {
+                starts(
+                    action,
+                    &["りばーとし", "りばーとす", "りせっとし", "りせっとす"],
+                )
+            }) =>
+            {
+                // Spoken instructions. Keep the normal counter ranking for
+                // いっかい alone, ordinals and explicit digits.
+                ("いっかい", "一回", 1_055)
+            }
+            'か' if before.ends_with("たんとうのものに")
+                && starts(rest, &["かわり", "かわる", "かわっ"]) =>
+            {
+                ("かわ", "代わ", 1_466)
+            }
+            'つ' if before.ends_with("じごろに") && starts(rest, &["つき", "つく", "つい"]) => {
+                ("つ", "着", 420)
+            }
             'き' if before.is_empty() && rest.strip_prefix("きのう").is_some_and(date_context) => {
                 ("きのう", "昨日", 200)
             }
@@ -71,6 +90,9 @@ impl HomophoneHint {
             }
             'あ' if rest.starts_with("あいて") && after_opening(before) => {
                 ("あい", "開い", 800)
+            }
+            'あ' if rest.starts_with("あげ") && after_example_count(before) => {
+                ("あげ", "挙げ", 820)
             }
             _ => return None,
         };
@@ -151,6 +173,20 @@ fn after_repair(before: &str) -> bool {
             })
 }
 
+// A count separates the example from its verb, so a contiguous
+// 例を挙げる dictionary entry cannot cover it.
+fn after_example_count(before: &str) -> bool {
+    let counted = before.strip_suffix("ほど").unwrap_or(before);
+    ["ひとつ", "ふたつ", "みっつ", "よっつ", "いつつ", "いくつか"]
+        .iter()
+        .any(|count| {
+            counted.strip_suffix(count).is_some_and(|object| {
+                follows(object, &["れいを", "りゆうを", "こうほを"])
+                    && !object.ends_with("おれいを")
+            })
+        })
+}
+
 fn after_opening(before: &str) -> bool {
     let before = before
         .strip_suffix("まだ")
@@ -181,8 +217,29 @@ mod tests {
             ("ひくいが", "しんこくする"),
             ("この", "きのうはとてもさむかった"),
             ("", "きのうのせってい"),
+            ("", "いっかいだけ"),
+            ("", "いっかいりばーとれいく"),
+            ("", "1かいりばーとする"),
+            ("たんとうのいろに", "かわります"),
+            ("かばんに", "つきます"),
+            ("ねだんをみっつほど", "あげる"),
+            ("おれいをひとつ", "あげる"),
         ] {
             assert!(HomophoneHint::at(left, right).is_none(), "{left} + {right}");
+        }
+    }
+
+    #[test]
+    fn spoken_actions_keep_their_own_edges() {
+        for (before, rest, span, word) in [
+            ("もう", "いっかいりせっとする", "いっかい", "一回"),
+            ("たんとうのものに", "かわります", "かわり", "代わり"),
+            ("ごじごろに", "つきます", "つき", "着き"),
+            ("れいをみっつほど", "あげる", "あげる", "挙げる"),
+            ("りゆうをふたつ", "あげた", "あげた", "挙げた"),
+        ] {
+            let hint = HomophoneHint::at(before, rest).unwrap();
+            assert!(hint.adjust(span, word, 2000) < 2000);
         }
     }
 

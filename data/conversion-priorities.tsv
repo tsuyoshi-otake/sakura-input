@@ -557,3 +557,34 @@ reading	surface	left_id	right_id	word_cost	prediction_cost	flags	annotation
 ゆうがたにじしんが	夕方に地震が	1909	369	8970	-		
 あけがたにじしんが	明け方に地震が	1909	369	10280	-		
 けさじしんが	今朝地震が	1851	369	8780	-		
+# Issue #537. Keep the native counts distinct from typed digits.
+# The separate ordinal competes with the existing noun 3つ目.
+ふたつ	二つ	1909	1909	2427	3627	predict	
+みっつ	三つ	1909	1909	2500	3700	predict	
+みっつめ	三つ目	1851	1851	5130	6330	predict	
+# Spoken time approximations and month deadlines only.
+よじごろ	四時ごろ	2044	2000	6001	-		
+じゅうよじごろ	十四時ごろ	2044	2000	7390	-		
+にじゅうよじごろ	二十四時ごろ	2044	2000	9325	-		
+さんがつまで	三月まで	1909	314	2670	-		
+# A lexical deadline can expose the cheaper 契約 + 機関 split.
+けいやくきかん	契約期間	1841	1878	4859	6059	predict	
+# Daily frequency, distinct from a standalone visit count or floor.
+いちにちいっかい	一日一回	2046	2014	3000	4200	predict	
+# にかい can also be parsed across the boundary as に + 会派.
+いちにちにかい	一日二回	2046	2014	2352	3552	predict	
+いちにちさんかい	一日三回	2046	2014	3000	4200	predict	
+# Treat the software operation as a verbal noun, leaving the particle
+# available in phrases such as リバーとレイク.
+りばーと	リバート	1841	1841	6400	-		
+# Initial greeting and the person responsible, not bare もの.
+はじめまして	初めまして	2591	2591	2357	3557	predict	
+をはじめまして	を始めまして	379	348	6140	-		
+たんとうのものでございます	担当の者でございます	1841	240	9100	-		
+たんとうのものに	担当の者に	1841	372	6860	-		
+たんとうのものかられんらく	担当の者から連絡	1841	1841	9860	-		
+たんとうのものを	担当の者を	1841	379	6470	-		
+# A stop on the way home. Keep によって available for conditions.
+よってからかえる	寄ってから帰る	841	837	6960	-		
+よってからかえります	寄ってから帰ります	841	842	7550	-		
+よってからいく	寄ってから行く	841	731	6710	-		

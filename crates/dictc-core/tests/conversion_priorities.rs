@@ -107,6 +107,7 @@ fn every_row_keeps_the_prediction_status_its_own_cost_earns() {
                 | ("きれいだし", "きれいだし", 1931, 339)
                 | ("とよくない", "とよくない", 350, 2456)
                 | ("のとりあつかい", "の取り扱い", 433, 1841)
+                | ("さんがつまで", "三月まで", 1909, 314)
         ) {
             // These conversion-only identities must never become predictions.
             assert_eq!(entry.flags, EntryFlags::NONE);

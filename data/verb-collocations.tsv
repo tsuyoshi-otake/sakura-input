@@ -269,3 +269,5 @@ noun_reading	noun_surface	particle	verb_reading	verb_surface
 もと	元	に	もどる	戻る
 めがね	眼鏡	を	つくる	作る
 ぎりぎり	ぎりぎり		まにあう	間に合う
+# Issue #537. The object distinguishes 歯 from 葉 and the suffix 派.
+は	歯	を	みがく	磨く
