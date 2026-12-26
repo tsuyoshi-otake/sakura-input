@@ -181,6 +181,7 @@ pub struct Dispatcher {
     /// Last process-wide learning epoch observed by this pipe worker.
     observed_learning_generation: u64,
     observed_clear_epoch: u64,
+    observed_forget_epoch: u64,
     /// One cache per connection, boxed so nested dispatcher constructors do
     /// not copy its fixed suggestion buffers through the 160 KiB pipe stack.
     prediction_cache: Box<PredictionCache>,
@@ -266,6 +267,7 @@ impl Dispatcher {
         dispatcher.conversion = Some(conversion);
         dispatcher.observed_learning_generation = learning.generation();
         dispatcher.observed_clear_epoch = learning.clear_epoch();
+        dispatcher.observed_forget_epoch = learning.forget_epoch();
         dispatcher.learning = Some(learning);
         dispatcher.neural_reranker_scope = preferences.neural_reranker_scope;
         dispatcher.prediction_enabled = preferences.prediction_enabled;
@@ -393,6 +395,7 @@ impl Dispatcher {
             app_profiles: Arc::from([]),
             observed_learning_generation: 0,
             observed_clear_epoch: 0,
+            observed_forget_epoch: 0,
             prediction_cache: Box::new(PredictionCache::new()),
             sessions: SessionTable::new(),
             composition_fence: None,
@@ -595,12 +598,29 @@ impl Dispatcher {
         let keymap_changed = self
             .keymap_preset
             .is_some_and(|current| current != preferences.keymap_preset);
-        let prediction_policy_changed = self.neural_reranker_scope
-            != preferences.neural_reranker_scope
-            || self.prediction_enabled != preferences.prediction_enabled
+        // A profile edit for another application cannot revoke the selected
+        // row. Compare the effective policy of this page's owner only.
+        let profiles_changed = self.prediction_enabled != preferences.prediction_enabled
             || self.suggest_accept != preferences.suggest_accept
             || self.normalizer != preferences.normalizer
             || self.app_profiles.as_ref() != profiles.as_ref();
+        let prediction_policy_changed = self.neural_reranker_scope
+            != preferences.neural_reranker_scope
+            || (profiles_changed
+                && self.prediction_cache.attempted
+                && self
+                    .sessions
+                    .get(self.prediction_cache.session)
+                    .is_none_or(|session| {
+                        let next = resolve_context_preferences(
+                            preferences,
+                            &profiles,
+                            session.process_name(),
+                        );
+                        session.prediction_enabled != next.prediction_enabled
+                            || session.suggest_accept != next.suggest_accept
+                            || session.normalizer != next.normalizer
+                    }));
         if let Some(current) = self.keymap_preset {
             if current != preferences.keymap_preset {
                 self.keymap =
@@ -823,18 +843,42 @@ impl Dispatcher {
             .is_some_and(Session::undo_pending)
     }
 
+    /// Ranking updates invalidate passive predictions. A focused page is
+    /// already part of the user's composition. Keep its exact row mapping
+    /// until focus ends, unless history was explicitly deleted or cleared.
+    fn keep_focused_prediction(&self, learning: &LearningService) -> bool {
+        learning.clear_epoch() == self.observed_clear_epoch
+            && learning.forget_epoch() == self.observed_forget_epoch
+            && self.prediction_cache.has_result
+            && self
+                .sessions
+                .get(self.prediction_cache.session)
+                .is_some_and(|owner| {
+                    owner.suggestion_focused
+                        && owner.scope_classified()
+                        && owner.scope() == InputScope::Normal
+                        && owner.prediction_generation == self.prediction_cache.generation
+                })
+    }
+
     fn invalidate_stale_ranking_caches(&mut self) {
         let Some(learning) = self.learning.as_deref() else {
             return;
         };
         let generation = learning.generation();
         if generation != self.observed_learning_generation {
+            if self.keep_focused_prediction(learning) {
+                // Leave the generation pending so that Escape cannot make
+                // the old page eligible again as a passive suggestion.
+                return;
+            }
             let clear_epoch = learning.clear_epoch();
             if clear_epoch != self.observed_clear_epoch {
                 self.sessions.clear_commit_caches();
                 self.observed_clear_epoch = clear_epoch;
             }
             self.prediction_cache.clear();
+            self.observed_forget_epoch = learning.forget_epoch();
             self.observed_learning_generation = generation;
         }
     }
@@ -1503,13 +1547,13 @@ impl Dispatcher {
         // Probe zero-allocation regression covers both the legacy SendKey
         // test-only path and the scope-carrying ProbeKey path. Probe may read
         // the live candidate result through an immutable view, while stale
-        // learning epochs and fresh-context transitions are represented as an
-        // empty logical cache.
+        // learning epochs follow the same focused-page rule as Apply.
         let probe_cache = PredictionCacheWork::Probe {
             cache: &self.prediction_cache,
             stale: fresh_context
                 || self.learning.as_deref().is_some_and(|learning| {
                     learning.generation() != self.observed_learning_generation
+                        && !self.keep_focused_prediction(learning)
                 }),
         };
         let suppress_idle_space = self.suppress_idle_space_for(id, probe.process_name());
@@ -3349,6 +3393,13 @@ fn apply_key(
     // and rendering so both see the same session the next key will.
     session.release_shifted_ascii_without_composition();
 
+    // One key can accept the old conversion and begin a new composition.
+    // Use the newly effective style for both prediction and preedit.
+    let normalizer = session.normalizer;
+    let services = &KeyServices {
+        normalizer: &normalizer,
+        ..*services
+    };
     let explicit_prediction = prediction_direction.filter(|_| out.consumed);
     refresh_prediction(
         session_id,
@@ -7062,7 +7113,7 @@ fn render_preedit(
         return Ok(());
     }
 
-    if session.converting {
+    let normalizer = if session.converting {
         match render_converted_segments(
             session, table, normalizer, conversion, learning, scratch, out,
         )? {
@@ -7080,9 +7131,12 @@ fn render_preedit(
                 out.consumed = consumed;
                 out.mode = mode;
                 out.beep = true;
+                &session.normalizer
             }
         }
-    }
+    } else {
+        normalizer
+    };
 
     if session.shifted_ascii && !session.raw_input.is_empty() {
         out.begin_preedit();

@@ -96,6 +96,28 @@ fn runtime_preferences_update_live_policy_without_resetting_mode_or_text() {
 }
 
 #[test]
+fn conversion_style_reload_uses_latest_profile_on_sensitive_reset() {
+    let mut changed = Preferences::default();
+    changed.normalizer.width.alnum = sakura_core::Width::Full;
+    for latest in [changed, Preferences::default()] {
+        let mut table = SessionTable::new();
+        let id = table.create("editor.exe").unwrap();
+        let session = table.get_mut(id).unwrap();
+        session.preedit.push_str("かな").unwrap();
+        session.begin_conversion(false, None);
+        let original = session.normalizer;
+        table.apply_runtime_preferences(changed, &[], false);
+        table.apply_runtime_preferences(latest, &[], false);
+        let session = table.get_mut(id).unwrap();
+        assert_eq!(session.normalizer, original);
+        assert!(session.apply_input_scope(InputScope::Password));
+        assert!(!session.is_composing());
+        assert_eq!(session.mode(), Mode::Direct);
+        assert_eq!(session.normalizer, latest.normalizer);
+    }
+}
+
+#[test]
 fn an_oversized_process_name_is_truncated_on_a_char_boundary_not_rejected() {
     // Every character is 3 bytes, so the exact byte cap lands
     // mid-character; truncation must back off to the char before it

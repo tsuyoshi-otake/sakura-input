@@ -907,6 +907,9 @@ pub struct LearningService {
     /// Successful explicit clears also invalidate session-local choices.
     /// Ordinary learning must leave those choices alone.
     clear_epoch: AtomicU64,
+    /// Removing even one learned prediction revokes existing prediction
+    /// pages. It does not clear the session-local conversion choice ring.
+    forget_epoch: AtomicU64,
     /// Mirror of `State::staged.len()`, so the keys that settle a stage skip
     /// the shared lock when nothing is waiting.
     staged_commits: AtomicUsize,
@@ -978,6 +981,7 @@ impl LearningService {
             }),
             generation: AtomicU64::new(0),
             clear_epoch: AtomicU64::new(0),
+            forget_epoch: AtomicU64::new(0),
             staged_commits: AtomicUsize::new(0),
             skipped_writes: AtomicU64::new(0),
             recovered_tail_bytes: AtomicU64::new(0),
@@ -1003,6 +1007,7 @@ impl LearningService {
             }),
             generation: AtomicU64::new(0),
             clear_epoch: AtomicU64::new(0),
+            forget_epoch: AtomicU64::new(0),
             staged_commits: AtomicUsize::new(0),
             skipped_writes: AtomicU64::new(0),
             recovered_tail_bytes: AtomicU64::new(receipt.recovered_tail_bytes),
@@ -1309,6 +1314,10 @@ impl LearningService {
         self.clear_epoch.load(Ordering::Acquire)
     }
 
+    pub(crate) fn forget_epoch(&self) -> u64 {
+        self.forget_epoch.load(Ordering::Acquire)
+    }
+
     pub fn preference<'a>(
         &self,
         reading: &str,
@@ -1475,7 +1484,7 @@ impl LearningService {
                     LogForget::NotFound => Ok(ForgetPredictionOutcome::NotFound),
                     LogForget::Unavailable => Ok(ForgetPredictionOutcome::Unavailable),
                     LogForget::Removed { removed: _ } => {
-                        drop(state);
+                        self.forget_epoch.fetch_add(1, Ordering::Release);
                         self.generation.fetch_add(1, Ordering::Release);
                         Ok(ForgetPredictionOutcome::Removed)
                     }

@@ -2,7 +2,16 @@
 use super::*;
 
 fn session_in(dispatcher: &mut Dispatcher, out: &mut OutputBuf, mode: Mode) -> SessionId {
-    let session = create_session(dispatcher, out, "candidate-behavior.exe");
+    session_for_app(dispatcher, out, mode, "candidate-behavior.exe")
+}
+
+fn session_for_app(
+    dispatcher: &mut Dispatcher,
+    out: &mut OutputBuf,
+    mode: Mode,
+    process: &str,
+) -> SessionId {
+    let session = create_session(dispatcher, out, process);
     assert_eq!(
         dispatcher.dispatch(
             &Request::SetInputScope {
@@ -444,6 +453,208 @@ fn selected_prediction_survives_commit_and_ime_toggle_but_not_escape() {
         );
     }
     runtime.stop().unwrap();
+}
+
+fn commit_unrelated_peer_choice(
+    conversion: &Arc<ConversionService>,
+    learning: &Arc<LearningService>,
+    preferences: Preferences,
+) {
+    let generation = learning.generation();
+    let mut peer =
+        Dispatcher::new_with_configuration(conversion.clone(), learning.clone(), preferences)
+            .unwrap();
+    let mut out = OutputBuf::new();
+    let session = session_for_app(&mut peer, &mut out, Mode::Hiragana, "learning-peer.exe");
+    type_word(&mut peer, session, "sakura", &mut out);
+    send_keys(
+        &mut peer,
+        session,
+        &[
+            named_key(KeyCode::Space),
+            named_key(KeyCode::Down),
+            named_key(KeyCode::Enter),
+        ],
+        &mut out,
+    );
+    assert_eq!(out.commit_text(), Some("櫻"));
+    // Deleting the other field confirms its staged learning.
+    assert_eq!(
+        peer.dispatch(&Request::DeleteSession { session }, &mut out),
+        Reply::Message(Response::Ok)
+    );
+    assert_ne!(learning.generation(), generation);
+}
+
+fn profile_without_prediction(process: &str) -> AppProfile {
+    AppProfile {
+        process_name: process.to_owned(),
+        default_mode: Mode::HalfAlnum,
+        normalizer: Normalizer::default(),
+        prediction_enabled: false,
+        suggest_accept: SuggestAccept::Disabled,
+    }
+}
+
+#[test]
+fn focused_prediction_survives_unrelated_profile_and_peer_learning_updates() {
+    let conversion = prediction_conversion_from_source("peer.tsv", concat!(
+        "# license: MIT\nreading\tsurface\tleft_id\tright_id\tword_cost\tprediction_cost\tflags\tannotation\n",
+        "かな\tかな\t0\t0\t100\t100\tpredict\tequal\n",
+        "かなに\t仮名入力\t0\t0\t200\t200\tpredict\tdistinct\n",
+        "さくら\t桜\t0\t0\t100\t-\t\tpeer\n",
+        "さくら\t櫻\t0\t0\t200\t-\t\tpeer\n",
+    ));
+    for preset in [Preset::MsIme, Preset::Atok] {
+        let preferences = Preferences {
+            keymap_preset: preset,
+            ..Preferences::default()
+        };
+        for update in ["unchanged", "profile", "peer"] {
+            for method in ["enter", "host", "toggle"] {
+                let learning = Arc::new(LearningService::memory());
+                let (mut d, runtime) =
+                    phase_one_prediction_dispatcher(conversion.clone(), learning.clone());
+                let mut profiles = default_app_profiles(preferences);
+                d.apply_runtime_configuration(preferences, Arc::from(profiles.clone()))
+                    .unwrap();
+                let mut out = OutputBuf::new();
+                let session = session_in(&mut d, &mut out, Mode::Hiragana);
+                type_word(&mut d, session, "kana", &mut out);
+                send_keys(&mut d, session, &[named_key(KeyCode::Tab)], &mut out);
+                assert_eq!(out.selected_candidate(), Some(1));
+                assert_eq!(out.preedit_text(), "仮名入力");
+
+                if update == "profile" {
+                    profiles.push(profile_without_prediction("unrelated.exe"));
+                } else if update == "peer" {
+                    commit_unrelated_peer_choice(&conversion, &learning, preferences);
+                }
+                d.apply_runtime_configuration(preferences, Arc::from(profiles))
+                    .unwrap();
+                if method == "host" {
+                    assert_eq!(
+                        d.dispatch(&Request::Commit { session }, &mut out),
+                        Reply::Output
+                    );
+                } else {
+                    let key = named_key(if method == "toggle" {
+                        KeyCode::HankakuZenkaku
+                    } else {
+                        KeyCode::Enter
+                    });
+                    assert_eq!(
+                        d.dispatch(
+                            &Request::ProbeKey {
+                                session,
+                                scope: InputScope::Normal,
+                                fresh_context: false,
+                                key,
+                            },
+                            &mut out,
+                        ),
+                        Reply::Output
+                    );
+                    assert_eq!(
+                        out.commit_text(),
+                        Some("仮名入力"),
+                        "probe {preset:?} {update} {method}"
+                    );
+                    assert_eq!(
+                        d.dispatch(
+                            &Request::SetInputScope {
+                                session,
+                                scope: InputScope::Normal,
+                            },
+                            &mut out,
+                        ),
+                        Reply::Message(Response::Ok)
+                    );
+                    send_keys(&mut d, session, &[key], &mut out);
+                }
+                assert_eq!(
+                    out.commit_text(),
+                    Some("仮名入力"),
+                    "{preset:?} {update} {method}"
+                );
+                runtime.stop().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn focused_prediction_does_not_survive_explicit_removal_or_policy_loss() {
+    let conversion = equal_reading_prediction_conversion();
+    for event in [
+        "clear", "forget", "disabled", "profile", "password", "escape",
+    ] {
+        let path = phase_one_learning_path(event);
+        let learning = Arc::new(LearningService::open(&path).unwrap());
+        learning.learn("かな", "学習候補", 0, 1);
+        learning.maintain().unwrap();
+        let (mut d, runtime) =
+            phase_one_prediction_dispatcher(conversion.clone(), learning.clone());
+        let mut out = OutputBuf::new();
+        let session = session_in(&mut d, &mut out, Mode::Hiragana);
+        type_word(&mut d, session, "kana", &mut out);
+        send_keys(&mut d, session, &[named_key(KeyCode::Tab)], &mut out);
+        assert_eq!(out.preedit_text(), "学習候補");
+        assert_eq!(
+            out.candidate_history_identity(0),
+            Some(("かな", "学習候補"))
+        );
+        match event {
+            "clear" => {
+                let mut peer =
+                    Dispatcher::new_with_services(conversion.clone(), learning.clone()).unwrap();
+                assert_eq!(
+                    peer.dispatch(&Request::ClearLearning, &mut out),
+                    Reply::Message(Response::Ok)
+                );
+            }
+            "forget" => assert_eq!(
+                learning
+                    .forget_prediction_exact("かな", "学習候補")
+                    .unwrap(),
+                ForgetPredictionOutcome::Removed
+            ),
+            "disabled" => d
+                .apply_runtime_configuration(
+                    Preferences {
+                        prediction_enabled: false,
+                        ..Preferences::default()
+                    },
+                    Arc::from([]),
+                )
+                .unwrap(),
+            "profile" => d
+                .apply_runtime_configuration(
+                    Preferences::default(),
+                    Arc::from([profile_without_prediction("candidate-behavior.exe")]),
+                )
+                .unwrap(),
+            "password" => assert_eq!(
+                d.dispatch(
+                    &Request::SetInputScope {
+                        session,
+                        scope: InputScope::Password,
+                    },
+                    &mut out,
+                ),
+                Reply::Message(Response::Ok)
+            ),
+            "escape" => send_keys(&mut d, session, &[named_key(KeyCode::Escape)], &mut out),
+            _ => unreachable!(),
+        }
+        send_keys(&mut d, session, &[named_key(KeyCode::Enter)], &mut out);
+        let expected = (event != "password").then_some("かな");
+        assert_eq!(out.commit_text(), expected, "{event}");
+        runtime.stop().unwrap();
+        drop(d);
+        drop(learning);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 }
 
 #[test]
