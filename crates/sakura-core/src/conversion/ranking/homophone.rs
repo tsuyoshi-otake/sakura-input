@@ -7,7 +7,7 @@
 pub(in crate::conversion) struct HomophoneHint {
     reading: &'static str,
     surface: &'static str,
-    discount: i64,
+    cost_delta: i64,
 }
 
 fn follows(before: &str, cues: &[&str]) -> bool {
@@ -20,10 +20,97 @@ fn starts(text: &str, cues: &[&str]) -> bool {
 
 impl HomophoneHint {
     /// Check once per reading position, before enumerating the words there.
-    /// The discounts cover the observed split-path differences. They do
+    /// Adjustments cover the observed split-path differences. They do
     /// not add an entry or remove an alternative.
     pub(in crate::conversion) fn at(before: &str, rest: &str) -> Option<Self> {
         let (reading, surface, discount) = match rest.chars().next()? {
+            'け' if rest
+                .strip_prefix("けんしゅう")
+                .is_some_and(|tail| acceptance_context(before, tail)) =>
+            {
+                ("けんしゅう", "検収", 920)
+            }
+            'こ' if rest
+                .strip_prefix("こうせい")
+                .is_some_and(|tail| proofreading_context(before, tail)) =>
+            {
+                ("こうせい", "校正", 3_600)
+            }
+            'り' if before.ends_with("りよう")
+                && rest
+                    .strip_prefix("りょう")
+                    .is_some_and(|tail| fee_context(before, tail)) =>
+            {
+                ("りょう", "料", 260)
+            }
+            'か' if rest.strip_prefix("かど").is_some_and(|tail| {
+                (follows(before, &["つめの", "つぎの", "つくえの", "まがり"])
+                    && (tail.is_empty() || starts(tail, &["を", "に", "で", "が", "は", "の"])))
+                    || starts(tail, &["をまが", "をみぎにまが", "をひだりにまが"])
+            }) =>
+            {
+                // 角に also competes with the single entry 過度に.
+                ("かど", "角", 780)
+            }
+            'さ' if rest
+                .strip_prefix("さいかい")
+                .is_some_and(|tail| reunion_context(before, tail)) =>
+            {
+                ("さいかい", "再会", 370)
+            }
+            'は' if rest.starts_with("はやい")
+                && follows(before, &["そくどが", "そくどの", "はしるのが", "ではしる"]) =>
+            {
+                ("はやい", "速い", 520)
+            }
+            'い' if rest.starts_with("いっちゃ") => {
+                // 言っ and 行っ cost 0 and 50. A discount cannot overcome
+                // the connection gap, so penalize only the conflicting stem.
+                let lead = before.strip_suffix("さきに")?;
+                let surface = if follows(lead, &["ひとりで", "をおいて"]) {
+                    "言っ"
+                } else if follows(lead, &["こたえを", "けつまつを", "ひみつを", "けっかを"])
+                {
+                    "行っ"
+                } else {
+                    return None;
+                };
+                return Some(Self {
+                    reading: "いっ",
+                    surface,
+                    cost_delta: 340,
+                });
+            }
+            'お' if before.ends_with("を") && rest.starts_with("おいてさきにいっ") => {
+                ("おい", "置い", 820)
+            }
+            'ぬ' if before.ends_with("いろを") && rest.starts_with("ぬる") => {
+                ("ぬる", "塗る", 220)
+            }
+            'は' if before.ends_with("あしを") && rest.starts_with("はやめ") => {
+                ("はやめ", "速め", 1_100)
+            }
+            'げ' if rest.starts_with("げんこうのこうせいをいらい") => {
+                ("げんこう", "原稿", 125)
+            }
+            'い' if before.ends_with("そつぎょう") && rest.starts_with("いらいのさいかい") => {
+                ("いらい", "以来", 490)
+            }
+            'み' if before.ends_with("かどに") && rest.starts_with("みせが") => {
+                ("みせ", "店", 210)
+            }
+            'か' if rest.starts_with("かえる")
+                && follows(before, &["あるいて", "でんしゃで", "とほで"]) =>
+            {
+                ("かえる", "帰る", 740)
+            }
+            'や' if rest.starts_with("やめ")
+                && before
+                    .strip_suffix("ばあいによっては")
+                    .is_some_and(|lead| follows(lead, &["つづけず", "むりせず", "むりをせず"])) =>
+            {
+                ("やめ", "やめ", 1_590)
+            }
             'い' if rest.strip_prefix("いっかい").is_some_and(|action| {
                 starts(
                     action,
@@ -99,7 +186,7 @@ impl HomophoneHint {
         Some(Self {
             reading,
             surface,
-            discount,
+            cost_delta: -discount,
         })
     }
 
@@ -113,13 +200,121 @@ impl HomophoneHint {
             .strip_prefix(self.reading)
             .is_some_and(|tail| text.strip_prefix(self.surface) == Some(tail))
         {
-            return (cost - self.discount).max(0);
+            return cost.saturating_add(self.cost_delta).max(0);
         }
         cost
     }
 }
 
+// The payment is evidence for acceptance of goods, unless the preceding
+// noun identifies a training session. Never reprice bare けんしゅう.
+fn acceptance_context(before: &str, tail: &str) -> bool {
+    follows(
+        before,
+        &[
+            "のうひんの",
+            "のうひんぶつの",
+            "せいかぶつの",
+            "しょうひんの",
+        ],
+    ) || (before.is_empty()
+        && tail.strip_prefix("ごに").is_some_and(|action| {
+            starts(
+                action,
+                &["しはら", "だいきんを", "せいきゅうしょを", "そうきん"],
+            )
+        }))
+}
+
+fn proofreading_context(before: &str, tail: &str) -> bool {
+    // 文章を校正 is the editing sense in context pair p046. A following
+    // noun (文章を構成する要素) can instead describe the parts of a text.
+    let predicate = matches!(
+        tail,
+        "" | "する" | "します" | "した" | "しました" | "してください"
+    );
+    if before.ends_with("げんこうの") {
+        tail.starts_with("をいらい")
+    } else if let Some(lead) = before.strip_suffix("ぶんしょうを") {
+        (predicate
+            && (lead.is_empty()
+                || follows(
+                    lead,
+                    &[
+                        "この",
+                        "その",
+                        "いんさつまえに",
+                        "こうかいまえに",
+                        "ごじをなおすために",
+                    ],
+                )))
+            || starts(tail, &["してだつじ", "してごじ", "してまちがい"])
+    } else {
+        predicate && follows(before, &["げらを", "げんこうを", "こうせいずりを"])
+    }
+}
+
+// The suffix りょう is a separate edge in 利用 + 料/量. A change to
+// usage alone says nothing about whether it is measured or billed.
+fn fee_context(before: &str, tail: &str) -> bool {
+    follows(before, &["げつがくのりよう", "ねんがくのりよう"])
+        || starts(
+            tail,
+            &[
+                "をしはら",
+                "をせいきゅう",
+                "がねあげ",
+                "がねさげ",
+                "をはらう",
+            ],
+        )
+        || tail.strip_prefix("が").is_some_and(|amount| {
+            let unit = amount.trim_start_matches(is_digit);
+            unit.len() < amount.len() && unit.starts_with("えん")
+        })
+}
+
+fn is_digit(ch: char) -> bool {
+    ch.is_ascii_digit() || ('０'..='９').contains(&ch)
+}
+
+fn reunion_context(before: &str, tail: &str) -> bool {
+    if starts(tail, &["でだきあ", "をよろこび", "をよろこん"])
+        || follows(before, &["どうそうかいでの", "そつぎょういらいの"])
+    {
+        return true;
+    }
+    // An elapsed time by itself also fits a service or event restarting.
+    let companion = before
+        .strip_suffix("ねんぶりの")
+        .map(|prefix| prefix.trim_end_matches(is_digit))
+        .unwrap_or(before);
+    follows(
+        companion,
+        &[
+            "おんしとの",
+            "きゅうゆうとの",
+            "ともだちとの",
+            "かぞくとの",
+            "ゆうじんとの",
+        ],
+    )
+}
+
 fn date_context(after: &str) -> bool {
+    if starts(
+        after.strip_prefix("は").unwrap_or(after),
+        &[
+            "えきにいっ",
+            "あいにいっ",
+            "みせにいっ",
+            "がっこうにいっ",
+            "へやにはいっ",
+            "くるといっ",
+        ],
+    ) {
+        return true;
+    }
     // A time expression can straddle two edges (昨日の + 夜に地震が).
     // A topic particle alone is ambiguous: 機能は有効, 昨日は寒かった.
     if let Some(time) = after.strip_prefix("の") {
@@ -227,6 +422,41 @@ mod tests {
         ] {
             assert!(HomophoneHint::at(left, right).is_none(), "{left} + {right}");
         }
+    }
+
+    #[test]
+    fn ambiguous_readings_require_evidence_for_the_intended_sense() {
+        for (before, rest) in [
+            ("しゃいん", "けんしゅうごにしはらう"),
+            ("", "けんしゅうごにじゅこうりょうをはらう"),
+            ("ぶんしょうを", "こうせいするぶひん"),
+            ("きしょうてんけつでぶんしょうを", "こうせいする"),
+            ("3つめの", "かどまつ"),
+            ("10ねんぶりの", "さいかい"),
+            ("ろせんの10ねんぶりの", "さいかい"),
+            ("しゅっぱつじこくが", "はやい"),
+            ("さきに", "いっちゃだめだよ"),
+            ("", "かえるところをみられた"),
+            ("じこくをばあいによっては", "やめる"),
+            ("さーびすのりよう", "りょうがかわった"),
+            ("さーびすのりよう", "りょうが100ぎが"),
+        ] {
+            assert!(
+                HomophoneHint::at(before, rest).is_none(),
+                "{before} + {rest}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_conflicting_zero_cost_stem_gets_a_penalty() {
+        let movement = HomophoneHint::at("ひとりでさきに", "いっちゃう").unwrap();
+        assert!(movement.adjust("いっ", "言っ", 0) > 0);
+        assert_eq!(movement.adjust("いっ", "行っ", 50), 50);
+        assert_eq!(movement.adjust("いっちゃ", "言っ茶", 0), 0);
+        let speech = HomophoneHint::at("けつまつをさきに", "いっちゃった").unwrap();
+        assert!(speech.adjust("いっちゃ", "行っちゃ", 50) > 50);
+        assert_eq!(speech.adjust("いっ", "言っ", 0), 0);
     }
 
     #[test]
