@@ -97,15 +97,13 @@ impl PriorityClass {
 /// foreground application.
 pub const ENGINE_CLASS: PriorityClass = PriorityClass::AboveNormal;
 
-/// Creation flags for every helper process the engine starts: the neural
-/// reranking worker and the AI text worker.
-///
-/// Neither is on the key path (conversion never waits for the reranker, and
-/// AI text is a separate request), and the reranker's inference is the most
-/// CPU-heavy thing Sakura Input runs. Below normal keeps both behind the
-/// user's own work and behind the engine, which is also the class they had
-/// when the engine itself inherited below normal from the logon task.
-pub const HELPER_CREATION_FLAGS: u32 = CREATE_NO_WINDOW.0 | BELOW_NORMAL_PRIORITY_CLASS.0;
+/// AI text is a separate, user-triggered request and can yield to foreground work.
+pub const AI_TEXT_CREATION_FLAGS: u32 = CREATE_NO_WINDOW.0 | BELOW_NORMAL_PRIORITY_CLASS.0;
+
+/// Local inference competes with normal-priority work to meet the existing
+/// startup and response deadlines (#537). It stays below the engine. The
+/// key path still consumes only ready results and never waits for inference.
+pub const INFERENCE_CREATION_FLAGS: u32 = CREATE_NO_WINDOW.0 | NORMAL_PRIORITY_CLASS.0;
 
 /// What [`apply_engine_class`] found and did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,20 +195,17 @@ mod tests {
     }
 
     #[test]
-    fn helpers_start_windowless_and_below_normal() {
+    fn helpers_start_windowless_with_one_explicit_class_below_the_engine() {
+        // Two class bits cause CreateProcess to pick the lowest silently.
+        // Check the complete flags, including the background AI text policy.
         assert_eq!(
-            HELPER_CREATION_FLAGS & CREATE_NO_WINDOW.0,
-            CREATE_NO_WINDOW.0
+            AI_TEXT_CREATION_FLAGS,
+            CREATE_NO_WINDOW.0 | BELOW_NORMAL_PRIORITY_CLASS.0
         );
-        // Exactly one priority-class bit, and it is below normal: two class
-        // bits make CreateProcess pick the lowest, silently.
-        let class_bits = HELPER_CREATION_FLAGS
-            & (IDLE_PRIORITY_CLASS.0
-                | BELOW_NORMAL_PRIORITY_CLASS.0
-                | NORMAL_PRIORITY_CLASS.0
-                | ABOVE_NORMAL_PRIORITY_CLASS.0
-                | HIGH_PRIORITY_CLASS.0
-                | REALTIME_PRIORITY_CLASS.0);
-        assert_eq!(class_bits, BELOW_NORMAL_PRIORITY_CLASS.0);
+        assert_eq!(
+            INFERENCE_CREATION_FLAGS,
+            CREATE_NO_WINDOW.0 | NORMAL_PRIORITY_CLASS.0
+        );
+        assert_eq!(ENGINE_CLASS, PriorityClass::AboveNormal);
     }
 }

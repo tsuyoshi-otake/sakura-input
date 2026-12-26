@@ -10,11 +10,17 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+// The stdio reranker loads both models before reading its first request.
+// Unlike Mitsume it sends no READY frame. Allow that startup on the
+// background thread once per child, then charge only the inference budget.
+const RERANKER_FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub(super) struct Client<T> {
     child: Child,
     input: ChildStdin,
     responses: mpsc::Receiver<io::Result<T>>,
     reader: Option<JoinHandle<()>>,
+    next_response_timeout: Duration,
 }
 
 impl<T: Send + 'static> Client<T> {
@@ -27,7 +33,7 @@ impl<T: Send + 'static> Client<T> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(crate::process_priority::HELPER_CREATION_FLAGS)
+            .creation_flags(crate::process_priority::INFERENCE_CREATION_FLAGS)
             .spawn()?;
         let Some(input) = child.stdin.take() else {
             terminate_child(&mut child);
@@ -59,6 +65,7 @@ impl<T: Send + 'static> Client<T> {
             input,
             responses,
             reader: Some(reader),
+            next_response_timeout: WORKER_RESPONSE_TIMEOUT,
         })
     }
 
@@ -75,7 +82,8 @@ impl<T: Send + 'static> Client<T> {
             .write_all(frame)
             .and_then(|_| self.input.flush())
             .map_err(|_| RerankState::Failed)?;
-        self.receive(WORKER_RESPONSE_TIMEOUT)
+        let timeout = std::mem::replace(&mut self.next_response_timeout, WORKER_RESPONSE_TIMEOUT);
+        self.receive(timeout)
     }
 }
 
@@ -91,13 +99,15 @@ impl ProcessClient {
             mode
         };
 
-        Self::spawn(
+        let mut client = Self::spawn(
             Command::new(worker_path)
                 .arg(mode)
                 .arg("--model-dir")
                 .arg(model_directory),
             read_worker_response,
-        )
+        )?;
+        client.next_response_timeout = RERANKER_FIRST_RESPONSE_TIMEOUT;
+        Ok(client)
     }
 
     pub(super) fn score(

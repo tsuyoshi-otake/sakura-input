@@ -466,7 +466,7 @@ fn run_worker(worker: &Path, request: &Request, cancel: &AtomicBool) -> AiTextRe
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(crate::process_priority::HELPER_CREATION_FLAGS)
+        .creation_flags(crate::process_priority::AI_TEXT_CREATION_FLAGS)
         .spawn()
     {
         Ok(child) => child,
