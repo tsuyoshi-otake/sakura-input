@@ -175,7 +175,7 @@
       "missing_lemma_detail": 7266
     }
   },
-  "deterministic_repeat": false,
+  "deterministic_repeat": true,
   "inputs": {
     "curated_terms": {
       "file": "curated-terms.tsv",
@@ -224,8 +224,8 @@
     },
     "conversion_priorities": {
       "file": "conversion-priorities.tsv",
-      "bytes": 26639,
-      "sha256": "2a311d3b34e92dcbcc9210a219898b2dd9bd97fb0aefc6086d4570b8b3ab0664"
+      "bytes": 27235,
+      "sha256": "e5b9d67d5ff4d870152d9f5ebc0a4e2b72378c89e9452d785182936a2f6c2611"
     },
     "verb_collocation_edges": {
       "file": "verb-collocation-edges.tsv",
@@ -271,8 +271,8 @@
     },
     "dictionary": {
       "file": "system.dic",
-      "bytes": 46582548,
-      "sha256": "f0f37eded44fd4a5053d68ae13c91824d49702ac3dd1bf919b5e933145cacd33"
+      "bytes": 46583148,
+      "sha256": "278d729c3e22401a770a0d9f0335f52e833bd86cff21ceedf4d957bdf27192b2"
     },
     "wordnet_report": {
       "file": "wordnet.report.json",
@@ -308,12 +308,12 @@
       {
         "file": "02_活用語.tsv",
         "bytes": 16626484,
-        "sha256": "7c35901213013b86630749ca51d0d2867deb6d76eea7c393d7cde6d6dce8ef53"
+        "sha256": "19a5c2ac026d9df16fff4b34d1b2a8aa3aebbbc07ecf9bc00ef20b356e728220"
       },
       {
         "file": "03_一般語.tsv",
-        "bytes": 6336899,
-        "sha256": "9d7a3510fbfdef1207b7d337e00c6bd413e6bac7547d888b51c119790323a9c0"
+        "bytes": 6336976,
+        "sha256": "4ba6d93c8e02d9977925eaa123a7922395df4395bccca776bf8a5c7633f1fb12"
       },
       {
         "file": "04_慣用句・定型表現.tsv",

@@ -112,6 +112,14 @@ reading	surface	left_id	right_id	word_cost	prediction_cost	flags	annotation
 いどうとどけ	異動届	1851	1851	3600	4800	predict	
 かいぎょう	改行	1841	1841	2500	3700	predict	
 がいちゅう	外注	1841	1841	4780	5980	predict	
+# Issue #537: price the whole expression 60 below its homophone split.
+# 新しい機能 retains the adjective and noun classes (6313 - 3217 - 60).
+# 昨日の会議 and 昨日の試合 start in the date class (BOS cost 2175).
+# The default IT boost makes the competing 機能 splits cost 7871 and 7681.
+# Leave bare きのう and technical phrases such as 機能の設定 untouched.
+あたらしいきのう	新しい機能	2467	1841	3036	4236	predict	
+きのうのかいぎ	昨日の会議	1909	1841	5636	6836	predict	
+きのうのしあい	昨日の試合	1909	1841	5446	6646	predict	
 きのう	昨日	1841	1841	1100	2300	predict	
 きのう	昨日	1909	1909	1100	2300	predict	
 きのうかいぜん	機能改善	1841	1841	3600	4800	it,predict	

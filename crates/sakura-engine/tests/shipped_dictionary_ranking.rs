@@ -595,6 +595,12 @@ fn history_audit_ordinary_phrases_keep_the_selected_surface_through_commit() {
         ("たげんごはんえい", "多言語反映"),
         ("かんじへんかん", "漢字変換"),
         ("せっていち", "設定値"),
+        // #537: keep technical and calendar readings distinct after Space.
+        ("あたらしいきのうをためす", "新しい機能を試す"),
+        ("きのうのかいぎ", "昨日の会議"),
+        ("きのうのしあい", "昨日の試合"),
+        ("きのうのせっていをかえる", "機能の設定を変える"),
+        ("きのうをつかう", "機能を使う"),
         ("きたいち", "期待値"),
         ("ちょうだいなかんすう", "長大な関数"),
     ] {
