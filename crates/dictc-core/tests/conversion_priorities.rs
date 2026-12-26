@@ -79,9 +79,27 @@ fn every_row_keeps_the_prediction_status_its_own_cost_earns() {
                 | ("にしよう", "にしよう", 372, 12)
                 | ("えきにつき", "駅に着き", 1949, 727)
                 | ("をかえられ", "を変えられ", 379, 485)
+                // #537. Keep context-dependent phrases and counter fragments
+                // out of completion. 個, 泣きたい and 立ち入り禁止 also retain
+                // the non-predictive status of the exact upstream edge.
+                | ("きかいがこしょう", "機械が故障", 1883, 1841)
+                | ("もんだいのかいとう", "問題の解答", 1850, 1841)
+                | ("ねんうまれ", "年生まれ", 2011, 701)
+                | ("こ", "個", 2011, 2011)
+                | ("だいのくるま", "台の車", 2011, 1851)
+                | ("つぼし", "つ星", 2012, 1949)
+                | ("くじから", "九時から", 2046, 368)
+                | ("じゅうじから", "十時から", 2046, 368)
+                | ("じにおきます", "時に起きます", 2015, 701)
+                | ("のあとで", "の後で", 433, 370)
+                | ("なきたい", "泣きたい", 727, 727)
+                | ("からいきます", "から行きます", 368, 735)
+                | ("おいていって", "置いていって", 726, 348)
+                | ("たちいりきんし", "立ち入り禁止", 1841, 1841)
+                | ("こどもに", "子どもに", 1851, 372)
+                | ("ふくろは", "袋は", 1851, 283)
         ) {
-            // #505: counter suffixes, particles and inflection fragments
-            // must not become standalone predictions.
+            // These conversion-only identities must never become predictions.
             assert_eq!(entry.flags, EntryFlags::NONE);
             assert_eq!(entry.prediction_cost, i32::MAX);
         } else if (

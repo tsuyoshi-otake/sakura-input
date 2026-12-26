@@ -143,7 +143,7 @@ fn checked_in_curated_sources_have_the_reviewed_release_shape() {
     let general_targets = data_entries("curated-general-target-entries.tsv");
     assert_eq!(phrases.len(), 481);
     assert_eq!(general.len(), 480);
-    assert_eq!(homophones.len(), 1_165);
+    assert_eq!(homophones.len(), 1_168);
     assert_eq!(general_meanings.len(), 16);
     assert_eq!(phrase_targets.len(), 14);
     assert_eq!(general_targets.len(), 3);
@@ -233,6 +233,9 @@ fn checked_in_curated_sources_have_the_reviewed_release_shape() {
     }
 
     for required in [
+        ("うかがえます", "伺えます", 701, 701),
+        ("つもります", "積もります", 842, 842),
+        ("なきたい", "泣きたい", 727, 727),
         ("ついしょう", "追従", 1841, 1841),
         ("ついじゅう", "追従", 1841, 1841),
         ("ついずい", "追随", 1841, 1841),

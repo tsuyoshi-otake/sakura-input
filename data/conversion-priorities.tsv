@@ -407,3 +407,92 @@ reading	surface	left_id	right_id	word_cost	prediction_cost	flags	annotation
 にしよう	にしよう	372	12	2150	-		
 えきにつき	駅に着き	1949	727	5550	-		
 をかえられ	を変えられ	379	485	1950	-		
+# Issue #537. Nouns that select a particular verbal noun. Preserve the outer
+# connection classes so する, した, して and other endings stay independent.
+# These context-only edges do not predict a phrase from its first word.
+ざんだかをしょうかい	残高を照会	1851	1841	9291	-		
+そんがいをほしょう	損害を補償	1841	1841	9474	-		
+せきにんをついきゅう	責任を追及	1851	1841	7537	-		
+しんりをついきゅう	真理を追究	1851	1841	10005	-		
+でんしゃでいどう	電車で移動	1851	1841	8767	-		
+ぶひんをせいさく	部品を製作	1851	1841	9107	-		
+きかいがこしょう	機械が故障	1883	1841	5332	-		
+じしょをかいてい	辞書を改訂	1851	1841	10371	-		
+ふりょうひんをかいしゅう	不良品を回収	2605	1841	6346	-		
+ひーろーにへんしん	ヒーローに変身	1851	1841	10468	-		
+かちをそうぞう	価値を創造	1851	1841	7200	-		
+けっそんをほかん	欠損を補完	1841	1841	10495	-		
+# Noun phrases disambiguate the head without changing its standalone rank.
+もんだいのかいとう	問題の解答	1850	1841	4977	-		
+ふねのうんこう	船の運航	1851	1841	10679	-		
+げきだんのこうえん	劇団の公演	1851	1841	9849	-		
+あついほん	厚い本	2425	1880	6656	-		
+りゅうどがあらい	粒度が粗い	1851	2425	12601	-		
+せんじつのけん	先日の件	1909	1860	7594	-		
+ふえのれんしゅう	笛の練習	1851	1841	7539	-		
+# Common technical and business compounds, including IT-biased contexts.
+さーびすかん	サービス間	1841	1949	3183	4383	it,predict	
+うんようふか	運用負荷	1841	1851	6269	-		
+しようりつ	使用率	1844	1949	3579	4779	predict	
+せっていがめん	設定画面	1841	1851	5482	6682	predict	
+はいしする	廃止する	1841	633	3564	4764	predict	
+ごしんせつ	ご親切	2602	1841	4541	5741	predict	
+ゆうごはん	夕ご飯	2168	1841	2816	4016	predict	
+だいいっぱん	第一版	2639	2011	3847	5047	predict	
+# Counter suffixes keep the preceding quantity separate. Restrict prices
+# to the counter class, leaving ordinary nouns with these readings alone.
+ねんうまれ	年生まれ	2011	701	5658	-		
+こ	個	2011	2011	2030	-		
+だいのくるま	台の車	2011	1851	6000	-		
+もじいない	文字以内	1851	2162	8824	-		
+つぼし	つ星	2012	1949	2556	-		
+ごひゃくえん	五百円	2046	2011	8760	-		
+どとない	度とない	2011	2426	7478	-		
+ごふんほど	五分ほど	2046	313	8637	-		
+ごごさんじ	午後三時	1909	2015	9338	-		
+くじから	九時から	2046	368	4702	-		
+じゅうじから	十時から	2046	368	4984	-		
+えんだまをひろう	円玉を拾う	2011	813	11304	-		
+じにおきます	時に起きます	2015	701	5289	-		
+えんでかえます	円で買えます	2011	701	7515	-		
+えんでかえる	円で買える	2011	680	7639	-		
+ふんでつきます	分で着きます	2011	727	9304	-		
+ふんまえにつく	分前に着く	2011	723	9215	-		
+# Weekday + 以降 competes with 移行. Use each weekday's own cost plus
+# the same suffix price so all seven days retain their relative order.
+げつようびいこう	月曜日以降	1909	1909	6966	-		
+かようびいこう	火曜日以降	1909	1909	7211	-		
+すいようびいこう	水曜日以降	1909	1909	7142	-		
+もくようびいこう	木曜日以降	1909	1909	7286	-		
+きんようびいこう	金曜日以降	1909	1909	6989	-		
+どようびいこう	土曜日以降	1909	1909	6806	-		
+にちようびいこう	日曜日以降	1909	1909	6757	-		
+# Business spellings. Keep the existing prediction offset for single
+# words. Only the complete polite request selects the kana auxiliary.
+みつもり	見積もり	1841	1841	3392	4592	predict	
+おまちください	お待ちください	1841	1716	5669	6869	predict	
+おつたえください	お伝えください	1841	1716	6103	-		
+さきほど	先ほど	1909	1909	3908	5108	predict	
+まもなく	間もなく	16	16	3364	4564	predict	
+めーるをおくらせ	メールを送らせ	1841	484	10135	-		
+ようじができ	用事ができ	1841	704	7602	-		
+げすとのこうえん	ゲストの講演	1851	1841	8560	-		
+# Idioms and inflected forms. Keep the standalone rank of 行く.
+うまくいく	うまくいく	2454	731	4350	5550	predict	
+わけにはいかない	わけにはいかない	2093	204	6818	-		
+のあとで	の後で	433	370	5725	-		
+ほしかった	欲しかった	2471	142	1736	2936	predict	
+なきたい	泣きたい	727	727	1784	-		
+からいきます	から行きます	368	735	4072	-		
+ごえんがあり	ご縁があり	2602	783	6768	-		
+まっすぐいって	まっすぐ行って	16	348	6404	-		
+おいていって	置いていって	726	348	4755	-		
+うかがえます	伺えます	701	701	3981	5181	predict	
+つもります	積もります	842	842	4123	5323	predict	
+そういうこと	そういうこと	2659	2066	2559	3759	predict	
+たちいりきんし	立ち入り禁止	1841	1841	5850	-		
+こどもに	子どもに	1851	372	3087	-		
+ふくろは	袋は	1851	283	5713	-		
+# Prefer the reviewed technical spelling while leaving its detailed
+# dictionary record untouched. Keep the kana variant on the same page.
+しきいち	しきい値	1851	1851	5847	7047	predict	

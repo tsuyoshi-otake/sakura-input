@@ -30,6 +30,7 @@ pub(crate) struct ScaledQuantity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum YearSuffix {
     Lexical,
+    Compound(&'static str, &'static str),
     Manufacture,
     CourseLength,
 }
@@ -103,6 +104,17 @@ impl NumericSpan {
         // ごと is one suffix, not 後 followed by the particle と.
         if rest.starts_with("ごと") {
             return None;
+        }
+        for (suffix, kana, surface) in [
+            ("かん", "ねんかん", "年間"),
+            ("うまれ", "ねんうまれ", "年生まれ"),
+        ] {
+            if rest
+                .strip_prefix(suffix)
+                .is_some_and(|tail| has_temporal_counter_boundary(tail) || tail == "だ")
+            {
+                return Some(YearSuffix::Compound(kana, surface));
+            }
         }
         ["ご", "はん", "いない"]
             .iter()
@@ -775,6 +787,18 @@ mod tests {
                 "{reading}"
             );
         }
+        for (reading, kana, surface) in [
+            ("1ねんかんの", "ねんかん", "年間"),
+            ("３０ねんかん", "ねんかん", "年間"),
+            ("1999ねんうまれ", "ねんうまれ", "年生まれ"),
+            ("２００３ねんうまれの", "ねんうまれ", "年生まれ"),
+        ] {
+            assert_eq!(
+                span(reading).year_suffix(reading),
+                Some(YearSuffix::Compound(kana, surface)),
+                "{reading}"
+            );
+        }
         for reading in [
             "3ねんせいさん",
             "3ねんごと",
@@ -782,6 +806,11 @@ mod tests {
             "3ねんせいど",
             "3ねんせいはん",
             "2024ねんせいぞう",
+            "3ねんかんり",
+            "3ねんかんせい",
+            "3ねんかんけい",
+            "2024ねんうまれつき",
+            "にねんかん",
             "にねんご",
         ] {
             assert_eq!(span(reading).year_suffix(reading), None, "{reading}");

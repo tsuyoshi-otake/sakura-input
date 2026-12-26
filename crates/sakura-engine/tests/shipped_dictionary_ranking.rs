@@ -583,8 +583,7 @@ fn open_dispatcher_with_input_method(input_method: InputMethod) -> Dispatcher {
 #[test]
 #[ignore = "needs the built system dictionary in artifacts/release"]
 fn history_audit_ordinary_phrases_keep_the_selected_surface_through_commit() {
-    let mut failures = Vec::new();
-    for (reading, expected) in [
+    assert_initial_conversion_and_commit(&[
         ("みたいなかんじ", "みたいな感じ"),
         ("ねだんいちらんもちょうだい", "値段一覧も頂戴"),
         ("めんてなー", "メンテナー"),
@@ -603,8 +602,57 @@ fn history_audit_ordinary_phrases_keep_the_selected_surface_through_commit() {
         ("きのうをつかう", "機能を使う"),
         ("きたいち", "期待値"),
         ("ちょうだいなかんすう", "長大な関数"),
-    ] {
-        let mut dispatcher = open_dispatcher_with_input_method(InputMethod::Kana);
+    ]);
+}
+
+#[test]
+#[ignore = "needs the built system dictionary in artifacts/release"]
+fn issue_537_collocations_preserve_both_technical_and_ordinary_readings() {
+    assert_initial_conversion_and_commit(&[
+        ("せいどをあげる", "精度を上げる"),
+        ("せいどをかえる", "制度を変える"),
+        ("かぜをひいた", "風邪をひいた"),
+        ("かぜをかんじる", "風を感じる"),
+        ("ざんだかをしょうかいする", "残高を照会する"),
+        ("そんがいをほしょうする", "損害を補償する"),
+        ("せきにんをついきゅうする", "責任を追及する"),
+        ("でんしゃでいどうする", "電車で移動する"),
+        ("もんだいのかいとう", "問題の解答"),
+        ("うんようふか", "運用負荷"),
+        ("さーびすかん", "サービス間"),
+        ("しようりつ", "使用率"),
+        ("みつもり", "見積もり"),
+        ("あたらしいきのう", "新しい機能"),
+        ("きのうのかいぎ", "昨日の会議"),
+        ("きのうのせってい", "機能の設定"),
+        ("おたくにうかがう", "お宅に伺う"),
+        ("おたくになる", "オタクになる"),
+        ("あさいちでやさいをかう", "朝市で野菜を買う"),
+        ("もくようびいこう", "木曜日以降"),
+        ("しすてむのいこう", "システムの移行"),
+        ("みつもりしょ", "見積書"),
+        ("しきいちのせってい", "閾値の設定"),
+        ("じかんをおくらせる", "時間を遅らせる"),
+        ("はやくいきます", "早く行きます"),
+        ("やすくかえた", "安く買えた"),
+        ("やすくかえたい", "やすく変えたい"),
+        ("やすくかいたい", "安く買いたい"),
+    ]);
+}
+
+fn assert_initial_conversion_and_commit(cases: &[(&str, &str)]) {
+    let conversion = open_conversion();
+    let mut failures = Vec::new();
+    for &(reading, expected) in cases {
+        let mut dispatcher = Dispatcher::new_with_configuration(
+            Arc::clone(&conversion),
+            Arc::new(LearningService::memory()),
+            Preferences {
+                input_method: InputMethod::Kana,
+                ..Preferences::default()
+            },
+        )
+        .expect("configured dispatcher");
         let session = create_normal_session(&mut dispatcher, "quality-regression.exe");
         for ch in reading.chars() {
             send_key(&mut dispatcher, session, char_key(ch));
@@ -2214,6 +2262,11 @@ fn issue_505_quantity_and_phrase_selection_survives_commit() {
         ("１２ねんはん", "12年半"),
         ("7ねんはん", "7年半"),
         ("7ねんいない", "7年以内"),
+        ("1ねんかんのけいやく", "1年間の契約"),
+        ("３ねんかんのほしょう", "3年間の保証"),
+        ("12ねんかん", "12年間"),
+        ("1999ねんうまれ", "1999年生まれ"),
+        ("２００３ねんうまれ", "2003年生まれ"),
         ("7ねんせい", "7年生"),
         ("7ねんせいさん", "7年生産"),
         ("12ねんせいさん", "12年生産"),

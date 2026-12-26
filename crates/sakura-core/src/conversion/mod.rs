@@ -1191,8 +1191,16 @@ impl Converter {
         // units. Generate only the number so the full-width and kanji
         // spellings can still take the same counter as an ASCII digit.
         let year = span.year_suffix(&reading[start..]);
-        let split_year = year == Some(YearSuffix::Lexical)
-            && dictionary_exact_surface_entry(dictionary, "ねん", "年", None)?.is_some();
+        let split_year = match year {
+            Some(YearSuffix::Lexical) => {
+                dictionary_exact_surface_entry(dictionary, "ねん", "年", None)?.is_some()
+            }
+            // Keep the generated year intact in dictionaries without the compound.
+            Some(YearSuffix::Compound(kana, surface)) => {
+                dictionary_exact_surface_entry(dictionary, kana, surface, None)?.is_some()
+            }
+            _ => false,
+        };
         if split_year {
             span.bytes -= NumericCounter::Year.reading().len();
             span.counter = None;
