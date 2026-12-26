@@ -112,6 +112,14 @@ reading	surface	left_id	right_id	word_cost	prediction_cost	flags	annotation
 いどうとどけ	異動届	1851	1851	3600	4800	predict	
 かいぎょう	改行	1841	1841	2500	3700	predict	
 がいちゅう	外注	1841	1841	4780	5980	predict	
+# Issue #537: price the whole expression 60 below its homophone split.
+# 新しい機能 retains the adjective and noun classes (6313 - 3217 - 60).
+# 昨日の会議 and 昨日の試合 start in the date class (BOS cost 2175).
+# The default IT boost makes the competing 機能 splits cost 7871 and 7681.
+# Leave bare きのう and technical phrases such as 機能の設定 untouched.
+あたらしいきのう	新しい機能	2467	1841	3036	4236	predict	
+きのうのかいぎ	昨日の会議	1909	1841	5636	6836	predict	
+きのうのしあい	昨日の試合	1909	1841	5446	6646	predict	
 きのう	昨日	1841	1841	1100	2300	predict	
 きのう	昨日	1909	1909	1100	2300	predict	
 きのうかいぜん	機能改善	1841	1841	3600	4800	it,predict	
@@ -399,3 +407,194 @@ reading	surface	left_id	right_id	word_cost	prediction_cost	flags	annotation
 にしよう	にしよう	372	12	2150	-		
 えきにつき	駅に着き	1949	727	5550	-		
 をかえられ	を変えられ	379	485	1950	-		
+# Issue #537. Nouns that select a particular verbal noun. Preserve the outer
+# connection classes so する, した, して and other endings stay independent.
+# These context-only edges do not predict a phrase from its first word.
+ざんだかをしょうかい	残高を照会	1851	1841	9291	-		
+そんがいをほしょう	損害を補償	1841	1841	9474	-		
+せきにんをついきゅう	責任を追及	1851	1841	7537	-		
+しんりをついきゅう	真理を追究	1851	1841	10005	-		
+でんしゃでいどう	電車で移動	1851	1841	8767	-		
+ぶひんをせいさく	部品を製作	1851	1841	9107	-		
+きかいがこしょう	機械が故障	1883	1841	5332	-		
+じしょをかいてい	辞書を改訂	1851	1841	10371	-		
+ふりょうひんをかいしゅう	不良品を回収	2605	1841	6346	-		
+ひーろーにへんしん	ヒーローに変身	1851	1841	10468	-		
+かちをそうぞう	価値を創造	1851	1841	7200	-		
+けっそんをほかん	欠損を補完	1841	1841	10495	-		
+# Noun phrases disambiguate the head without changing its standalone rank.
+もんだいのかいとう	問題の解答	1850	1841	4977	-		
+ふねのうんこう	船の運航	1851	1841	10679	-		
+げきだんのこうえん	劇団の公演	1851	1841	9849	-		
+あついほん	厚い本	2425	1880	6656	-		
+りゅうどがあらい	粒度が粗い	1851	2425	12601	-		
+せんじつのけん	先日の件	1909	1860	7594	-		
+ふえのれんしゅう	笛の練習	1851	1841	7539	-		
+# Common technical and business compounds, including IT-biased contexts.
+さーびすかん	サービス間	1841	1949	3183	4383	it,predict	
+うんようふか	運用負荷	1841	1851	6269	-		
+しようりつ	使用率	1844	1949	3579	4779	predict	
+せっていがめん	設定画面	1841	1851	5482	6682	predict	
+はいしする	廃止する	1841	633	3564	4764	predict	
+ごしんせつ	ご親切	2602	1841	4541	5741	predict	
+ゆうごはん	夕ご飯	2168	1841	2816	4016	predict	
+だいいっぱん	第一版	2639	2011	3847	5047	predict	
+# Counter suffixes keep the preceding quantity separate. Restrict prices
+# to the counter class, leaving ordinary nouns with these readings alone.
+ねんうまれ	年生まれ	2011	701	5658	-		
+こ	個	2011	2011	2030	-		
+だいのくるま	台の車	2011	1851	6000	-		
+もじいない	文字以内	1851	2162	8824	-		
+つぼし	つ星	2012	1949	2556	-		
+ごひゃくえん	五百円	2046	2011	8760	-		
+どとない	度とない	2011	2426	7478	-		
+ごふんほど	五分ほど	2046	313	8637	-		
+ごごさんじ	午後三時	1909	2015	9338	-		
+くじから	九時から	2046	368	4702	-		
+じゅうじから	十時から	2046	368	4984	-		
+えんだまをひろう	円玉を拾う	2011	813	11304	-		
+じにおきます	時に起きます	2015	701	5289	-		
+えんでかえます	円で買えます	2011	701	7515	-		
+えんでかえる	円で買える	2011	680	7639	-		
+ふんでつきます	分で着きます	2011	727	9304	-		
+ふんまえにつく	分前に着く	2011	723	9215	-		
+# Weekday + 以降 competes with 移行. Use each weekday's own cost plus
+# the same suffix price so all seven days retain their relative order.
+げつようびいこう	月曜日以降	1909	1909	6966	-		
+かようびいこう	火曜日以降	1909	1909	7211	-		
+すいようびいこう	水曜日以降	1909	1909	7142	-		
+もくようびいこう	木曜日以降	1909	1909	7286	-		
+きんようびいこう	金曜日以降	1909	1909	6989	-		
+どようびいこう	土曜日以降	1909	1909	6806	-		
+にちようびいこう	日曜日以降	1909	1909	6757	-		
+# Business spellings. Keep the existing prediction offset for single
+# words. Only the complete polite request selects the kana auxiliary.
+みつもり	見積もり	1841	1841	3392	4592	predict	
+おまちください	お待ちください	1841	1716	5669	6869	predict	
+おつたえください	お伝えください	1841	1716	6103	-		
+さきほど	先ほど	1909	1909	3908	5108	predict	
+まもなく	間もなく	16	16	3364	4564	predict	
+めーるをおくらせ	メールを送らせ	1841	484	10135	-		
+ようじができ	用事ができ	1841	704	7602	-		
+げすとのこうえん	ゲストの講演	1851	1841	8560	-		
+# Idioms and inflected forms. Keep the standalone rank of 行く.
+うまくいく	うまくいく	2454	731	4350	5550	predict	
+わけにはいかない	わけにはいかない	2093	204	6818	-		
+のあとで	の後で	433	370	5725	-		
+ほしかった	欲しかった	2471	142	1736	2936	predict	
+なきたい	泣きたい	727	727	1784	-		
+からいきます	から行きます	368	735	4072	-		
+ごえんがあり	ご縁があり	2602	783	6768	-		
+まっすぐいって	まっすぐ行って	16	348	6404	-		
+おいていって	置いていって	726	348	4755	-		
+うかがえます	伺えます	701	701	3981	5181	predict	
+つもります	積もります	842	842	4123	5323	predict	
+そういうこと	そういうこと	2659	2066	2559	3759	predict	
+たちいりきんし	立ち入り禁止	1841	1841	5850	-		
+こどもに	子どもに	1851	372	3087	-		
+ふくろは	袋は	1851	283	5713	-		
+# Prefer the reviewed technical spelling while leaving its detailed
+# dictionary record untouched. Keep the kana variant on the same page.
+しきいち	しきい値	1851	1851	5847	7047	predict	
+# Issue #537. Reprice the named noun, adverb or pronoun only. Preserve
+# prediction for the existing standalone entries at its original offset.
+ばっちり	ばっちり	16	16	3102	4302	predict	
+あれ	あれ	1906	1906	1428	2628	predict	
+わりびき	割引	1841	1841	2972	4172	predict	
+まつり	祭り	1841	1841	4335	5535	predict	
+おそれ	恐れ	1851	1851	4326	5526	predict	
+すぎる	過ぎる	680	680	2970	4170	predict	
+ゆうべ	ゆうべ	1851	1851	5353	-		
+ほんとう	本当	1851	1851	3220	4420	predict	
+だめ	だめ	1931	1931	3512	4712	predict	
+# Prefer complete lexical units to splits across the next particle.
+いまじかん	今時間	1912	1916	5759	6959	predict	
+あってます	合ってます	825	1219	3423	4623	predict	
+おっしゃっ	おっしゃっ	841	841	3760	4960	predict,non-final	
+いまでかける	今出かける	1912	680	5962	7162	predict	
+もうついている	もう着いている	13	1084	5658	6858	predict	
+だいじょうぶです	大丈夫です	1931	172	2127	3327	predict	
+# Bound phrases must retain their outer connection classes.
+かいぎは	会議は	1841	283	5350	-		
+ことのないよう	ことのないよう	2066	2192	5273	-		
+のみせっていが	の未設定が	433	369	6035	-		
+きれいだし	きれいだし	1931	339	5542	-		
+とよくない	とよくない	350	2456	4384	-		
+ほんだ	本だ	1880	165	2033	3233	predict	
+はやくめがさめ	早く目が覚め	2454	701	9446	-		
+いえで	家で	1871	168	3180	4380	predict	
+のとりあつかい	の取り扱い	433	1841	3872	-		
+# Issue #537. Capture the part of a collocation that distinguishes the
+# reading, keeping both outer connection classes. A request or a work
+# task supports 朝一. Leave shopping at the morning market alone.
+あさいちでおねがい	朝一でお願い	1909	1841	9000	-		
+あさいちでかくにん	朝一で確認	1909	1841	7200	-		
+あさいちでれんらく	朝一で連絡	1909	1841	7700	-		
+あさいちでたいおう	朝一で対応	1909	1841	9200	-		
+あさいちでしりょう	朝一で資料	1909	1851	10280	-		
+あさいちにかいぎ	朝一に会議	1909	1841	9950	-		
+# Corporate greetings and company information, distinct from 記者の取材.
+きしゃのますます	貴社のますます	1851	16	11400	-		
+きしゃのごはってん	貴社のご発展	1851	1841	11550	-		
+きしゃのじぎょうないよう	貴社の事業内容	1851	1851	11390	-		
+きしゃのせいひん	貴社の製品	1851	1851	8850	-		
+きしゃのさいようじょうほう	貴社の採用情報	1851	1851	11330	-		
+きしゃのけいえいりねん	貴社の経営理念	1851	1851	11510	-		
+# Design choices involving inheritance and delegation.
+けいしょうよりもいじょう	継承よりも委譲	1841	1841	10780	-		
+けいしょうよりいじょう	継承より委譲	1841	1841	10290	-		
+けいしょうといじょう	継承と委譲	1841	1841	8960	-		
+けいしょうのかわりにいじょう	継承の代わりに委譲	1841	1841	14550	-		
+しょりをいじょう	処理を委譲	1841	1841	7250	-		
+# A weather condition licenses going, independently of migration terms.
+はれならいこう	晴れなら行こう	701	35	11350	-		
+# Keep the subject particle: the event follows a time of day. The
+# regular time expressions 昨日の夜 and 今日の朝 compete with these spans.
+よるにじしんが	夜に地震が	1909	369	8020	-		
+あさにじしんが	朝に地震が	1909	369	6810	-		
+ひるにじしんが	昼に地震が	1909	369	8990	-		
+しんやにじしんが	深夜に地震が	1909	369	9040	-		
+ゆうがたにじしんが	夕方に地震が	1909	369	8970	-		
+あけがたにじしんが	明け方に地震が	1909	369	10280	-		
+けさじしんが	今朝地震が	1851	369	8780	-		
+# Issue #537. Keep the native counts distinct from typed digits.
+# The separate ordinal competes with the existing noun 3つ目.
+ふたつ	二つ	1909	1909	2427	3627	predict	
+みっつ	三つ	1909	1909	2500	3700	predict	
+みっつめ	三つ目	1851	1851	5130	6330	predict	
+# Spoken time approximations and month deadlines only.
+よじごろ	四時ごろ	2044	2000	6001	-		
+じゅうよじごろ	十四時ごろ	2044	2000	7390	-		
+にじゅうよじごろ	二十四時ごろ	2044	2000	9325	-		
+さんがつまで	三月まで	1909	314	2670	-		
+# A lexical deadline can expose the cheaper 契約 + 機関 split.
+けいやくきかん	契約期間	1841	1878	4859	6059	predict	
+# Daily frequency, distinct from a standalone visit count or floor.
+いちにちいっかい	一日一回	2046	2014	3000	4200	predict	
+# にかい can also be parsed across the boundary as に + 会派.
+いちにちにかい	一日二回	2046	2014	2352	3552	predict	
+いちにちさんかい	一日三回	2046	2014	3000	4200	predict	
+# Treat the software operation as a verbal noun, leaving the particle
+# available in phrases such as リバーとレイク.
+りばーと	リバート	1841	1841	6400	-		
+# Initial greeting and the person responsible, not bare もの.
+はじめまして	初めまして	2591	2591	2357	3557	predict	
+をはじめまして	を始めまして	379	348	6140	-		
+たんとうのものでございます	担当の者でございます	1841	240	9100	-		
+たんとうのものに	担当の者に	1841	372	6860	-		
+たんとうのものかられんらく	担当の者から連絡	1841	1841	9860	-		
+たんとうのものを	担当の者を	1841	379	6470	-		
+# A stop on the way home. Keep によって available for conditions.
+よってからかえる	寄ってから帰る	841	837	6960	-		
+よってからかえります	寄ってから帰ります	841	842	7550	-		
+よってからいく	寄ってから行く	841	731	6710	-		
+# Issue #537. Supply the loanword without removing the glossary's English
+# alias, its ASCII reading, or longer terms such as Dependency graph.
+でぃぺんでんしー	ディペンデンシー	1851	1851	5150	6350	predict	
+# Both null-pointer spellings are already conversion paths. Whole terms
+# make them available to completion while preserving #282's preference.
+ぬるぽいんた	ナルポインタ	1851	1851	5940	7140	it,predict	
+ぬるぽいんた	ヌルポインタ	1851	1851	6000	7200	it,predict	
+# Keep the existing mixed-script alternative selectable after the compound
+# displaces the split null + ポインタ path. Do not spend another prediction slot.
+ぬるぽいんた	nullポインタ	1851	1851	6500	-	it	

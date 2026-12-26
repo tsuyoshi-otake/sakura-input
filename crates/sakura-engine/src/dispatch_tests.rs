@@ -1800,6 +1800,135 @@ fn the_shipped_punctuation_style_stays_selected_when_it_equals_the_reading() {
     assert_eq!(out.commit_text(), Some("\u{3001}"));
 }
 
+#[test]
+fn conversion_style_reload_preserves_punctuation_until_commit() {
+    let conversion = conversion_fixture();
+    for preset in [Preset::MsIme, Preset::Atok] {
+        for moved in [false, true] {
+            for method in ["enter", "host", "click", "number", "type"] {
+                let mut d = Dispatcher::new_with_conversion(Arc::clone(&conversion)).unwrap();
+                let mut prefs = Preferences {
+                    keymap_preset: preset,
+                    ..Preferences::default()
+                };
+                d.apply_runtime_configuration(prefs, Arc::from([])).unwrap();
+                let mut out = OutputBuf::new();
+                let session = create_session(&mut d, &mut out, "punctuation.exe");
+                d.dispatch(
+                    &Request::SetInputScope {
+                        session,
+                        scope: InputScope::Normal,
+                    },
+                    &mut out,
+                );
+                let space = named_key(KeyCode::Space);
+                send_keys(&mut d, session, &[char_key(','), space], &mut out);
+                if moved {
+                    send_keys(&mut d, session, &[space], &mut out);
+                }
+                let index = out.selected_candidate().unwrap();
+                let shown = out.preedit_text().to_owned();
+                assert_eq!(shown, if moved { "､" } else { "、" });
+                assert_eq!(out.candidate(usize::from(index)).unwrap().0, shown);
+                if method == "number" {
+                    // Arm number selection and highlight a different row so a
+                    // fallback to committing the current row cannot pass.
+                    let other = if moved { KeyCode::Up } else { KeyCode::Down };
+                    send_keys(&mut d, session, &[named_key(other)], &mut out);
+                    assert_ne!(out.selected_candidate(), Some(index));
+                    assert_eq!(out.candidate(usize::from(index)).unwrap().0, shown);
+                }
+                prefs.normalizer.punctuation = PunctuationStyle::COMMA_PERIOD;
+                d.apply_runtime_configuration(prefs, Arc::from([])).unwrap();
+                match method {
+                    "host" => assert_eq!(
+                        d.dispatch(&Request::Commit { session }, &mut out),
+                        Reply::Output
+                    ),
+                    "click" => assert_eq!(
+                        d.dispatch(
+                            &Request::CommitCandidate {
+                                session,
+                                revision: 1,
+                                candidate_index: index,
+                            },
+                            &mut out,
+                        ),
+                        Reply::Output
+                    ),
+                    "number" => {
+                        let digit = if moved { '2' } else { '1' };
+                        send_keys(&mut d, session, &[char_key(digit)], &mut out);
+                        assert!(out.preedit_text().is_empty());
+                    }
+                    "type" => send_keys(&mut d, session, &[char_key(',')], &mut out),
+                    _ => send_keys(&mut d, session, &[named_key(KeyCode::Enter)], &mut out),
+                }
+                assert_eq!(
+                    out.commit_text(),
+                    Some(shown.as_str()),
+                    "{preset:?} {method} moved={moved}"
+                );
+                if method != "type" {
+                    send_keys(&mut d, session, &[char_key(',')], &mut out);
+                }
+                assert_eq!(out.preedit_text(), "，", "{preset:?} {method}");
+                send_keys(&mut d, session, &[space], &mut out);
+                assert_eq!(out.preedit_text(), "，");
+            }
+        }
+    }
+}
+
+#[test]
+fn conversion_style_reload_preserves_width_across_segment_navigation() {
+    let mut d = visible_projection_conversion_dispatcher();
+    let mut out = OutputBuf::new();
+    let id = create_session(&mut d, &mut out, "segment-style.exe");
+    type_word(&mut d, id, "daisanbandaisanban", &mut out);
+    send_keys(&mut d, id, &[named_key(KeyCode::Space)], &mut out);
+    assert_eq!(out.preedit_text(), "第3番第3番");
+    assert_eq!(out.segments().len(), 2);
+    let mut prefs = Preferences::default();
+    prefs.normalizer.width.number = Width::Full;
+    d.apply_runtime_configuration(prefs, Arc::from([])).unwrap();
+    for (key, focus) in [(KeyCode::Right, 1), (KeyCode::Left, 0)] {
+        send_keys(&mut d, id, &[named_key(key)], &mut out);
+        assert_eq!(out.segments()[focus].underline, UnderlineKind::Focused);
+        assert_eq!(out.candidate(0).unwrap().0, "第3番");
+        assert_eq!(out.preedit_text(), "第3番第3番");
+    }
+    send_keys(&mut d, id, &[named_key(KeyCode::Enter)], &mut out);
+    assert_eq!(out.commit_text(), Some("第3番第3番"));
+}
+
+#[test]
+fn conversion_style_reload_preserves_width_until_commit_or_cancel() {
+    for cancel in [false, true] {
+        let mut d = visible_projection_conversion_dispatcher();
+        let mut out = OutputBuf::new();
+        let id = create_session(&mut d, &mut out, "width-reload.exe");
+        type_word(&mut d, id, "daisanban", &mut out);
+        let space = named_key(KeyCode::Space);
+        send_keys(&mut d, id, &[space], &mut out);
+        assert_eq!(out.preedit_text(), "第3番");
+        let mut prefs = Preferences::default();
+        prefs.normalizer.width.number = Width::Full;
+        d.apply_runtime_configuration(prefs, Arc::from([])).unwrap();
+        if cancel {
+            send_keys(&mut d, id, &[named_key(KeyCode::Escape)], &mut out);
+            assert_eq!(out.commit_text(), None);
+            assert_eq!(out.preedit_text(), "だいさんばん");
+        } else {
+            send_keys(&mut d, id, &[named_key(KeyCode::Enter)], &mut out);
+            assert_eq!(out.commit_text(), Some("第3番"));
+            type_word(&mut d, id, "daisanban", &mut out);
+        }
+        send_keys(&mut d, id, &[space], &mut out);
+        assert_eq!(out.preedit_text(), "第３番");
+    }
+}
+
 /// Issue #448, owner decision 2026-11-14: a function-word cluster whose
 /// first row is the hiragana spelling keeps that row selected.  Edges in the
 /// dictionary's particle / auxiliary class band (< 500) mark the reading as

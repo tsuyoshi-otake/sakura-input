@@ -2463,7 +2463,7 @@ impl App {
             .map_err(display)?;
         configuration
             .save(&self.configuration_path)
-            .map_err(display)?;
+            .map_err(save::profile_save_error)?;
         self.configuration = configuration;
         self.populate_profile_list();
         self.set_status(&format!("アプリ別設定を保存しました: {process_name}"));
@@ -2478,7 +2478,7 @@ impl App {
             .map_err(display)?;
         configuration
             .save(&self.configuration_path)
-            .map_err(display)?;
+            .map_err(save::profile_save_error)?;
         self.configuration = configuration;
         self.populate_profile_list();
         set_text(self.general.profile_process, "");

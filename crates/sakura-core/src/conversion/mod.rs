@@ -49,8 +49,8 @@ pub use options::{candidate_budget, ConversionOptions};
 /// test can guard them without `sakura-core` reading `id.def` itself.
 pub use ranking::it_terms::{IT_SUFFIX_CLASS_RANGE, PLAIN_NOUN_STEM_RANGES, SOU_STEM_CLAIM_RANGES};
 pub(in crate::conversion) use ranking::{
-    closing_particle, connection_cost, final_particle_connection, is_kana_fragment_prefix_split,
-    numeric_form_cost, sort_by_cost, synthetic_run_cost, yields_to_closing_particle,
+    connection_cost, final_particle_connection, is_kana_fragment_prefix_split, numeric_form_cost,
+    sort_by_cost, synthetic_run_cost, ClosingParticle,
 };
 pub use repair_plan::{
     CorrectionMap, CorrectionMapError, CorrectionRun, CorrectionRunKind, RawRepairBudget,
@@ -202,7 +202,7 @@ pub struct Converter {
     input_len: usize,
     /// Class of the final particle that reads the last kana of that reading,
     /// when it ends in `ね` or `よ` (#488).
-    closing_particle: Option<u16>,
+    closing_particle: Option<ClosingParticle>,
     /// Present only while materializing the bounded tail+current pass.
     cross_commit_reading_boundary: Option<usize>,
     lattice_node_budget: usize,
@@ -1191,8 +1191,16 @@ impl Converter {
         // units. Generate only the number so the full-width and kanji
         // spellings can still take the same counter as an ASCII digit.
         let year = span.year_suffix(&reading[start..]);
-        let split_year = year == Some(YearSuffix::Lexical)
-            && dictionary_exact_surface_entry(dictionary, "ねん", "年", None)?.is_some();
+        let split_year = match year {
+            Some(YearSuffix::Lexical) => {
+                dictionary_exact_surface_entry(dictionary, "ねん", "年", None)?.is_some()
+            }
+            // Keep the generated year intact in dictionaries without the compound.
+            Some(YearSuffix::Compound(kana, surface)) => {
+                dictionary_exact_surface_entry(dictionary, kana, surface, None)?.is_some()
+            }
+            _ => false,
+        };
         if split_year {
             span.bytes -= NumericCounter::Year.reading().len();
             span.counter = None;

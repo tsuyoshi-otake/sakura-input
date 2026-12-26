@@ -85,6 +85,17 @@ try {
         'issue_505_quantity_and_phrase_selection_survives_commit'
         'issue_506_whole_path_survives_segment_operations'
         'issue_508_kana_first_selection_respects_authority'
+        'issue_537_collocations_preserve_both_technical_and_ordinary_readings'
+        'issue_537_spelling_and_particle_boundaries_survive_commit'
+        'issue_537_homophones_keep_their_meaning_through_commit'
+        'issue_537_spoken_counts_and_phrase_boundaries_survive_commit'
+        'issue_537_context_clues_and_competing_meanings_survive_commit'
+        'issue_537_other_interpretations_remain_on_the_first_page'
+        'issue_537_loanword_aliases_keep_direct_spellings_and_compounds'
+        'issue_537_technical_aliases_reach_prediction'
+        'issue_537_yesterday_needs_a_destination_or_visit_clue'
+        'issue_282_it_compounds_still_lead_after_the_yield'
+        'issue_337_ordinary_kana_writings_keep_leading'
     )
     Invoke-SpaceTestSuite 'space_accuracy' @('issue_507_space_and_commit_match_snapshot')
 }

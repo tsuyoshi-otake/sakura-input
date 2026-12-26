@@ -245,3 +245,29 @@ noun_reading	noun_surface	particle	verb_reading	verb_surface
 たおる	タオル	で	ふく	拭く
 ともだち	友達	と	あう	会う
 かぎ	鍵	を	あく	開く
+# Issue #537. Select the verb and its arguments together across inflected forms.
+せいど	精度	を	あげる	上げる
+かんかく	間隔	を	ひろげる	広げる
+かぜ	風邪	を	ひく	ひく
+かみ	髪	を	きる	切る
+ていじ	定時	で	かえる	帰る
+ようりょう	用量	を	まもる	守る
+たいせい	体勢	を	くずす	崩す
+ごき	誤記	を	なおす	直す
+にわかあめ	にわか雨	が	ふる	降る
+よてい	予定	を	いれる	入れる
+ゆき	雪	が	つもる	積もる
+じかん	時間	を	すぎる	過ぎる
+# For the potential of 買う, price the affirmative forms る, て, た, たら,
+# ます and ました only. A bare stem would also attract 変えたい to 買えたい.
+やすく	安く		かえる	買える
+こうえん	講演	を	きく	聞く
+おたく	お宅	に	うかがう	伺う
+# Issue #537. Select 元 with a return to a previous state. Exclude the
+# generated desire in 戻せたい. The desired action is expressed by 戻したい.
+もと	元	に	もどせる	戻せる
+もと	元	に	もどる	戻る
+めがね	眼鏡	を	つくる	作る
+ぎりぎり	ぎりぎり		まにあう	間に合う
+# Issue #537. The object distinguishes 歯 from 葉 and the suffix 派.
+は	歯	を	みがく	磨く

@@ -345,8 +345,11 @@ pub struct Session {
     host_policy: HostPolicy,
     /// The IME mode new keystrokes are interpreted under.
     pub(crate) mode: Mode,
-    /// Width and punctuation policy resolved once from the host profile.
+    /// Effective width and punctuation policy for this session's visible rows.
     pub(crate) normalizer: Normalizer,
+    /// A conversion's row numbers refer to its original normalized surfaces.
+    /// Install the latest changed policy only when that conversion ends.
+    deferred_normalizer: Option<Normalizer>,
     /// Space-key policy resolved once from the host profile.
     pub(crate) space_width: SpaceWidth,
     pub(crate) shift_space_behavior: ShiftSpaceBehavior,
@@ -542,6 +545,7 @@ impl Session {
             host_policy: HostPolicy::from_process_name(process_name),
             mode: Mode::Hiragana,
             normalizer: Normalizer::default(),
+            deferred_normalizer: None,
             space_width: SpaceWidth::SameAsInput,
             shift_space_behavior: ShiftSpaceBehavior::Opposite,
             input_method: InputMethod::Romaji,
@@ -826,10 +830,17 @@ impl Session {
         self.preedit.clear();
         self.raw_input.clear();
         self.shifted_ascii = false;
+        self.cursor = 0;
+        self.finish_conversion();
+    }
+
+    fn finish_conversion(&mut self) {
         self.clear_conversion_input();
         self.clear_raw_repair_state();
-        self.cursor = 0;
         self.converting = false;
+        if let Some(normalizer) = self.deferred_normalizer.take() {
+            self.normalizer = normalizer;
+        }
         self.conversion_presentation = CandidatePresentation::Compact;
         self.conversion_focused = false;
         self.invalidate_prediction();
@@ -897,15 +908,8 @@ impl Session {
                 self.romaji = pending;
             }
         }
-        self.converting = false;
-        self.conversion_presentation = CandidatePresentation::Compact;
-        self.conversion_focused = false;
-        self.invalidate_prediction();
-        self.selected_candidate = 0;
-        self.clear_segments();
+        self.finish_conversion();
         self.cursor = self.composition_end_cursor();
-        self.clear_conversion_input();
-        self.clear_raw_repair_state();
         if keep_literal {
             self.raw_provenance = RawProvenanceState::LiteralOnly;
         }
@@ -2279,7 +2283,7 @@ impl SessionTable {
             // make the second key of every real composition look edited.
             let raw_policy_changed = table_changed
                 || slot.1.input_method != resolved.input_method
-                || slot.1.normalizer != resolved.normalizer
+                || (!slot.1.converting && slot.1.normalizer != resolved.normalizer)
                 || slot.1.space_width != resolved.space_width
                 || slot.1.shift_space_behavior != resolved.shift_space_behavior
                 || slot.1.conversion_method != resolved.conversion_method
@@ -2290,7 +2294,13 @@ impl SessionTable {
             if raw_policy_changed {
                 slot.1.suppress_raw_provenance();
             }
-            slot.1.normalizer = resolved.normalizer;
+            if slot.1.converting {
+                // A later reload can also revert a previously deferred change.
+                slot.1.deferred_normalizer =
+                    (slot.1.normalizer != resolved.normalizer).then_some(resolved.normalizer);
+            } else {
+                slot.1.normalizer = resolved.normalizer;
+            }
             slot.1.space_width = resolved.space_width;
             slot.1.shift_space_behavior = resolved.shift_space_behavior;
             slot.1.input_method = resolved.input_method;
