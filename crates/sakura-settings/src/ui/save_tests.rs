@@ -55,6 +55,13 @@ impl Fixture {
     fn saved(&self) -> ConfigurationDocument {
         ConfigurationDocument::load(&self.app.configuration_path).unwrap()
     }
+
+    fn change_prediction_externally(&self) -> ConfigurationDocument {
+        let mut external = self.saved();
+        external.preferences.prediction_enabled = !external.preferences.prediction_enabled;
+        external.save(&self.app.configuration_path).unwrap();
+        external
+    }
 }
 
 impl Drop for Fixture {
@@ -145,6 +152,39 @@ fn failed_profile_delete_preserves_the_saved_snapshot() {
     assert_eq!(fixture.app.configuration, original);
 }
 
+fn assert_reopen_guidance(error: &str) {
+    assert!(error.contains("未保存の変更を控え"), "{error}");
+    assert!(error.contains("設定画面を開き直"), "{error}");
+    assert!(error.contains("変更を加え直"), "{error}");
+    assert!(!error.contains("もう一度［適用］"), "{error}");
+    assert!(!error.contains("changed since it was opened"), "{error}");
+}
+
+#[test]
+fn stale_profile_save_and_delete_preserve_edits_and_guide_reopening() {
+    let mut fixture = Fixture::new();
+    fixture.app.save_profile().unwrap();
+    let original = fixture.app.configuration.clone();
+    let external = fixture.change_prediction_externally();
+    let prediction = fixture.app.general.profile_prediction;
+    let draft = !is_checked(prediction);
+    set_checked(prediction, draft);
+
+    assert_reopen_guidance(&fixture.app.save_profile().unwrap_err());
+    assert_eq!(fixture.app.configuration, original);
+    assert_eq!(fixture.saved(), external);
+    assert_eq!(is_checked(prediction), draft);
+
+    assert_reopen_guidance(&fixture.app.delete_profile().unwrap_err());
+    assert_eq!(fixture.app.configuration, original);
+    assert_eq!(fixture.saved(), external);
+    assert_eq!(is_checked(prediction), draft);
+    assert_eq!(
+        window_text(fixture.app.general.profile_process),
+        "settings-regression.exe"
+    );
+}
+
 #[test]
 fn reset_then_profile_delete_does_not_publish_the_reset() {
     let mut fixture = Fixture::new();
@@ -199,9 +239,12 @@ impl Store {
 }
 
 impl save::SettingsStore for Store {
-    fn configuration(&mut self, document: &mut ConfigurationDocument) -> Result<(), String> {
-        self.attempt(save::SaveStage::Configuration)?;
-        document.save(&self.path).map_err(display)
+    fn configuration(&mut self, document: &mut ConfigurationDocument) -> std::io::Result<()> {
+        // An ordinary WouldBlock must retain the retry guidance even though
+        // a stale document reports the same I/O kind.
+        self.attempt(save::SaveStage::Configuration)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))?;
+        document.save(&self.path)
     }
     fn ai_text_key(&mut self, _: AiTextKey) -> Result<(), String> {
         self.attempt(save::SaveStage::AiTextKey)
@@ -218,6 +261,33 @@ impl save::SettingsStore for Store {
         self.credential_destination = Some(preferences.clone());
         Ok(())
     }
+}
+
+#[test]
+fn stale_global_save_preserves_external_changes_and_guides_reopening() {
+    let mut fixture = Fixture::new();
+    let mut store = Store::new(&fixture, None);
+    let external = fixture.change_prediction_externally();
+
+    select_combo(fixture.app.general.keymap, 1);
+    let first = fixture.app.save_global_settings_to(&mut store).unwrap_err();
+    let retry = fixture.app.save_global_settings_to(&mut store).unwrap_err();
+    assert_eq!(fixture.saved(), external);
+    assert_eq!(store.calls, [save::SaveStage::Configuration; 2]);
+
+    fixture.app.configuration = fixture.saved();
+    fixture.app.populate_general();
+    select_combo(fixture.app.general.keymap, 1);
+    fixture.app.save_global_settings_to(&mut store).unwrap();
+    let saved = fixture.saved().preferences;
+    assert_eq!(
+        saved.prediction_enabled,
+        external.preferences.prediction_enabled
+    );
+    assert_eq!(saved.keymap_preset, Preset::Atok);
+
+    assert_reopen_guidance(&first);
+    assert_reopen_guidance(&retry);
 }
 
 #[test]

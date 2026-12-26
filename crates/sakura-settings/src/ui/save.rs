@@ -1,7 +1,8 @@
-//! One Apply operation across independent stores. Earlier successful writes
-//! remain committed on failure; the UI must report that partial outcome.
+//! Save errors for the shared configuration document and Apply across stores.
+//! Earlier successful writes remain committed on failure.
 use super::{user_preferences, AiTextKey, AiTextPreferences, ConfigurationDocument};
 use std::fmt;
+use std::io;
 use std::path::Path;
 
 /// Owns the temporary edit copy, including on validation/persistence failure.
@@ -36,7 +37,7 @@ pub(super) struct PreparedSave {
 /// A failed call must stop the operation. It may have changed its own store;
 /// callers must not assume rollback or proceed to the next store on error.
 pub(super) trait SettingsStore {
-    fn configuration(&mut self, document: &mut ConfigurationDocument) -> Result<(), String>;
+    fn configuration(&mut self, document: &mut ConfigurationDocument) -> io::Result<()>;
     fn ai_text_key(&mut self, value: AiTextKey) -> Result<(), String>;
     fn ai_preferences(&mut self, value: &AiTextPreferences) -> Result<(), String>;
     fn api_key(&mut self, preferences: &AiTextPreferences, value: &str) -> Result<(), String>;
@@ -47,10 +48,8 @@ pub(super) struct NativeSettingsStore<'a> {
 }
 
 impl SettingsStore for NativeSettingsStore<'_> {
-    fn configuration(&mut self, document: &mut ConfigurationDocument) -> Result<(), String> {
-        document
-            .save(self.configuration_path)
-            .map_err(|e| e.to_string())
+    fn configuration(&mut self, document: &mut ConfigurationDocument) -> io::Result<()> {
+        document.save(self.configuration_path)
     }
     fn ai_text_key(&mut self, value: AiTextKey) -> Result<(), String> {
         user_preferences::write_ai_text_key(value).map_err(|e| e.to_string())
@@ -83,23 +82,46 @@ impl SaveStage {
 }
 
 #[derive(Debug)]
-pub(super) struct SaveFailure {
-    stage: SaveStage,
-    writes_api_key: bool,
-    detail: String,
+pub(super) enum SaveFailure {
+    StaleConfiguration,
+    Store {
+        stage: SaveStage,
+        writes_api_key: bool,
+        detail: String,
+    },
+}
+
+/// Profiles publish only the configuration file, so partial Apply guidance
+/// does not apply. A stale document requires the same recovery in both paths.
+pub(super) fn profile_save_error(error: io::Error) -> String {
+    if ConfigurationDocument::is_stale_save(&error) {
+        SaveFailure::StaleConfiguration.to_string()
+    } else {
+        error.to_string()
+    }
 }
 
 impl fmt::Display for SaveFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use SaveStage::{AiPreferences, AiTextKey, ApiKey, Configuration};
-        let stages: &[SaveStage] = if self.writes_api_key {
+        let Self::Store {
+            stage: failed_stage,
+            writes_api_key,
+            detail,
+        } = self
+        else {
+            return f.write_str(
+                "設定画面を開いた後に別の操作で設定が更新されたため、今回の変更は保存されませんでした。\n\n未保存の変更を控え、設定画面を開き直してから、変更を加え直してください。",
+            );
+        };
+        let stages: &[SaveStage] = if *writes_api_key {
             &[Configuration, AiTextKey, ApiKey, AiPreferences]
         } else {
             &[Configuration, AiTextKey, AiPreferences]
         };
         let failed = stages
             .iter()
-            .position(|stage| *stage == self.stage)
+            .position(|stage| stage == failed_stage)
             .unwrap();
         let labels = |items: &[SaveStage]| {
             if items.is_empty() {
@@ -114,7 +136,7 @@ impl fmt::Display for SaveFailure {
         };
         write!(f,
             "設定の保存を完了できませんでした。\n\n保存済み: {}\n保存を確認できない項目: {}（一部のみ保存されている場合があります）\n未実行: {}\n\n保存済みの変更はキャンセルでは元に戻りません。原因を解消後、もう一度［適用］を押してください。\n\n詳細: {}",
-            labels(&stages[..failed]), self.stage.label(), labels(&stages[failed + 1..]), self.detail)
+            labels(&stages[..failed]), failed_stage.label(), labels(&stages[failed + 1..]), detail)
     }
 }
 
@@ -129,14 +151,20 @@ impl PreparedSave {
                 .ai_preferences
                 .provider
                 .uses_api_key(self.ai_preferences.auth);
-        let failure = |stage, detail| SaveFailure {
+        let failure = |stage, detail| SaveFailure::Store {
             stage,
             writes_api_key,
             detail,
         };
         store
             .configuration(&mut self.configuration)
-            .map_err(|e| failure(SaveStage::Configuration, e))?;
+            .map_err(|error| {
+                if ConfigurationDocument::is_stale_save(&error) {
+                    SaveFailure::StaleConfiguration
+                } else {
+                    failure(SaveStage::Configuration, error.to_string())
+                }
+            })?;
         // This file is already committed even if a later independent store fails.
         *saved = self.configuration;
         store

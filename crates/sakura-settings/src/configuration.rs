@@ -13,6 +13,17 @@ use sakura_core::{
 
 use crate::storage::atomic_write;
 
+#[derive(Debug)]
+struct ConfigurationChanged;
+
+impl std::fmt::Display for ConfigurationChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("configuration changed since it was opened; keep a copy of your edits, then reload the configuration before saving")
+    }
+}
+
+impl std::error::Error for ConfigurationChanged {}
+
 /// The settings values a frontend may edit.
 ///
 /// `source_version` is retained so opening a file from a newer Sakura release
@@ -55,7 +66,16 @@ impl ConfigurationDocument {
         })
     }
 
+    /// A stale document must be reopened. Other I/O errors, including lock
+    /// contention, can also report `WouldBlock` without invalidating the edits.
+    pub fn is_stale_save(error: &io::Error) -> bool {
+        error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<ConfigurationChanged>())
+    }
+
     /// Publishes a complete canonical document in one replacement operation.
+    /// Use [Self::is_stale_save] to identify a conflicting edit on disk.
     pub fn save(&mut self, path: &Path) -> io::Result<()> {
         if self.source_version > CONFIG_FORMAT_VERSION {
             return Err(io::Error::new(
@@ -86,7 +106,7 @@ impl ConfigurationDocument {
             }
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "configuration changed since it was opened; keep a copy of your edits, then reload the configuration before saving",
+                ConfigurationChanged,
             ));
         }
         atomic_write(path, source.as_bytes())?;
