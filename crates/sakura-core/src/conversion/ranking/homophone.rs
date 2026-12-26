@@ -302,17 +302,27 @@ fn reunion_context(before: &str, tail: &str) -> bool {
 }
 
 fn date_context(after: &str) -> bool {
-    if starts(
-        after.strip_prefix("は").unwrap_or(after),
-        &[
-            "えきにいっ",
-            "あいにいっ",
-            "みせにいっ",
-            "がっこうにいっ",
-            "へやにはいっ",
-            "くるといっ",
-        ],
-    ) {
+    // A destination followed by a movement verb identifies the day. A
+    // bare はいった alone cannot distinguish は + 行った from 入った.
+    let visit = after.strip_prefix("は").unwrap_or(after);
+    if starts(visit, &["あいにいっ", "むかえにいっ", "くるといっ"])
+        || [
+            "えき",
+            "みせ",
+            "がっこう",
+            "かいしゃ",
+            "きょうしつ",
+            "へや",
+            "としょかん",
+            "やくそくのばしょ",
+        ]
+        .iter()
+        .any(|place| {
+            visit
+                .strip_prefix(place)
+                .is_some_and(|action| starts(action, &["にいっ", "へいっ", "にはいっ"]))
+        })
+    {
         return true;
     }
     // A time expression can straddle two edges (昨日の + 夜に地震が).
@@ -412,6 +422,9 @@ mod tests {
             ("ひくいが", "しんこくする"),
             ("この", "きのうはとてもさむかった"),
             ("", "きのうのせってい"),
+            ("", "きのうはかいしゃでつかう"),
+            ("", "きのうはいったのにいなかった"),
+            ("", "きのうはえきにある"),
             ("", "いっかいだけ"),
             ("", "いっかいりばーとれいく"),
             ("", "1かいりばーとする"),

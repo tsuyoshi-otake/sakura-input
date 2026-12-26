@@ -224,8 +224,8 @@
     },
     "conversion_priorities": {
       "file": "conversion-priorities.tsv",
-      "bytes": 38334,
-      "sha256": "15cdc5fcda8b95010a2c20cf537972424ff894691c4458f4441c69218df05d11"
+      "bytes": 39069,
+      "sha256": "13d185bd37d35bfc8725d79462e382c1d3bdf03299ca2804eb4f41f3cbf3c25b"
     },
     "verb_collocation_edges": {
       "file": "verb-collocation-edges.tsv",
@@ -271,8 +271,8 @@
     },
     "dictionary": {
       "file": "system.dic",
-      "bytes": 46608564,
-      "sha256": "60b1cc27d18fb429477ca2412c877676d9d49879657b9106bea3214a230d3076"
+      "bytes": 46608804,
+      "sha256": "7f26790a3fe9bffefd2bdcdbc7d75958e9bddf1b1b9ad5331b43cf85c07848bf"
     },
     "wordnet_report": {
       "file": "wordnet.report.json",
@@ -342,8 +342,8 @@
       },
       {
         "file": "09_外来語・カタカナ語.tsv",
-        "bytes": 2478332,
-        "sha256": "7b6ce32139c9ebbcbdf4d9da17eb2f5299403db90857ee18d3d04cfd970af922"
+        "bytes": 2478411,
+        "sha256": "bc69fc30d2e67a45a8d3c9b09101296d581993dfce2dc466eed200c723310b03"
       },
       {
         "file": "10_略語・英数字.tsv",
@@ -352,8 +352,8 @@
       },
       {
         "file": "11_IT・技術用語.tsv",
-        "bytes": 2297077,
-        "sha256": "d6a44c0c62f4b601ee7330777779cfd411755171bbda8abfd195322c9cde808a"
+        "bytes": 2297274,
+        "sha256": "b42eed7e03b7afbdc68494dd1957748a84312d8146eae441ea75e73ab751c9e0"
       },
       {
         "file": "12_専門用語.tsv",

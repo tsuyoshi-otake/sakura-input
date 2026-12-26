@@ -991,6 +991,94 @@ fn issue_537_other_interpretations_remain_on_the_first_page() {
     }
 }
 
+#[test]
+#[ignore = "needs the built system dictionary in artifacts/release"]
+fn issue_537_loanword_aliases_keep_direct_spellings_and_compounds() {
+    assert_initial_conversion_and_commit(&[
+        ("でぃぺんでんしーをついかする", "ディペンデンシーを追加する"),
+        (
+            "でぃぺんでんしーのばーじょん",
+            "ディペンデンシーのバージョン",
+        ),
+        (
+            "ぱっけーじのでぃぺんでんしー",
+            "パッケージのディペンデンシー",
+        ),
+        ("でぃぺんでんしーぐらふをひらく", "Dependency graphを開く"),
+        ("いっしゅーでぃぺんでんしー", "Issue dependency"),
+        ("じょぶでぃぺんでんしー", "Job dependency"),
+        ("ぬるちぇっくをする", "ナルチェックをする"),
+        ("かべにいろをぬる", "壁に色を塗る"),
+    ]);
+    for (reading, top, alias) in [
+        ("でぃぺんでんしー", "ディペンデンシー", "dependency"),
+        (
+            "でぃぺんでんしーをこうしんする",
+            "ディペンデンシーを更新する",
+            "dependencyを更新する",
+        ),
+        ("ぬるぽいんた", "ナルポインタ", "ヌルポインタ"),
+        ("ぬるぽいんた", "ナルポインタ", "nullポインタ"),
+    ] {
+        let candidates = candidates_for(reading);
+        assert_eq!(candidates[0], top, "{reading}");
+        assert!(
+            candidates.iter().take(9).any(|c| c == alias),
+            "{reading} missing {alias}"
+        );
+    }
+    assert_eq!(top_text("dependency"), "dependency");
+    assert_eq!(top_text("dependencyをこうしんする"), "dependencyを更新する");
+}
+
+#[test]
+#[ignore = "needs the built system dictionary in artifacts/release"]
+fn issue_537_technical_aliases_reach_prediction() {
+    for (reading, expected) in [
+        ("でぃぺんでんしー", "ディペンデンシー"),
+        ("でぃぺんでんしー", "dependency"),
+        ("ぬるぽいんた", "ヌルポインタ"),
+        ("ぬるぽいんた", "ナルポインタ"),
+    ] {
+        assert!(
+            prediction_surfaces(reading, 0)
+                .iter()
+                .take(9)
+                .any(|c| c == expected),
+            "{reading} missing {expected} in the first nine predictions"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs the built system dictionary in artifacts/release"]
+fn issue_537_yesterday_needs_a_destination_or_visit_clue() {
+    assert_initial_conversion_and_commit(&[
+        (
+            "きのうはかいしゃにいったのにだれもいなかった",
+            "昨日は会社に行ったのに誰もいなかった",
+        ),
+        (
+            "きのうはむかえにいったのにいなかった",
+            "昨日は迎えに行ったのにいなかった",
+        ),
+        (
+            "きのうはやくそくのばしょにいったのにいなかった",
+            "昨日は約束の場所に行ったのにいなかった",
+        ),
+        (
+            "きのうきょうしつにはいったのにだれもいなかった",
+            "昨日教室に入ったのに誰もいなかった",
+        ),
+        (
+            "きのうはいったよやくをかくにんする",
+            "昨日入った予約を確認する",
+        ),
+        ("きのうはいったみせはやすかった", "昨日入った店は安かった"),
+        ("きのうはゆうこうです", "機能は有効です"),
+    ]);
+}
+
 fn assert_initial_conversion_and_commit(cases: &[(&str, &str)]) {
     let conversion = open_conversion();
     let mut failures = Vec::new();

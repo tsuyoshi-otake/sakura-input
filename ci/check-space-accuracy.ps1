@@ -91,6 +91,11 @@ try {
         'issue_537_spoken_counts_and_phrase_boundaries_survive_commit'
         'issue_537_context_clues_and_competing_meanings_survive_commit'
         'issue_537_other_interpretations_remain_on_the_first_page'
+        'issue_537_loanword_aliases_keep_direct_spellings_and_compounds'
+        'issue_537_technical_aliases_reach_prediction'
+        'issue_537_yesterday_needs_a_destination_or_visit_clue'
+        'issue_282_it_compounds_still_lead_after_the_yield'
+        'issue_337_ordinary_kana_writings_keep_leading'
     )
     Invoke-SpaceTestSuite 'space_accuracy' @('issue_507_space_and_commit_match_snapshot')
 }

@@ -588,3 +588,13 @@ reading	surface	left_id	right_id	word_cost	prediction_cost	flags	annotation
 よってからかえる	寄ってから帰る	841	837	6960	-		
 よってからかえります	寄ってから帰ります	841	842	7550	-		
 よってからいく	寄ってから行く	841	731	6710	-		
+# Issue #537. Supply the loanword without removing the glossary's English
+# alias, its ASCII reading, or longer terms such as Dependency graph.
+でぃぺんでんしー	ディペンデンシー	1851	1851	5150	6350	predict	
+# Both null-pointer spellings are already conversion paths. Whole terms
+# make them available to completion while preserving #282's preference.
+ぬるぽいんた	ナルポインタ	1851	1851	5940	7140	it,predict	
+ぬるぽいんた	ヌルポインタ	1851	1851	6000	7200	it,predict	
+# Keep the existing mixed-script alternative selectable after the compound
+# displaces the split null + ポインタ path. Do not spend another prediction slot.
+ぬるぽいんた	nullポインタ	1851	1851	6500	-	it	
