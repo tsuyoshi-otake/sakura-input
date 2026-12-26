@@ -34,8 +34,8 @@
       },
       {
         "source": "sakura-curated-entry-details",
-        "input_records": 13473,
-        "emitted_details": 13455,
+        "input_records": 13474,
+        "emitted_details": 13456,
         "replaced_imported": 18,
         "inputs": [
           {
@@ -50,8 +50,8 @@
           },
           {
             "file": "curated-homophone-details.tsv",
-            "bytes": 124399,
-            "sha256": "84af5d03c8bf4fc9df3c45134d9fd8dad90ab45feebcd096a790f84b35f31960"
+            "bytes": 124568,
+            "sha256": "c4789acacb967632c04860f4b790ba08b7452f434289958697a23e6cbf421e37"
           },
           {
             "file": "curated-symbol-details.tsv",
@@ -91,7 +91,7 @@
       },
       {
         "source": "sakura-native-inflection-inherited-details",
-        "emitted_details": 75606
+        "emitted_details": 75605
       }
     ]
   },
@@ -125,8 +125,8 @@
   },
   "curated_detail_import": {
     "schema_version": "sakura.curated-detail-import.v2",
-    "input_records": 13473,
-    "emitted_details": 13455,
+    "input_records": 13474,
+    "emitted_details": 13456,
     "replaced_imported": 18
   },
   "llm_detail_import": {
@@ -166,10 +166,10 @@
     "native": {
       "native_entries": 459787,
       "considered": 83179,
-      "emitted": 75606,
+      "emitted": 75605,
       "ambiguous": 18,
       "unmapped": 376608,
-      "final_changed": 31,
+      "final_changed": 32,
       "existing": 258,
       "missing_lemma": 0,
       "missing_lemma_detail": 7266
@@ -194,8 +194,8 @@
     },
     "curated_homophone_details": {
       "file": "curated-homophone-details.tsv",
-      "bytes": 124399,
-      "sha256": "84af5d03c8bf4fc9df3c45134d9fd8dad90ab45feebcd096a790f84b35f31960"
+      "bytes": 124568,
+      "sha256": "c4789acacb967632c04860f4b790ba08b7452f434289958697a23e6cbf421e37"
     },
     "curated_symbol_details": {
       "file": "curated-symbol-details.tsv",
@@ -224,13 +224,13 @@
     },
     "conversion_priorities": {
       "file": "conversion-priorities.tsv",
-      "bytes": 32563,
-      "sha256": "4d05217dbffc4defbd5e30162b708e8cdba8ddbad681d7596fb7272950bafe2f"
+      "bytes": 34127,
+      "sha256": "cf9a66dff6824f6a2571cbabd40e7295b4d4b3e43b5e5aad6f917a09d2e054ed"
     },
     "verb_collocation_edges": {
       "file": "verb-collocation-edges.tsv",
-      "bytes": 219866,
-      "sha256": "26ea83297284ffb90ccee78484b07ae792ad9cf7876575dadc9f5a486f3e3f77"
+      "bytes": 229355,
+      "sha256": "372f7f471c3435c85a1160e473d615e366fa4c83ad2b9bfbbd7a553da8ab9ada"
     },
     "non_initial_boundary_policy": {
       "file": "non-initial-boundary-policy.tsv",
@@ -271,8 +271,8 @@
     },
     "dictionary": {
       "file": "system.dic",
-      "bytes": 46598276,
-      "sha256": "1ecb17107a63f683ceb8794ee1cdfa867d5ec32cce4dd4bc00739c4c2205c472"
+      "bytes": 46602852,
+      "sha256": "6a0657e20600fbc6b017117f152966d965e12a4861ed62239fd15ce630005f20"
     },
     "wordnet_report": {
       "file": "wordnet.report.json",
@@ -282,7 +282,7 @@
     "curated_detail_report": {
       "file": "curated-details.report.json",
       "bytes": 139,
-      "sha256": "7b035833f48cb040ecdef51c45ee2bbfb3973c05e09f9e35a2325a3f0e943b42"
+      "sha256": "64cf51980eb87d4f6b26edfe69edfd84ce74531247be4bd9d1a2809ef2f50278"
     },
     "llm_detail_report": {
       "file": "llm-details.report.json",
@@ -292,28 +292,28 @@
     "inflection_detail_report": {
       "file": "inflection-details.report.json",
       "bytes": 442,
-      "sha256": "2e4dd35b0930031180d5d430f319e96c42492473b287d0e4d747c246b8708b2f"
+      "sha256": "a6ea8cf2324875dc6d4bfe39f7f641cd1176e13558312a8a614d94e55b72e894"
     },
     "detail_coverage": {
       "file": "detail-coverage.tsv",
-      "bytes": 1734186,
-      "sha256": "d4136a81fcc309f71b5d25daea0e2c13225f88b585090aabfb54e23ffb263d4a"
+      "bytes": 1734226,
+      "sha256": "cd526b5475253806197f655d3daba7504400247c1056796a39cee2d5de8ccc30"
     },
     "category_dictionaries": [
       {
         "file": "01_文法・機能語.tsv",
-        "bytes": 1881126,
-        "sha256": "ed6a03249545527260907c357ab0c95404e0b3816e750cc48a7c63f7d473135e"
+        "bytes": 1883588,
+        "sha256": "2176e2591892d887a531ef28850803761df88ebaba0bbfb3e1739d703588d9c5"
       },
       {
         "file": "02_活用語.tsv",
-        "bytes": 16627046,
-        "sha256": "fed51670bee44b748a533ba246fa9513dfe9c03c8bbfdafa60507db37e780c8c"
+        "bytes": 16627165,
+        "sha256": "96333247a1b355b834c1b6f7f038cea5dcaf8f0543453777c9ba5c0ba0df7650"
       },
       {
         "file": "03_一般語.tsv",
-        "bytes": 6351692,
-        "sha256": "98608cb2f07929e9f758e3cfa2a48d393f054e3106a6afa65a87484cb470dc2d"
+        "bytes": 6355386,
+        "sha256": "29ed5558f7c18f2f4259b2988be5036f9ee0c60dbd3522106fabbe130ecc347d"
       },
       {
         "file": "04_慣用句・定型表現.tsv",
@@ -327,8 +327,8 @@
       },
       {
         "file": "06_人名.tsv",
-        "bytes": 4377959,
-        "sha256": "dbc1ce11ba50ee18d8c76233af929d1de536c64969e9be04039630b3e308f468"
+        "bytes": 4381714,
+        "sha256": "c6f798184be3eceef3bf50c07626228e10bd4c89bc653dde3a4918219795dc09"
       },
       {
         "file": "07_地名.tsv",

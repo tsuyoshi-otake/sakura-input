@@ -13,7 +13,5 @@ mod tie_break;
 
 pub(in crate::conversion) use coherence::is_kana_fragment_prefix_split;
 pub(in crate::conversion) use cost::{connection_cost, numeric_form_cost, synthetic_run_cost};
-pub(in crate::conversion) use final_particle::{
-    closing_particle, final_particle_connection, yields_to_closing_particle,
-};
+pub(in crate::conversion) use final_particle::{final_particle_connection, ClosingParticle};
 pub(in crate::conversion) use tie_break::sort_by_cost;

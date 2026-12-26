@@ -57,7 +57,7 @@ fn pair_lines() -> Vec<String> {
 }
 
 fn pairs() -> Vec<Pair> {
-    pair_lines()
+    let mut pairs: Vec<_> = pair_lines()
         .iter()
         .map(|line| {
             let columns: Vec<&str> = line.split('\t').collect();
@@ -75,7 +75,11 @@ fn pairs() -> Vec<Pair> {
                 ),
             }
         })
-        .collect()
+        .collect();
+    // A stem can prefix another (元に戻る and 元に戻せる). Match the
+    // longest stem first so each form belongs to just one pair.
+    pairs.sort_by_key(|pair| std::cmp::Reverse(pair.prefix_reading.len()));
+    pairs
 }
 
 fn edges() -> Vec<SourceEntry> {
@@ -131,10 +135,15 @@ fn compound_edges_never_replace_a_priority_row() {
 fn every_edge_expands_a_pair_into_a_short_verb_form() {
     let pairs = pairs();
     let entries = edges();
+    let mut readings_by_pair = vec![BTreeSet::new(); pairs.len()];
     for entry in &entries {
         let context = format!("{}\t{}", entry.reading, entry.surface);
-        let tail = pairs.iter().find_map(|pair| tail_of(pair, entry));
-        let tail = tail.unwrap_or_else(|| panic!("edge traces to no pair: {context}"));
+        let (index, tail) = pairs
+            .iter()
+            .enumerate()
+            .find_map(|(i, pair)| tail_of(pair, entry).map(|tail| (i, tail)))
+            .unwrap_or_else(|| panic!("edge traces to no pair: {context}"));
+        readings_by_pair[index].insert(entry.reading.as_str());
         assert!(
             tail.chars().count() <= MAX_TAIL_CHARS,
             "tail is too long for a verb form: {context}"
@@ -142,12 +151,7 @@ fn every_edge_expands_a_pair_into_a_short_verb_form() {
     }
     // One pair expands to at most one reading per verb form. A pair may expand
     // to none: a form that already led its reading keeps no row.
-    for pair in &pairs {
-        let readings: BTreeSet<&str> = entries
-            .iter()
-            .filter(|entry| tail_of(pair, entry).is_some())
-            .map(|entry| entry.reading.as_str())
-            .collect();
+    for (pair, readings) in pairs.iter().zip(readings_by_pair) {
         assert!(
             readings.len() <= MAX_FORMS_PER_PAIR,
             "{} expands to {} readings",

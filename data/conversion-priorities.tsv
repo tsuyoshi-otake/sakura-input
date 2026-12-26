@@ -496,3 +496,31 @@ reading	surface	left_id	right_id	word_cost	prediction_cost	flags	annotation
 # Prefer the reviewed technical spelling while leaving its detailed
 # dictionary record untouched. Keep the kana variant on the same page.
 しきいち	しきい値	1851	1851	5847	7047	predict	
+# Issue #537. Reprice the named noun, adverb or pronoun only. Preserve
+# prediction for the existing standalone entries at its original offset.
+ばっちり	ばっちり	16	16	3102	4302	predict	
+あれ	あれ	1906	1906	1428	2628	predict	
+わりびき	割引	1841	1841	2972	4172	predict	
+まつり	祭り	1841	1841	4335	5535	predict	
+おそれ	恐れ	1851	1851	4326	5526	predict	
+すぎる	過ぎる	680	680	2970	4170	predict	
+ゆうべ	ゆうべ	1851	1851	5353	-		
+ほんとう	本当	1851	1851	3220	4420	predict	
+だめ	だめ	1931	1931	3512	4712	predict	
+# Prefer complete lexical units to splits across the next particle.
+いまじかん	今時間	1912	1916	5759	6959	predict	
+あってます	合ってます	825	1219	3423	4623	predict	
+おっしゃっ	おっしゃっ	841	841	3760	4960	predict,non-final	
+いまでかける	今出かける	1912	680	5962	7162	predict	
+もうついている	もう着いている	13	1084	5658	6858	predict	
+だいじょうぶです	大丈夫です	1931	172	2127	3327	predict	
+# Bound phrases must retain their outer connection classes.
+かいぎは	会議は	1841	283	5350	-		
+ことのないよう	ことのないよう	2066	2192	5273	-		
+のみせっていが	の未設定が	433	369	6035	-		
+きれいだし	きれいだし	1931	339	5542	-		
+とよくない	とよくない	350	2456	4384	-		
+ほんだ	本だ	1880	165	2033	3233	predict	
+はやくめがさめ	早く目が覚め	2454	701	9446	-		
+いえで	家で	1871	168	3180	4380	predict	
+のとりあつかい	の取り扱い	433	1841	3872	-		

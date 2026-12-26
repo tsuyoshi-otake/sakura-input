@@ -3576,6 +3576,7 @@ fn a_one_kana_content_word_after_a_particle_yields_to_the_final_particle() {
     let class_of = |surface: &str| match surface {
         "と" => 271,
         "の" => 433,
+        "後で" => 12,
         "ね" => 423,
         "よ" => 430,
         _ => 505,
@@ -3584,6 +3585,8 @@ fn a_one_kana_content_word_after_a_particle_yields_to_the_final_particle() {
         &[
             row("と", "と", 0),
             row("の", "の", 0),
+            row("これ", "これ", 0),
+            row("あとで", "後で", 0),
             row("ね", "ね", 23),
             row("よ", "よ", 23),
             row("ね", "音", 2937),
@@ -3595,6 +3598,8 @@ fn a_one_kana_content_word_after_a_particle_yields_to_the_final_particle() {
         class_of,
         506,
         &[
+            (12, 430, 5199),
+            (12, 505, 1047),
             (271, 423, 5199),
             (271, 430, 5199),
             (271, 505, 1047),
@@ -3645,4 +3650,20 @@ fn a_one_kana_content_word_after_a_particle_yields_to_the_final_particle() {
     assert_eq!(ranked("とねか", None, 8, false)[0].0, "と音蚊");
     assert_eq!(ranked("とね", None, 8, true)[0], ("と音".to_owned(), 3984));
     assert_eq!(ranked("とね", Some(&user), 8, false)[0].0, "と祢");
+
+    // #537. Only a closed reading licenses the extra attachments. Keep
+    // the literal content word selectable and leave user entries alone.
+    for (reading, expected, literal) in [
+        ("これのね", "これのね", "これの音"),
+        ("あとでよ", "後でよ", "後で夜"),
+    ] {
+        assert_eq!(ranked(reading, None, 1, false)[0].0, expected);
+        assert_eq!(
+            ranked(reading, None, 8, false)[..2],
+            rows(&[(expected, 5222), (literal, 8136)])
+        );
+        assert_eq!(ranked(reading, None, 8, true)[0].0, literal);
+    }
+    assert_eq!(ranked("これのね", Some(&user), 8, false)[0].0, "これの祢");
+    assert_eq!(ranked("あとでよか", None, 8, false)[0].0, "後で夜蚊");
 }

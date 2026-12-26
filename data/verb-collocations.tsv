@@ -263,3 +263,9 @@ noun_reading	noun_surface	particle	verb_reading	verb_surface
 やすく	安く		かえる	買える
 こうえん	講演	を	きく	聞く
 おたく	お宅	に	うかがう	伺う
+# Issue #537. Select 元 with a return to a previous state. Exclude the
+# generated desire in 戻せたい. The desired action is expressed by 戻したい.
+もと	元	に	もどせる	戻せる
+もと	元	に	もどる	戻る
+めがね	眼鏡	を	つくる	作る
+ぎりぎり	ぎりぎり		まにあう	間に合う

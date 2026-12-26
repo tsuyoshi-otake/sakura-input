@@ -98,6 +98,15 @@ fn every_row_keeps_the_prediction_status_its_own_cost_earns() {
                 | ("たちいりきんし", "立ち入り禁止", 1841, 1841)
                 | ("こどもに", "子どもに", 1851, 372)
                 | ("ふくろは", "袋は", 1851, 283)
+                // #537. The kana spelling of ゆうべ retains the upstream
+                // conversion-only status. The rest are bound phrases.
+                | ("ゆうべ", "ゆうべ", 1851, 1851)
+                | ("かいぎは", "会議は", 1841, 283)
+                | ("ことのないよう", "ことのないよう", 2066, 2192)
+                | ("のみせっていが", "の未設定が", 433, 369)
+                | ("きれいだし", "きれいだし", 1931, 339)
+                | ("とよくない", "とよくない", 350, 2456)
+                | ("のとりあつかい", "の取り扱い", 433, 1841)
         ) {
             // These conversion-only identities must never become predictions.
             assert_eq!(entry.flags, EntryFlags::NONE);

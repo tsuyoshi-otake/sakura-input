@@ -11,10 +11,10 @@ use crate::preferences::ConversionMethod;
 use crate::user_dictionary::UserDictionary;
 
 use super::super::{
-    closing_particle, connection_cost, final_particle_connection, synthetic_run_cost,
-    yields_to_closing_particle, ConversionError, ConversionOptions, Converter, LeftContextId,
-    RightContextId, Surface, BASE_DICTIONARY_EDGES_PER_READING, COUNTER_FORMS, COUNTER_WORD_COST,
-    DEFAULT_NOUN_ID, DIGIT_NOUN_ID, FALLBACK_WORD_COST, KATAKANA_BASE_COST, KATAKANA_COST_PER_CHAR,
+    connection_cost, final_particle_connection, synthetic_run_cost, ClosingParticle,
+    ConversionError, ConversionOptions, Converter, LeftContextId, RightContextId, Surface,
+    BASE_DICTIONARY_EDGES_PER_READING, COUNTER_FORMS, COUNTER_WORD_COST, DEFAULT_NOUN_ID,
+    DIGIT_NOUN_ID, FALLBACK_WORD_COST, KATAKANA_BASE_COST, KATAKANA_COST_PER_CHAR,
     MAX_DICTIONARY_SURFACES_PER_READING, NONE, RUN_BASE_COST, RUN_COST_PER_CHAR,
 };
 
@@ -215,12 +215,12 @@ impl Converter {
             Some(particle)
                 if end - start == 'ね'.len_utf8()
                     && matches!(surface, Surface::Dictionary { .. })
-                    && yields_to_closing_particle(previous_right_id, left_id) =>
+                    && particle.competes_with(previous_right_id, left_id) =>
             {
                 connection.max(connection_cost(
                     dictionary,
                     RightContextId::new(previous_right_id),
-                    LeftContextId::new(particle),
+                    LeftContextId::new(particle.left_id()),
                 ))
             }
             _ => connection,
@@ -235,7 +235,7 @@ impl Converter {
         options: ConversionOptions,
         commit_repairs: &[FixedStr<MAX_PREEDIT_BYTES>],
     ) -> Result<(), ConversionError> {
-        self.closing_particle = closing_particle(reading);
+        self.closing_particle = ClosingParticle::for_reading(reading);
         if options.method == ConversionMethod::SingleSegment {
             return self.build_single_segment_lattice(
                 dictionary,

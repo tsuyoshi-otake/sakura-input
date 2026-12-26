@@ -86,6 +86,7 @@ try {
         'issue_506_whole_path_survives_segment_operations'
         'issue_508_kana_first_selection_respects_authority'
         'issue_537_collocations_preserve_both_technical_and_ordinary_readings'
+        'issue_537_spelling_and_particle_boundaries_survive_commit'
     )
     Invoke-SpaceTestSuite 'space_accuracy' @('issue_507_space_and_commit_match_snapshot')
 }

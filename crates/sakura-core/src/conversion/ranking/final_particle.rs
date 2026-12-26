@@ -12,7 +12,8 @@
 //!   `先生と音`). Nothing becomes cheaper, so a reading that already ended in
 //!   the right word cannot lose it to a new particle path.
 //!
-//! `の` stays out because a phrase does end that way (`虫の音`). The
+//! #537 also handles a demonstrative plus `のね` and a connective ending
+//! in `でよ`. Ordinary nouns before `の` stay out (`虫の音`). The
 //! measurements and the rejected wider rules are in
 //! `docs/decisions/issue-488-final-particle.md`.
 //!
@@ -53,33 +54,60 @@ pub(in crate::conversion) fn final_particle_connection(
     }
 }
 
-/// Class of the final particle that reads the last kana of `reading`.
-pub(in crate::conversion) fn closing_particle(reading: &str) -> Option<u16> {
-    match reading.chars().next_back() {
-        Some('ね') => Some(FINAL_NE),
-        Some('よ') => Some(FINAL_YO),
-        _ => None,
-    }
+/// Inspect the reading once per lattice. The final edge still has to match
+/// the preceding class, and only the existing one-kana system word competes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::conversion) enum ClosingParticle {
+    Ne,
+    Yo,
+    DemonstrativeNoNe,
+    ConnectiveDeYo,
 }
 
-/// Whether a content word that reads only the closing `ね` / `よ` must not
-/// attach to the word before it more cheaply than the final particle would.
-pub(in crate::conversion) fn yields_to_closing_particle(
-    previous_right_id: u16,
-    final_left_id: u16,
-) -> bool {
-    PARTICLE_RIGHT_IDS.contains(&previous_right_id) && final_left_id >= CONTENT_LEFT_ID_MIN
+impl ClosingParticle {
+    pub(in crate::conversion) fn for_reading(reading: &str) -> Option<Self> {
+        match reading.chars().next_back()? {
+            'ね' if matches!(
+                reading.strip_suffix("のね"),
+                Some("これ" | "それ" | "あれ" | "どれ")
+            ) =>
+            {
+                Some(Self::DemonstrativeNoNe)
+            }
+            'ね' => Some(Self::Ne),
+            'よ' if reading.ends_with("でよ") => Some(Self::ConnectiveDeYo),
+            'よ' => Some(Self::Yo),
+            _ => None,
+        }
+    }
+
+    pub(in crate::conversion) fn left_id(self) -> u16 {
+        match self {
+            Self::Ne | Self::DemonstrativeNoNe => FINAL_NE,
+            Self::Yo | Self::ConnectiveDeYo => FINAL_YO,
+        }
+    }
+
+    pub(in crate::conversion) fn competes_with(self, previous: u16, last: u16) -> bool {
+        // 433 is 連体化の. 12 and 2593 are the adverb and conjunction
+        // classes used by 後で and それで respectively.
+        last >= CONTENT_LEFT_ID_MIN
+            && (PARTICLE_RIGHT_IDS.contains(&previous)
+                || matches!(
+                    (self, previous),
+                    (Self::DemonstrativeNoNe, 433) | (Self::ConnectiveDeYo, 12 | 2593)
+                ))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        closing_particle, final_particle_connection, yields_to_closing_particle,
-        FINAL_PARTICLE_CONNECTION_CEILING,
-    };
+    use super::{final_particle_connection, ClosingParticle, FINAL_PARTICLE_CONNECTION_CEILING};
 
     #[test]
     fn only_a_reading_that_ends_in_ne_or_yo_has_a_closing_particle() {
+        let closing_particle =
+            |s: &str| ClosingParticle::for_reading(s).map(ClosingParticle::left_id);
         assert_eq!(closing_particle("あとね"), Some(423));
         assert_eq!(closing_particle("いまからよ"), Some(430));
         for reading in ["", "ねこ", "よる", "あとネ", "あとな"] {
@@ -88,7 +116,9 @@ mod tests {
     }
 
     #[test]
-    fn a_content_word_yields_only_after_a_particle_other_than_no() {
+    fn ordinary_endings_exclude_the_genitive_particle() {
+        let yields_to_closing_particle =
+            |previous, last| ClosingParticle::Ne.competes_with(previous, last);
         // は, から, が, で, と, and both ends of the range.
         for previous in [268, 283, 368, 369, 370, 371, 432] {
             assert!(yields_to_closing_particle(previous, 701), "{previous}");
@@ -100,6 +130,25 @@ mod tests {
         for previous in [0, 12, 267, 433, 1851] {
             assert!(!yields_to_closing_particle(previous, 701), "{previous}");
         }
+    }
+
+    #[test]
+    fn only_the_matching_predecessor_extends_the_one_kana_rule() {
+        let ending = |text: &str| ClosingParticle::for_reading(text).unwrap();
+        for text in ["これのね", "それのね", "あれのね", "どれのね"] {
+            assert!(ending(text).competes_with(433, 1895));
+            assert!(!ending(text).competes_with(12, 1895));
+            assert!(!ending(text).competes_with(433, 423));
+        }
+        for text in ["むしのね", "おそれのね", "これのよ"] {
+            assert!(!ending(text).competes_with(433, 1895));
+        }
+        for previous in [12, 2593] {
+            assert!(ending("あとでよ").competes_with(previous, 1909));
+            assert!(!ending("あとでね").competes_with(previous, 1895));
+            assert!(!ending("すぐよ").competes_with(previous, 1909));
+        }
+        assert!(!ending("それでよ").competes_with(1851, 1909));
     }
 
     #[test]

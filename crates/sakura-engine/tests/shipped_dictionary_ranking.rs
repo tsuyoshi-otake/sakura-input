@@ -640,6 +640,35 @@ fn issue_537_collocations_preserve_both_technical_and_ordinary_readings() {
     ]);
 }
 
+#[test]
+#[ignore = "needs the built system dictionary in artifacts/release"]
+fn issue_537_spelling_and_particle_boundaries_survive_commit() {
+    assert_initial_conversion_and_commit(&[
+        ("これのね", "これのね"),
+        ("それのね", "それのね"),
+        ("それでよ", "それでよ"),
+        ("あとでよ", "後でよ"),
+        ("むしのね", "虫の音"),
+        ("これのねだん", "これの値段"),
+        ("それでよかった", "それで良かった"),
+        ("あとでよむ", "後で読む"),
+        ("ほんとうよ", "本当よ"),
+        ("だめよ", "だめよ"),
+        ("いえでね", "家でね"),
+        ("いえにかえる", "家に帰る"),
+        ("ばっちりです", "ばっちりです"),
+        ("もしかしてあれのことですか", "もしかしてあれのことですか"),
+        ("とりあつかいてんをさがす", "取扱店を探す"),
+        ("とりあつかいちゅうい", "取扱注意"),
+        ("きみつじょうほうのとりあつかい", "機密情報の取り扱い"),
+        ("あめがふるそうです", "雨が降るそうです"),
+        ("ふるそうなほん", "古そうな本"),
+        ("めがねをかけてるひと", "メガネをかけてる人"),
+        ("めがねをつくった", "眼鏡を作った"),
+        ("ほんだのくるまをかう", "ホンダの車を買う"),
+    ]);
+}
+
 fn assert_initial_conversion_and_commit(cases: &[(&str, &str)]) {
     let conversion = open_conversion();
     let mut failures = Vec::new();
