@@ -1,4 +1,4 @@
-//! #515. Exercise display order, keyboard focus and commit through the same dispatcher.
+//! Exercise display order, keyboard focus and commit through the same dispatcher.
 use super::*;
 
 fn session_in(dispatcher: &mut Dispatcher, out: &mut OutputBuf, mode: Mode) -> SessionId {
@@ -18,6 +18,156 @@ fn session_in(dispatcher: &mut Dispatcher, out: &mut OutputBuf, mode: Mode) -> S
         Reply::Message(Response::InputMode { mode })
     );
     session
+}
+
+#[test]
+fn dictionary_reload_preserves_displayed_rows_for_every_commit_method() {
+    let conversion = conversion_fixture();
+    for preset in [Preset::MsIme, Preset::Atok] {
+        for method in ["enter", "host", "click", "number", "navigate"] {
+            let mut d = Dispatcher::new_with_conversion(Arc::clone(&conversion)).unwrap();
+            d.apply_runtime_configuration(
+                Preferences {
+                    keymap_preset: preset,
+                    ..Preferences::default()
+                },
+                Arc::from([]),
+            )
+            .unwrap();
+            conversion.replace_user_dictionary(
+                UserDictionary::parse_tsv(
+                    "reading\tsurface\tpos\tcomment\nさくら\t登録甲\tproper-noun\told\nさくら\t登録乙\tproper-noun\told\n",
+                )
+                .unwrap(),
+            );
+            let previous = Arc::downgrade(&conversion.user_dictionary_snapshot());
+            let mut out = OutputBuf::new();
+            let id = session_in(&mut d, &mut out, Mode::Hiragana);
+            type_word(&mut d, id, "sakura", &mut out);
+            send_keys(&mut d, id, &[named_key(KeyCode::Space)], &mut out);
+
+            if matches!(method, "click" | "number") {
+                send_keys(&mut d, id, &[named_key(KeyCode::Down)], &mut out);
+            }
+            let shown = out.to_output().candidates.unwrap();
+            let highlighted = usize::from(shown.selected);
+            let row = if matches!(method, "click" | "number" | "navigate") {
+                1
+            } else {
+                highlighted
+            };
+            let expected = &shown.items[row].text;
+            assert!(
+                expected.starts_with("登録"),
+                "{preset:?} {method}: {shown:?}"
+            );
+            assert_eq!(out.preedit_text(), shown.items[highlighted].text);
+
+            conversion.replace_user_dictionary(
+                UserDictionary::parse_tsv(
+                    "reading\tsurface\tpos\tcomment\nさくら\t更新後\tproper-noun\tnew\n",
+                )
+                .unwrap(),
+            );
+            assert!(previous.upgrade().is_some());
+            match method {
+                "enter" => send_keys(&mut d, id, &[named_key(KeyCode::Enter)], &mut out),
+                "host" => assert_eq!(
+                    d.dispatch(&Request::Commit { session: id }, &mut out),
+                    Reply::Output
+                ),
+                "click" => {
+                    assert!(shown.visible_range().contains(&row));
+                    assert_eq!(
+                        d.dispatch(
+                            &Request::CommitCandidate {
+                                session: id,
+                                revision: 1,
+                                candidate_index: row as u16,
+                            },
+                            &mut out,
+                        ),
+                        Reply::Output,
+                    );
+                }
+                "number" => send_keys(&mut d, id, &[char_key('2')], &mut out),
+                "navigate" => {
+                    assert_eq!(highlighted, 0);
+                    send_keys(&mut d, id, &[named_key(KeyCode::Down)], &mut out);
+                    let navigated = out.to_output().candidates.unwrap();
+                    assert_eq!(navigated.items, shown.items);
+                    assert_eq!(out.preedit_text(), expected);
+                    send_keys(&mut d, id, &[named_key(KeyCode::Enter)], &mut out);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                out.commit_text(),
+                Some(expected.as_str()),
+                "{preset:?} {method}"
+            );
+            assert!(previous.upgrade().is_none());
+
+            type_word(&mut d, id, "sakura", &mut out);
+            send_keys(&mut d, id, &[named_key(KeyCode::Space)], &mut out);
+            assert_eq!(out.preedit_text(), "更新後", "{preset:?} {method}");
+        }
+    }
+}
+
+#[test]
+fn dictionary_deletion_preserves_all_segments_until_commit_or_cancel() {
+    let conversion = prediction_conversion_from_source(
+        "reload-segments.tsv",
+        "# license: MIT\nreading\tsurface\tleft_id\tright_id\tword_cost\tprediction_cost\tflags\tannotation\nきょう\t今日\t0\t0\t4000\t100\t\tdaily\nです\tです\t0\t0\t4000\t100\t\tending\n",
+    );
+    for preset in [Preset::MsIme, Preset::Atok] {
+        for cancel in [false, true] {
+            let mut d = Dispatcher::new_with_conversion(Arc::clone(&conversion)).unwrap();
+            d.apply_runtime_configuration(
+                Preferences {
+                    keymap_preset: preset,
+                    ..Preferences::default()
+                },
+                Arc::from([]),
+            )
+            .unwrap();
+            conversion.replace_user_dictionary(
+                UserDictionary::parse_tsv(
+                    "reading\tsurface\tpos\tcomment\nきょう\t登録日\tproper-noun\told\nです\t登録語\tproper-noun\told\n",
+                )
+                .unwrap(),
+            );
+            let previous = Arc::downgrade(&conversion.user_dictionary_snapshot());
+            let mut out = OutputBuf::new();
+            let id = session_in(&mut d, &mut out, Mode::Hiragana);
+            type_word(&mut d, id, "kyoudesu", &mut out);
+            send_keys(&mut d, id, &[named_key(KeyCode::Space)], &mut out);
+            let before = out.to_output().preedit.unwrap();
+            assert_eq!(before.segments.len(), 2);
+            let expected = "登録日登録語";
+            assert_eq!(out.preedit_text(), expected, "{preset:?}: {before:?}");
+
+            conversion.replace_user_dictionary(UserDictionary::default());
+            send_keys(&mut d, id, &[named_key(KeyCode::Right)], &mut out);
+            let moved = out.to_output().preedit.unwrap();
+            assert_eq!(moved.segments.len(), 2);
+            assert_eq!(d.sessions.get(id).unwrap().focused_segment(), 1);
+            assert_eq!(out.preedit_text(), expected);
+            if cancel {
+                send_keys(&mut d, id, &[named_key(KeyCode::Escape)], &mut out);
+                assert_eq!(out.preedit_text(), "きょうです");
+                assert!(out.commit_text().is_none());
+            } else {
+                send_keys(&mut d, id, &[named_key(KeyCode::Enter)], &mut out);
+                assert_eq!(out.commit_text(), Some(expected));
+                type_word(&mut d, id, "kyoudesu", &mut out);
+            }
+            assert!(previous.upgrade().is_none());
+            send_keys(&mut d, id, &[named_key(KeyCode::Space)], &mut out);
+            assert_eq!(out.preedit_text(), "今日です");
+        }
+    }
 }
 
 #[test]

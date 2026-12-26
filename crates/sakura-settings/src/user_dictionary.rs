@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use crate::storage::lock_file_for_update;
 use sakura_core::{UserDictionary, UserDictionaryEntry, UserDictionaryError};
 
 use crate::formats::{
@@ -75,18 +76,23 @@ pub fn load(path: &Path) -> Result<UserDictionary, DictionaryError> {
     Ok(UserDictionary::parse_tsv(&source)?)
 }
 
-pub fn save(path: &Path, dictionary: &UserDictionary) -> Result<(), DictionaryError> {
-    atomic_write(path, dictionary.to_tsv().as_bytes())?;
-    Ok(())
+fn edit_entries(
+    path: &Path,
+    edit: impl FnOnce(&mut Vec<UserDictionaryEntry>) -> Result<(), DictionaryError>,
+) -> Result<UserDictionary, DictionaryError> {
+    let _update = lock_file_for_update(path)?;
+    let mut entries = load(path)?.entries().to_vec();
+    edit(&mut entries)?;
+    let updated = UserDictionary::from_entries(entries)?;
+    atomic_write(path, updated.to_tsv().as_bytes())?;
+    Ok(updated)
 }
 
 pub fn add(path: &Path, entry: UserDictionaryEntry) -> Result<UserDictionary, DictionaryError> {
-    let dictionary = load(path)?;
-    let mut entries = dictionary.entries().to_vec();
-    entries.push(entry);
-    let updated = UserDictionary::from_entries(entries)?;
-    save(path, &updated)?;
-    Ok(updated)
+    edit_entries(path, |entries| {
+        entries.push(entry);
+        Ok(())
+    })
 }
 
 pub fn update(
@@ -95,23 +101,28 @@ pub fn update(
     original_surface: &str,
     replacement: UserDictionaryEntry,
 ) -> Result<UserDictionary, DictionaryError> {
-    let dictionary = load(path)?;
-    let mut entries = dictionary.entries().to_vec();
-    let target = entries
-        .iter_mut()
-        .find(|entry| entry.reading == original_reading && entry.surface == original_surface)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "dictionary entry {original_reading:?}/{original_surface:?} does not exist"
-                ),
-            )
-        })?;
-    *target = replacement;
-    let updated = UserDictionary::from_entries(entries)?;
-    save(path, &updated)?;
-    Ok(updated)
+    change_entry(
+        path,
+        original_reading,
+        original_surface,
+        None,
+        Some(replacement),
+    )
+}
+
+/// Applies the edit only if the selected row still has the values the UI saw.
+pub fn update_selected(
+    path: &Path,
+    original: &UserDictionaryEntry,
+    replacement: UserDictionaryEntry,
+) -> Result<UserDictionary, DictionaryError> {
+    change_entry(
+        path,
+        &original.reading,
+        &original.surface,
+        Some(original),
+        Some(replacement),
+    )
 }
 
 pub fn delete(
@@ -119,24 +130,60 @@ pub fn delete(
     reading: &str,
     surface: &str,
 ) -> Result<UserDictionary, DictionaryError> {
-    let dictionary = load(path)?;
-    let mut entries = dictionary.entries().to_vec();
-    let before = entries.len();
-    entries.retain(|entry| entry.reading != reading || entry.surface != surface);
-    if entries.len() == before {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("dictionary entry {reading:?}/{surface:?} does not exist"),
-        )
-        .into());
-    }
-    let updated = UserDictionary::from_entries(entries)?;
-    save(path, &updated)?;
-    Ok(updated)
+    change_entry(path, reading, surface, None, None)
+}
+
+/// Deletes only the row the UI selected, including its POS and comment.
+pub fn delete_selected(
+    path: &Path,
+    original: &UserDictionaryEntry,
+) -> Result<UserDictionary, DictionaryError> {
+    change_entry(
+        path,
+        &original.reading,
+        &original.surface,
+        Some(original),
+        None,
+    )
+}
+
+fn change_entry(
+    path: &Path,
+    reading: &str,
+    surface: &str,
+    expected: Option<&UserDictionaryEntry>,
+    replacement: Option<UserDictionaryEntry>,
+) -> Result<UserDictionary, DictionaryError> {
+    edit_entries(path, |entries| {
+        let index = entries
+            .iter()
+            .position(|entry| entry.reading == reading && entry.surface == surface)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("dictionary entry {reading:?}/{surface:?} does not exist"),
+                )
+            })?;
+        if expected.is_some_and(|original| original != &entries[index]) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "the selected dictionary entry changed; reload the dictionary before editing it",
+            )
+            .into());
+        }
+        if let Some(replacement) = replacement {
+            entries[index] = replacement;
+        } else {
+            entries.remove(index);
+        }
+        Ok(())
+    })
 }
 
 /// Imports the entire source before touching the destination. In merge mode,
 /// an imported reading/surface pair replaces the old pair's POS and comment.
+/// Replace is an explicit full replacement, including any entries added by an
+/// earlier writer. It can repair a destination that no longer parses.
 pub fn import(
     destination: &Path,
     bytes: &[u8],
@@ -148,24 +195,25 @@ pub fn import(
     let imported = parse_dictionary(&source, format)?;
     let imported_count = imported.len();
 
-    let result = match mode {
-        ImportMode::Replace => imported,
-        ImportMode::Merge => {
-            let existing = load(destination)?;
-            let mut entries = BTreeMap::<(String, String), UserDictionaryEntry>::new();
-            for entry in existing.entries().iter().chain(imported.entries().iter()) {
-                entries.insert(
-                    (entry.reading.clone(), entry.surface.clone()),
-                    entry.clone(),
-                );
-            }
-            UserDictionary::from_entries(entries.into_values().collect())?
+    let total = match mode {
+        ImportMode::Replace => {
+            let _update = lock_file_for_update(destination)?;
+            atomic_write(destination, imported.to_tsv().as_bytes())?;
+            imported_count
         }
+        ImportMode::Merge => edit_entries(destination, |entries| {
+            let mut merged = BTreeMap::<(String, String), UserDictionaryEntry>::new();
+            for entry in entries.drain(..).chain(imported.entries().iter().cloned()) {
+                merged.insert((entry.reading.clone(), entry.surface.clone()), entry);
+            }
+            entries.extend(merged.into_values());
+            Ok(())
+        })?
+        .len(),
     };
-    save(destination, &result)?;
     Ok(ImportReport {
         imported: imported_count,
-        total: result.len(),
+        total,
         format,
     })
 }
@@ -175,11 +223,41 @@ pub fn export(
     destination: &Path,
     format: DictionaryFormat,
 ) -> Result<usize, DictionaryError> {
+    let source_path = resolve_export_path(source)?;
+    let destination_path = resolve_export_path(destination)?;
+    if source_path
+        .as_os_str()
+        .eq_ignore_ascii_case(destination_path.as_os_str())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "choose an export destination other than the active user dictionary",
+        )
+        .into());
+    }
     let dictionary = load(source)?;
     let text = serialize_dictionary(&dictionary, format);
     let bytes = encode_file_text(&text, format);
     atomic_write(destination, &bytes)?;
     Ok(dictionary.len())
+}
+
+fn resolve_export_path(path: &Path) -> io::Result<std::path::PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    match fs::canonicalize(&absolute) {
+        Ok(resolved) => Ok(resolved),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if let Some((parent, name)) = absolute.parent().zip(absolute.file_name()) {
+                match fs::canonicalize(parent) {
+                    Ok(resolved) => return Ok(resolved.join(name)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(absolute)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]

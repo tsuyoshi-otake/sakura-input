@@ -28,6 +28,7 @@
 
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::candidate_projection::PredictionOrder;
 use crate::correction::{Correction, CorrectionTrail};
@@ -41,7 +42,7 @@ use sakura_core::romaji;
 use sakura_core::{
     resolve_context_preferences, AppProfile, ContextPreferences, ConversionMethod,
     ConversionSegment, InputMethod, InputSupport, Normalizer, Preferences, SegmentTransform,
-    ShiftSpaceBehavior, SpaceWidth, SuggestAccept,
+    ShiftSpaceBehavior, SpaceWidth, SuggestAccept, UserDictionary,
 };
 use sakura_proto::types::CandidatePresentation;
 use sakura_proto::{
@@ -309,15 +310,31 @@ impl SessionCrossCommitBridge {
 #[path = "continuation_session_tests.rs"]
 mod continuation_session_tests;
 
+/// Equality follows the identity of the immutable dictionary generation.
+#[derive(Clone)]
+struct PinnedUserDictionary(Arc<UserDictionary>);
+
+impl std::fmt::Debug for PinnedUserDictionary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedUserDictionary")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for PinnedUserDictionary {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PinnedUserDictionary {}
+
 /// One editing session's state: what mode it is in, what input scope the
 /// focused field reported, and the composition (if any) in progress.
 ///
-/// Cloning a `Session` is a fixed-size, allocation-free copy — every field
-/// is a `Copy` value or a stack-resident `FixedStr`/[`romaji::Input`] — which
-/// is what lets [`crate::dispatch`] answer a `test_only` key event by
-/// running the real logic against a clone and discarding it, instead of
-/// needing a separate "what would happen" code path to keep in sync with
-/// the real one.
+/// Cloning does fixed-size, allocation-free work, including sharing a live
+/// conversion's dictionary. This lets [`crate::dispatch`] answer a `test_only`
+/// key event by running the real logic against a clone and discarding it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     continuation_active: bool,
@@ -424,6 +441,9 @@ pub struct Session {
     pub(crate) cursor: u16,
     /// Whether the reading has entered dictionary conversion.
     pub(crate) converting: bool,
+    /// Every segment's selection belongs to this dictionary generation,
+    /// including when the user resizes or moves between segments.
+    conversion_user_dictionary: Option<PinnedUserDictionary>,
     /// Candidate indices are meaningful only under the repair policy that
     /// produced them. A peer's resize affects the next conversion (#514).
     pub(crate) conversion_repair_suppressed: bool,
@@ -551,6 +571,7 @@ impl Session {
             ascii_space_latch: false,
             cursor: 0,
             converting: false,
+            conversion_user_dictionary: None,
             conversion_repair_suppressed: false,
             conversion_presentation: CandidatePresentation::Compact,
             prediction_order: PredictionOrder::default(),
@@ -1127,6 +1148,7 @@ impl Session {
     }
 
     fn clear_conversion_input(&mut self) {
+        self.conversion_user_dictionary = None;
         self.conversion_pending = None;
         self.conversion_repair_suppressed = false;
         self.conversion_input_class = ConversionInputClass::Ordinary;
@@ -1149,13 +1171,24 @@ impl Session {
     /// Enters a newly begun conversion. Re-entering conversion is deliberately
     /// not folded into this helper: callers that merely move a candidate must
     /// preserve an already expanded presentation.
-    pub(crate) fn begin_conversion(&mut self, suppress_repair: bool) {
+    pub(crate) fn begin_conversion(
+        &mut self,
+        suppress_repair: bool,
+        user_dictionary: Option<Arc<UserDictionary>>,
+    ) {
         self.prediction_order = PredictionOrder::default();
         self.retype_auto_selection = None;
         self.converting = true;
+        self.conversion_user_dictionary = user_dictionary.map(PinnedUserDictionary);
         self.conversion_repair_suppressed = suppress_repair;
         self.conversion_presentation = CandidatePresentation::Compact;
         self.conversion_focused = false;
+    }
+
+    pub(crate) fn conversion_user_dictionary(&self) -> Option<&UserDictionary> {
+        self.conversion_user_dictionary
+            .as_ref()
+            .map(|dictionary| dictionary.0.as_ref())
     }
 
     /// Preserve the page when moving from predictions to conversion.

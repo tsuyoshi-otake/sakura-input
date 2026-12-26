@@ -1,20 +1,19 @@
-#Requires -Version 5.1
+#Requires -Version 7.0
 <#
 .SYNOPSIS
     Probe the saved Sakura Input AI key against the configured Responses endpoint.
 
 .DESCRIPTION
-    Reads Credential Manager target SakuraInput/AI/APIKey the same way the
-    product does (UTF-8 blob via CredReadW). Endpoint and auth come from
-    HKCU\SOFTWARE\SakuraInput\Preferences. The key is never printed, written
-    to argv, or left in a temp file.
+    Reads the bound Credential Manager record only when its provider, endpoint
+    and authentication mode match the probe. Profile values come from
+    HKCU\SOFTWARE\SakuraInput\Preferences. The key stays in process memory.
 
     Exit 0 only when both GET /models and POST /responses (gpt-6-luna)
     succeed. A 401 means the stored key is rejected; 403/404 usually means
     the account cannot use that model.
 
 .EXAMPLE
-    powershell -NoProfile -File scripts\test-ai-api-key.ps1
+    pwsh -NoProfile -File scripts\test-ai-api-key.ps1
 #>
 [CmdletBinding()]
 param(
@@ -26,7 +25,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$Target = 'SakuraInput/AI/APIKey'
+$Target = 'SakuraInput/AI/APIKey/v2'
 $Model = 'gpt-6-luna'
 $PrefPath = 'HKCU:\SOFTWARE\SakuraInput\Preferences'
 
@@ -35,13 +34,8 @@ function Write-Result {
     [Console]::Out.WriteLine(("{0}`t{1}" -f $Name, $Value))
 }
 
-function Protect-SecretText {
-    param([string]$Text)
-    if ([string]::IsNullOrEmpty($Text)) { return '' }
-    return ($Text -replace 'sk-[A-Za-z0-9_\-]{8,}', 'sk-REDACTED')
-}
-
 function Read-SavedApiKey {
+    param([byte[]]$Binding)
     if (-not ('SakuraAiKeyProbe' -as [type])) {
         Add-Type -TypeDefinition @"
 using System;
@@ -63,19 +57,53 @@ public static class SakuraAiKeyProbe {
     public string TargetAlias;
     public string UserName;
   }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct CREDENTIAL_ATTRIBUTE {
+    public string Keyword;
+    public uint Flags;
+    public uint ValueSize;
+    public IntPtr Value;
+  }
   [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
   public static extern bool CredRead(string target, uint type, uint flags, out IntPtr cred);
   [DllImport("advapi32.dll", SetLastError = true)]
   public static extern void CredFree(IntPtr cred);
-  public static byte[] ReadUtf8Blob(string target) {
+  public static byte[] ReadUtf8Blob(string target, byte[] binding) {
     IntPtr raw;
     if (!CredRead(target, 1, 0, out raw) || raw == IntPtr.Zero) {
       return null;
     }
     try {
       var cred = (CREDENTIAL)Marshal.PtrToStructure(raw, typeof(CREDENTIAL));
+      const int chunkSize = 256;
+      int count = (binding.Length + chunkSize - 1) / chunkSize;
+      if (cred.AttributeCount != count || cred.Attributes == IntPtr.Zero) {
+        return null;
+      }
+      for (int i = 0; i < count; i++) {
+        int offset = i * chunkSize;
+        int length = Math.Min(chunkSize, binding.Length - offset);
+        bool found = false;
+        for (int j = 0; j < count; j++) {
+          IntPtr entry = IntPtr.Add(cred.Attributes, j * Marshal.SizeOf<CREDENTIAL_ATTRIBUTE>());
+          var attribute = Marshal.PtrToStructure<CREDENTIAL_ATTRIBUTE>(entry);
+          if (attribute.Keyword != "SakuraInputBinding" + i ||
+              attribute.ValueSize != length || attribute.Value == IntPtr.Zero) {
+            continue;
+          }
+          found = true;
+          for (int k = 0; k < length; k++) {
+            if (Marshal.ReadByte(attribute.Value, k) != binding[offset + k]) {
+              found = false;
+              break;
+            }
+          }
+          if (found) break;
+        }
+        if (!found) return null;
+      }
       if (cred.CredentialBlob == IntPtr.Zero || cred.CredentialBlobSize == 0) {
-        return new byte[0];
+        return null;
       }
       if (cred.CredentialBlobSize > 2048) {
         throw new InvalidOperationException("oversized");
@@ -90,29 +118,42 @@ public static class SakuraAiKeyProbe {
 }
 "@
     }
-    $bytes = [SakuraAiKeyProbe]::ReadUtf8Blob($Target)
+    $bytes = [SakuraAiKeyProbe]::ReadUtf8Blob($Target, $Binding)
     if ($null -eq $bytes) { return $null }
-    $key = [Text.Encoding]::UTF8.GetString($bytes).Trim()
-    [Array]::Clear($bytes, 0, $bytes.Length)
-    return $key
+    try {
+        return [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+    } finally {
+        [Array]::Clear($bytes, 0, $bytes.Length)
+    }
 }
 
 function Read-AiPreferences {
     $provider = 0
-    $authDword = 0
-    $savedEndpoint = 'https://api.openai.com/v1'
+    $authDword = $null
+    $savedEndpoint = ''
     if (Test-Path $PrefPath) {
         $prefs = Get-ItemProperty -Path $PrefPath
-        if ($null -ne $prefs.AiProvider) { $provider = [int]$prefs.AiProvider }
-        if ($null -ne $prefs.AiAuth) { $authDword = [int]$prefs.AiAuth }
-        if (-not [string]::IsNullOrWhiteSpace($prefs.AiEndpoint)) {
+        if ($prefs.PSObject.Properties['AiProvider']) { $provider = [int]$prefs.AiProvider }
+        if ($prefs.PSObject.Properties['AiAuth']) { $authDword = [int]$prefs.AiAuth }
+        if ($prefs.PSObject.Properties['AiEndpoint'] -and -not [string]::IsNullOrWhiteSpace($prefs.AiEndpoint)) {
             $savedEndpoint = [string]$prefs.AiEndpoint
         }
     }
+    if ($provider -notin 0..5) {
+        throw 'AI provider value is unknown. Verify the Sakura Input settings.'
+    }
+    if (-not $savedEndpoint -and $provider -eq 0) {
+        $savedEndpoint = 'https://api.openai.com/v1'
+    }
     $authName = switch ($authDword) {
+        0 { 'Bearer' }
         1 { 'ApiKey' }
         2 { 'None' }
-        default { 'Bearer' }
+        default {
+            if ($provider -eq 1) { 'ApiKey' }
+            elseif ($provider -eq 5) { 'None' }
+            else { 'Bearer' }
+        }
     }
     [pscustomobject]@{
         Provider = $provider
@@ -126,49 +167,29 @@ function Invoke-JsonProbe {
         [string]$Name,
         [string]$Method,
         [string]$Url,
-        [string]$HeaderLine,
+        [hashtable]$Headers,
         [string]$JsonBody
     )
-    $headerFile = Join-Path $env:TEMP ("sakura-ai-key-probe-{0}.hdr" -f [guid]::NewGuid().ToString('N'))
-    $bodyFile = Join-Path $env:TEMP ("sakura-ai-key-probe-{0}.json" -f [guid]::NewGuid().ToString('N'))
-    $outFile = Join-Path $env:TEMP ("sakura-ai-key-probe-{0}.out" -f [guid]::NewGuid().ToString('N'))
-    $code = 0
-    $errorType = ''
-    $errorCode = ''
+    $request = @{
+        Uri = $Url
+        Method = $Method
+        Headers = $Headers
+        MaximumRedirection = 0
+        SkipHttpErrorCheck = $true
+        AllowUnencryptedAuthentication = $true # Only the validated loopback HTTP case.
+    }
+    if ($Method -eq 'POST') {
+        $request.ContentType = 'application/json'
+        $request.Body = $JsonBody
+    }
     try {
-        [IO.File]::WriteAllText($headerFile, $HeaderLine)
-        $curl = @(
-            '-sS', '--http1.1', '-o', $outFile, '-w', '%{http_code}',
-            '-X', $Method, $Url, '-H', ('@{0}' -f $headerFile)
-        )
-        if ($Method -eq 'POST') {
-            [IO.File]::WriteAllText($bodyFile, $JsonBody, [Text.UTF8Encoding]::new($false))
-            $curl += @('-H', 'Content-Type: application/json', '--data-binary', ('@{0}' -f $bodyFile))
-        }
-        $raw = & curl.exe @curl 2>&1
-        if ($raw -is [System.Array]) { $raw = $raw -join '' }
-        if ($raw -notmatch '^\d{3}$') {
-            throw "curl failed: $(Protect-SecretText ([string]$raw))"
-        }
-        $code = [int]$raw
-        if (Test-Path $outFile) {
-            $text = Protect-SecretText ([IO.File]::ReadAllText($outFile))
-            if ($text -match '"type"\s*:\s*"([^"]+)"') { $errorType = $Matches[1] }
-            if ($text -match '"code"\s*:\s*"([^"]+)"') { $errorCode = $Matches[1] }
-        }
-    } finally {
-        foreach ($path in @($headerFile, $bodyFile, $outFile)) {
-            if (Test-Path $path) {
-                $wipe = New-Object byte[] 4096
-                [IO.File]::WriteAllBytes($path, $wipe)
-                Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-            }
-        }
+        $response = Invoke-WebRequest @request
+        $code = [int]$response.StatusCode
+    } catch {
+        throw 'API probe failed before receiving an accepted HTTP response.'
     }
     Write-Result ($Name + '.http') $code
-    if ($errorType) { Write-Result ($Name + '.type') $errorType }
-    if ($errorCode) { Write-Result ($Name + '.code') $errorCode }
-    return @{ Http = $code; Type = $errorType; Code = $errorCode }
+    return @{ Http = $code }
 }
 
 $prefs = Read-AiPreferences
@@ -187,7 +208,13 @@ if ($prefs.Provider -eq 5 -or $Auth -eq 'None') {
     exit 8
 }
 
-$key = Read-SavedApiKey
+$endpointBytes = [Text.Encoding]::UTF8.GetBytes($Endpoint)
+if ($endpointBytes.Length -gt 2048 -or $Endpoint -cnotmatch '^https://[^/\s#?@\\]+(?:/[^\s#?@\\]*)?$|^http://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:/[^\s#?@\\]*)?$') {
+    throw 'Endpoint must be HTTPS or loopback HTTP with no userinfo, query or fragment.'
+}
+$authByte = if ($Auth -eq 'ApiKey') { 1 } else { 0 }
+$binding = [byte[]](@($prefs.Provider, $authByte) + $endpointBytes)
+$key = Read-SavedApiKey -Binding $binding
 if ([string]::IsNullOrEmpty($key)) {
     Write-Result 'credential' 'missing'
     Write-Result 'result' 'fail'
@@ -200,21 +227,19 @@ if ($key.Length -gt 2048 -or $key.IndexOfAny([char[]]("`r", "`n", "`t")) -ge 0) 
     exit 3
 }
 
-$prefix = if ($key.Length -ge 7) { $key.Substring(0, 7) } else { 'short' }
-Write-Result 'credential' ('present len={0} prefix={1}' -f $key.Length, $prefix)
+Write-Result 'credential' 'bound'
 
-$header = if ($Auth -eq 'ApiKey') {
-    'api-key: {0}' -f $key
+$headers = if ($Auth -eq 'ApiKey') {
+    @{ 'api-key' = $key }
 } else {
-    'Authorization: Bearer {0}' -f $key
+    @{ Authorization = ('Bearer {0}' -f $key) }
 }
 $key = $null
 
-$models = Invoke-JsonProbe -Name 'models' -Method 'GET' -Url ($Endpoint + '/models') -HeaderLine $header
+$models = Invoke-JsonProbe -Name 'models' -Method 'GET' -Url ($Endpoint + '/models') -Headers $headers
 $body = '{"model":"' + $Model + '","store":false,"instructions":"Return only the rewritten text.","input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}],"reasoning":{"effort":"low"}}'
-$responses = Invoke-JsonProbe -Name 'responses' -Method 'POST' -Url ($Endpoint + '/responses') -HeaderLine $header -JsonBody $body
-$header = $null
-[GC]::Collect()
+$responses = Invoke-JsonProbe -Name 'responses' -Method 'POST' -Url ($Endpoint + '/responses') -Headers $headers -JsonBody $body
+$headers.Clear()
 
 if ($models.Http -eq 200 -and $responses.Http -ge 200 -and $responses.Http -lt 300) {
     Write-Result 'result' 'ok'

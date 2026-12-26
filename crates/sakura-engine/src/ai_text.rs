@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use sakura_ai_proto::{Auth, Effort, Operation, Provider, Request, ServiceTier, Status, Style};
 use sakura_proto::{AiTextOperation, AiTextStatus, SessionId};
@@ -25,6 +25,7 @@ const WAIT_QUANTUM: Duration = Duration::from_millis(25);
 const MAX_WORKER_RESPONSE_BYTES: u64 = 16 * 1024;
 const DUPLICATE_COOLDOWN: Duration = Duration::from_secs(2);
 const MAX_COOLDOWNS: usize = 32;
+const MAX_PROVIDER_COOLDOWNS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiTextResult {
@@ -86,10 +87,57 @@ struct Cooldown {
     until: Instant,
 }
 
+struct ProviderCooldown {
+    destination: String,
+    recorded: Instant,
+    delay: Duration,
+}
+
+impl std::fmt::Debug for ProviderCooldown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProviderCooldown")
+            .field("delay", &self.delay)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProviderCooldown {
+    fn remaining(&self, now: Instant) -> Duration {
+        self.delay
+            .saturating_sub(now.saturating_duration_since(self.recorded))
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     jobs: Vec<Job>,
     cooldowns: Vec<Cooldown>,
+    provider_cooldowns: Vec<ProviderCooldown>,
+}
+
+impl State {
+    fn provider_wait(&mut self, destination: &str, now: Instant) -> Option<Duration> {
+        self.provider_cooldowns
+            .retain(|cooldown| !cooldown.remaining(now).is_zero());
+        if let Some(cooldown) = self
+            .provider_cooldowns
+            .iter()
+            .find(|entry| entry.destination == destination)
+        {
+            return Some(cooldown.remaining(now));
+        }
+        // Keep active windows intact when the bounded table fills. Another
+        // destination can make a request as soon as there is room to track it.
+        if self.provider_cooldowns.len() == MAX_PROVIDER_COOLDOWNS {
+            return self
+                .provider_cooldowns
+                .iter()
+                .map(|entry| entry.remaining(now))
+                .min();
+        }
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -192,24 +240,25 @@ impl AiTextService {
                     model: String::new(),
                     text: source,
                 };
-                let result = run_worker_with_preferences(&worker, request, &cancel);
+                let result = run_worker_with_preferences(&worker, request, &cancel, &shared);
                 let mut state = lock(&shared);
                 if let Some(index) = state
                     .jobs
                     .iter()
                     .position(|job| job.id == id && job.owner == owner && job.session == session)
                 {
-                    let signature = state.jobs[index].signature;
-                    state
-                        .cooldowns
-                        .retain(|cooldown| cooldown.until > Instant::now());
-                    if state.cooldowns.len() >= MAX_COOLDOWNS {
-                        state.cooldowns.remove(0);
+                    if provider_retry_timestamp(&result).is_none() {
+                        let signature = state.jobs[index].signature;
+                        let now = Instant::now();
+                        state.cooldowns.retain(|cooldown| cooldown.until > now);
+                        if state.cooldowns.len() >= MAX_COOLDOWNS {
+                            state.cooldowns.remove(0);
+                        }
+                        state.cooldowns.push(Cooldown {
+                            signature,
+                            until: now + DUPLICATE_COOLDOWN,
+                        });
                     }
-                    state.cooldowns.push(Cooldown {
-                        signature,
-                        until: Instant::now() + DUPLICATE_COOLDOWN,
-                    });
                     if state.jobs[index].detached {
                         state.jobs.swap_remove(index);
                     } else {
@@ -300,36 +349,115 @@ fn run_worker_with_preferences(
     worker: &Path,
     mut request: Request,
     cancel: &AtomicBool,
+    state: &Mutex<State>,
 ) -> AiTextResult {
     let preferences = user_preferences::read_ai_text_preferences();
     request.model = preferences.model.id().to_owned();
     request.provider = map_provider(preferences.provider);
-    request.endpoint = preferences.endpoint;
     request.auth = map_auth(preferences.auth);
-    request.api_key = if preferences.auth == AiAuth::None {
-        String::new()
-    } else {
-        match user_preferences::read_api_key() {
-            Ok(value) => value.unwrap_or_default(),
-            Err(_) => {
-                let mut result = terminal(AiTextStatus::WorkerError, "credential_read");
-                result.model = request.model;
-                result.provider = provider_name(preferences.provider).to_owned();
-                result.style = style_name(preferences.style).to_owned();
-                return result;
+    if preferences.provider.uses_api_key(preferences.auth) {
+        let failure = match user_preferences::read_api_key(&preferences) {
+            Ok(Some(value)) => {
+                request.api_key = value;
+                None
             }
+            Ok(None) => Some((AiTextStatus::MissingKey, "missing_api_key")),
+            Err(_) => Some((AiTextStatus::WorkerError, "credential_read")),
+        };
+        if let Some((status, code)) = failure {
+            let mut result = terminal(status, code);
+            result.model = request.model;
+            result.provider = provider_name(preferences.provider).to_owned();
+            result.style = style_name(preferences.style).to_owned();
+            return result;
         }
-    };
+    }
+    request.endpoint = preferences.endpoint;
     request.style = map_style(preferences.style);
     request.effort = map_effort(preferences.effort);
     request.service_tier = map_service_tier(preferences.service_tier);
-    let mut result = run_worker(worker, &request, cancel);
+    let mut result =
+        with_provider_retry_gate(&request, state, || run_worker(worker, &request, cancel));
     // SAFETY: zero is valid UTF-8, and the credential is not observed again.
     unsafe { request.api_key.as_bytes_mut() }.fill(0);
     request.api_key.clear();
     result.model = request.model;
     result.provider = provider_name(preferences.provider).to_owned();
     result.style = style_name(preferences.style).to_owned();
+    result
+}
+
+fn provider_retry_timestamp(result: &AiTextResult) -> Option<u64> {
+    if result.status == AiTextStatus::ApiError {
+        return sakura_ai_proto::retry_after_timestamp(&result.error_code);
+    }
+    None
+}
+
+fn provider_destination(request: &Request) -> Option<String> {
+    if request.provider == Provider::ChatGptCodex
+        || request.endpoint.len() > sakura_ai_proto::MAX_ENDPOINT_BYTES
+    {
+        return None;
+    }
+    let (scheme, endpoint) = request
+        .endpoint
+        .trim()
+        .trim_end_matches('/')
+        .split_once("://")?;
+    let default_port = match scheme {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let (authority, path) = endpoint.split_once('/').unwrap_or((endpoint, ""));
+    let (host, port) = authority
+        .rsplit_once(':')
+        .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+        .unwrap_or((authority, default_port));
+    Some(format!(
+        "{scheme}://{}:{port}/{path}",
+        host.to_ascii_lowercase()
+    ))
+}
+
+fn unix_millis() -> u64 {
+    let elapsed = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn with_provider_retry_gate(
+    request: &Request,
+    state: &Mutex<State>,
+    run: impl FnOnce() -> AiTextResult,
+) -> AiTextResult {
+    let Some(destination) = provider_destination(request) else {
+        return run();
+    };
+    // This runs inside the engine's single occupied job slot. No other job can
+    // fill a table slot between this check and recording a new retry window.
+    if let Some(remaining) = lock(state).provider_wait(&destination, Instant::now()) {
+        let remaining_ms =
+            u64::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
+        let timestamp = unix_millis().saturating_add(remaining_ms);
+        return terminal(
+            AiTextStatus::ApiError,
+            &format!("{}{timestamp}", sakura_ai_proto::RETRY_AFTER_CODE_PREFIX),
+        );
+    }
+    let result = run();
+    if let Some(timestamp) = provider_retry_timestamp(&result) {
+        let delay = Duration::from_millis(timestamp.saturating_sub(unix_millis()));
+        if !delay.is_zero() {
+            lock(state).provider_cooldowns.push(ProviderCooldown {
+                destination,
+                recorded: Instant::now(),
+                delay,
+            });
+        }
+    }
     result
 }
 
@@ -582,6 +710,84 @@ mod tests {
                 JobState::Pending
             },
         }
+    }
+
+    #[test]
+    fn provider_retry_window_blocks_the_next_operation_at_the_same_destination() {
+        let state = Mutex::new(State::default());
+        let mut request = Request {
+            id: 1,
+            operation: Operation::Transform,
+            provider: Provider::OpenAi,
+            endpoint: "https://example.invalid/v1".to_owned(),
+            auth: Auth::None,
+            api_key: String::new(),
+            model: "test-model".to_owned(),
+            style: Style::Polite,
+            effort: Effort::Low,
+            service_tier: ServiceTier::ProviderDefault,
+            text: "first text".to_owned(),
+        };
+        let deadline = unix_millis() + 60_000;
+        let first = with_provider_retry_gate(&request, &state, || {
+            terminal(AiTextStatus::ApiError, &format!("retry_after.{deadline}"))
+        });
+        assert_eq!(provider_retry_timestamp(&first), Some(deadline));
+        request.id = 2;
+        request.operation = Operation::Proofread;
+        request.provider = Provider::Custom;
+        request.text = "different text".to_owned();
+        request.endpoint = " https://EXAMPLE.invalid:443/v1/ ".to_owned();
+        let second = with_provider_retry_gate(&request, &state, || panic!("still blocked"));
+        assert!(
+            provider_retry_timestamp(&second).is_some_and(|timestamp| timestamp > unix_millis())
+        );
+        assert_eq!(second.attempts, 0);
+
+        request.endpoint = "https://example.invalid/V1".to_owned();
+        let third =
+            with_provider_retry_gate(&request, &state, || terminal(AiTextStatus::Applied, ""));
+        assert_eq!(third.status, AiTextStatus::Applied);
+        request.endpoint = "https://example.invalid/v1".to_owned();
+        {
+            let mut state = lock(&state);
+            let [cooldown] = state.provider_cooldowns.as_mut_slice() else {
+                panic!("exactly one blocked destination expected")
+            };
+            cooldown.recorded = Instant::now() - Duration::from_secs(61);
+        }
+        let after =
+            with_provider_retry_gate(&request, &state, || terminal(AiTextStatus::Applied, ""));
+        assert_eq!(after.status, AiTextStatus::Applied);
+    }
+
+    #[test]
+    fn provider_retry_window_cache_preserves_active_windows_when_full() {
+        let now = Instant::now();
+        let mut state = State {
+            provider_cooldowns: (0..MAX_PROVIDER_COOLDOWNS)
+                .map(|index| ProviderCooldown {
+                    destination: format!("destination{index}"),
+                    recorded: now,
+                    delay: Duration::from_secs(60 + index as u64),
+                })
+                .collect(),
+            ..State::default()
+        };
+        assert_eq!(
+            state.provider_wait("new", now),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            state.provider_wait("destination1", now),
+            Some(Duration::from_secs(61))
+        );
+        let later = now + Duration::from_secs(60);
+        assert_eq!(state.provider_wait("new", later), None);
+        assert_eq!(
+            state.provider_wait("destination1", later),
+            Some(Duration::from_secs(1))
+        );
     }
 
     #[test]

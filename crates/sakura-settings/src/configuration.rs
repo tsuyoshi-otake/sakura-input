@@ -3,7 +3,9 @@
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
+use crate::storage::lock_file_for_update;
 use sakura_core::{
     default_app_profiles, is_valid_profile_process_name, parse_preferences,
     serialize_preferences_with_profiles, AppProfile, Preferences, CONFIG_FORMAT_VERSION,
@@ -21,6 +23,9 @@ pub struct ConfigurationDocument {
     pub preferences: Preferences,
     pub profiles: Vec<AppProfile>,
     pub source_version: u16,
+    // Exact bytes distinguish external edits, including unknown keys, from
+    // the file this editor opened. None denotes a missing configuration.
+    source: Option<Arc<str>>,
 }
 
 impl Default for ConfigurationDocument {
@@ -30,16 +35,15 @@ impl Default for ConfigurationDocument {
             preferences,
             profiles: default_app_profiles(preferences),
             source_version: CONFIG_FORMAT_VERSION,
+            source: None,
         }
     }
 }
 
 impl ConfigurationDocument {
     pub fn load(path: &Path) -> io::Result<Self> {
-        let source = match fs::read_to_string(path) {
-            Ok(source) => source,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(error),
+        let Some(source) = read_source(path)? else {
+            return Ok(Self::default());
         };
         let parsed = parse_preferences(&source)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -47,6 +51,7 @@ impl ConfigurationDocument {
             preferences: parsed.preferences,
             profiles: parsed.profiles,
             source_version: parsed.source_version,
+            source: Some(source.into()),
         })
     }
 
@@ -63,8 +68,30 @@ impl ConfigurationDocument {
         }
         validate_profiles(&self.profiles)?;
         let source = serialize_preferences_with_profiles(self.preferences, &self.profiles);
+        let _update = lock_file_for_update(path)?;
+        let current = read_source(path)?;
+        if current.as_deref() != self.source.as_deref() {
+            if let Some(version) = current
+                .as_deref()
+                .and_then(|source| parse_preferences(source).ok())
+                .map(|parsed| parsed.source_version)
+                .filter(|version| *version > CONFIG_FORMAT_VERSION)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "configuration on disk uses newer format {version}; update Sakura Input before saving"
+                    ),
+                ));
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "configuration changed since it was opened; keep a copy of your edits, then reload the configuration before saving",
+            ));
+        }
         atomic_write(path, source.as_bytes())?;
         self.source_version = CONFIG_FORMAT_VERSION;
+        self.source = Some(source.into());
         Ok(())
     }
 
@@ -101,6 +128,14 @@ impl ConfigurationDocument {
                 )
             })?;
         Ok(self.profiles.remove(index))
+    }
+}
+
+fn read_source(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(source) => Ok(Some(source)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

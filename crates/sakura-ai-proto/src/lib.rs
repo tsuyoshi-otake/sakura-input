@@ -12,6 +12,19 @@ pub const MAX_METADATA_BYTES: usize = 128;
 pub const MAX_ENDPOINT_BYTES: usize = 2 * 1024;
 pub const MAX_API_KEY_BYTES: usize = 2 * 1024;
 
+/// An API-wide retry window represented in the existing bounded error code.
+/// The decimal suffix is the earliest retry time in Unix milliseconds.
+pub const RETRY_AFTER_CODE_PREFIX: &str = "retry_after.";
+
+pub fn retry_after_timestamp(code: &str) -> Option<u64> {
+    let timestamp = code.strip_prefix(RETRY_AFTER_CODE_PREFIX)?;
+    timestamp
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| timestamp.parse().ok())
+        .flatten()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Operation {

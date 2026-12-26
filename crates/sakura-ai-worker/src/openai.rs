@@ -1,22 +1,27 @@
 use std::ffi::c_void;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use sakura_ai_proto::{
     Auth, Effort, Operation, Request, ServiceTier, Status, Style, MAX_TEXT_BYTES,
 };
 use serde_json::{json, Value};
 use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSetOption, WinHttpSetTimeouts, WinHttpTimeToSystemTime,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CUSTOM,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
+use windows::Win32::System::Time::SystemTimeToFileTime;
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 128 * 1024;
 const MAX_ATTEMPTS: u32 = 3;
+// Leave time for the worker's terminal response before the engine's 30s reaper.
+const RETRY_BUDGET: Duration = Duration::from_secs(29);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Success {
@@ -31,6 +36,7 @@ pub struct Success {
 pub enum Outcome {
     Success(Success),
     Failure { status: Status, code: &'static str },
+    RetryAfter { not_before_ms: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,22 +57,47 @@ impl Execution {
 #[derive(Debug)]
 struct HttpResponse {
     status: u32,
-    retry_after: Option<Duration>,
+    retry_after: Option<RetryAfter>,
     body: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RetryAfter {
+    delay: Duration,
+    not_before_ms: u64,
+}
+
 pub fn execute(request: &Request) -> Execution {
+    execute_with_budget(request, RETRY_BUDGET)
+}
+
+fn execute_with_budget(request: &Request, budget: Duration) -> Execution {
+    let started = Instant::now();
     let body = match request_body(request) {
         Ok(body) => body,
         Err(outcome) => return Execution::without_attempt(outcome),
     };
     for attempt in 0..MAX_ATTEMPTS {
+        let remaining = budget.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Execution {
+                outcome: failure(Status::Timeout, "worker_timeout"),
+                attempts: attempt,
+            };
+        }
         let attempts = attempt + 1;
-        let response = match send(request, &body) {
+        let response = match send(request, &body, remaining) {
             Ok(response) => response,
             Err(()) if attempt + 1 < MAX_ATTEMPTS => {
-                thread::sleep(retry_delay(request.id, attempt, None));
-                continue;
+                let delay = retry_delay(request.id, attempt, None);
+                if delay < budget.saturating_sub(started.elapsed()) {
+                    thread::sleep(delay);
+                    continue;
+                }
+                return Execution {
+                    outcome: failure(Status::HttpError, "http_error"),
+                    attempts,
+                };
             }
             Err(()) => {
                 return Execution {
@@ -75,13 +106,25 @@ pub fn execute(request: &Request) -> Execution {
                 }
             }
         };
-        if response.status == 429 || (500..=599).contains(&response.status) {
-            if attempt + 1 < MAX_ATTEMPTS {
-                thread::sleep(retry_delay(request.id, attempt, response.retry_after));
+        if is_retryable(response.status) {
+            let delay = retry_delay(
+                request.id,
+                attempt,
+                response.retry_after.map(|retry| retry.delay),
+            );
+            if attempt + 1 < MAX_ATTEMPTS && delay < budget.saturating_sub(started.elapsed()) {
+                thread::sleep(delay);
                 continue;
             }
             return Execution {
-                outcome: failure(Status::ApiError, "retry_exhausted"),
+                outcome: response
+                    .retry_after
+                    .filter(|retry| !retry.delay.is_zero())
+                    .map_or(failure(Status::ApiError, "retry_exhausted"), |retry| {
+                        Outcome::RetryAfter {
+                            not_before_ms: retry.not_before_ms,
+                        }
+                    }),
                 attempts,
             };
         }
@@ -242,10 +285,14 @@ fn token(value: Option<&Value>) -> u32 {
 }
 
 fn retry_delay(id: u64, attempt: u32, retry_after: Option<Duration>) -> Duration {
-    let server = retry_after.unwrap_or_default().min(Duration::from_secs(2));
+    let server = retry_after.unwrap_or_default();
     let exponential = Duration::from_millis(250u64.saturating_mul(1u64 << attempt.min(3)));
     let jitter = Duration::from_millis((id.wrapping_add(u64::from(attempt) * 37)) % 128);
     server.max(exponential + jitter)
+}
+
+fn is_retryable(status: u32) -> bool {
+    status == 429 || (500..=599).contains(&status)
 }
 
 fn failure(status: Status, code: &'static str) -> Outcome {
@@ -371,7 +418,7 @@ fn parse_endpoint(base: &str) -> Result<Endpoint, ()> {
     })
 }
 
-fn send(request_data: &Request, body: &[u8]) -> Result<HttpResponse, ()> {
+fn send(request_data: &Request, body: &[u8], remaining: Duration) -> Result<HttpResponse, ()> {
     let endpoint = parse_endpoint(&request_data.endpoint)?;
     if request_data.api_key.chars().any(char::is_control) {
         return Err(());
@@ -388,7 +435,17 @@ fn send(request_data: &Request, body: &[u8]) -> Result<HttpResponse, ()> {
             PCWSTR::null(),
             0,
         ))?;
-        WinHttpSetTimeouts(session.0, 5_000, 5_000, 10_000, 20_000).map_err(|_| ())?;
+        let remaining_ms = i32::try_from(remaining.as_millis())
+            .unwrap_or(i32::MAX)
+            .max(1);
+        WinHttpSetTimeouts(
+            session.0,
+            remaining_ms.min(5_000),
+            remaining_ms.min(5_000),
+            remaining_ms.min(10_000),
+            remaining_ms.min(20_000),
+        )
+        .map_err(|_| ())?;
         let connection = Handle::new(WinHttpConnect(
             session.0,
             PCWSTR(host.as_ptr()),
@@ -408,6 +465,15 @@ fn send(request_data: &Request, body: &[u8]) -> Result<HttpResponse, ()> {
                 WINHTTP_OPEN_REQUEST_FLAGS(0)
             },
         ))?;
+        if request_data.auth != Auth::None {
+            // A configured credential belongs exclusively to the saved endpoint.
+            WinHttpSetOption(
+                Some(request.0),
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                Some(&WINHTTP_DISABLE_REDIRECTS.to_ne_bytes()),
+            )
+            .map_err(|_| ())?;
+        }
         let mut authentication = match request_data.auth {
             Auth::Bearer => format!("Authorization: Bearer {}\r\n", request_data.api_key.trim()),
             Auth::ApiKey => format!("api-key: {}\r\n", request_data.api_key.trim()),
@@ -444,7 +510,15 @@ fn send(request_data: &Request, body: &[u8]) -> Result<HttpResponse, ()> {
             &mut index,
         )
         .map_err(|_| ())?;
-        let retry_after = query_retry_after(request.0);
+        if is_retryable(status) {
+            // The body is irrelevant for retries. A slow or truncated error body
+            // must not discard a Retry-After already available in the headers.
+            return Ok(HttpResponse {
+                status,
+                retry_after: query_retry_after(request.0),
+                body: Vec::new(),
+            });
+        }
         let mut response = Vec::new();
         loop {
             let mut available = 0u32;
@@ -473,13 +547,13 @@ fn send(request_data: &Request, body: &[u8]) -> Result<HttpResponse, ()> {
         }
         Ok(HttpResponse {
             status,
-            retry_after,
+            retry_after: None,
             body: response,
         })
     }
 }
 
-unsafe fn query_retry_after(request: *mut c_void) -> Option<Duration> {
+unsafe fn query_retry_after(request: *mut c_void) -> Option<RetryAfter> {
     let mut buffer = [0u16; 64];
     let mut bytes = u32::try_from(std::mem::size_of_val(&buffer)).ok()?;
     let mut index = 0u32;
@@ -498,12 +572,50 @@ unsafe fn query_retry_after(request: *mut c_void) -> Option<Duration> {
     .ok()?;
     let units = usize::try_from(bytes).ok()? / 2;
     let text = String::from_utf16_lossy(buffer.get(..units.min(buffer.len()))?);
-    let seconds = text
-        .trim_matches(char::from(0))
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    Some(Duration::from_secs(seconds.min(2)))
+    parse_retry_after(text.trim_matches('\0').trim(), SystemTime::now())
+}
+
+fn parse_retry_after(value: &str, now: SystemTime) -> Option<RetryAfter> {
+    if value.is_empty() || !value.is_ascii() || value.contains('\0') {
+        return None;
+    }
+    let since_epoch = now.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    let delay = if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        let seconds = value.bytes().fold(0u64, |seconds, byte| {
+            seconds
+                .saturating_mul(10)
+                .saturating_add(u64::from(byte - b'0'))
+        });
+        Duration::from_secs(seconds)
+    } else {
+        // WinHTTP also accepts bare signed numbers as dates. All three HTTP date
+        // formats start with a weekday and include a complete HH:MM:SS time.
+        if !value.starts_with(|c: char| c.is_ascii_alphabetic()) || value.matches(':').count() != 2
+        {
+            return None;
+        }
+        let wide: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
+        let mut system_time = SYSTEMTIME::default();
+        let mut file_time = FILETIME::default();
+        // SAFETY: the input is NUL-terminated and both outputs are writable.
+        unsafe {
+            WinHttpTimeToSystemTime(PCWSTR(wide.as_ptr()), &mut system_time).ok()?;
+            SystemTimeToFileTime(&system_time, &mut file_time).ok()?;
+        }
+        const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+        let ticks =
+            (u64::from(file_time.dwHighDateTime) << 32) | u64::from(file_time.dwLowDateTime);
+        let ticks = ticks.saturating_sub(FILETIME_UNIX_EPOCH);
+        let date = Duration::from_secs(ticks / 10_000_000)
+            + Duration::from_nanos((ticks % 10_000_000) * 100);
+        date.saturating_sub(since_epoch)
+    };
+    let since_epoch = since_epoch.saturating_add(delay);
+    let ceiling_millis = since_epoch.as_nanos().div_ceil(1_000_000);
+    Some(RetryAfter {
+        delay,
+        not_before_ms: u64::try_from(ceiling_millis).unwrap_or(u64::MAX),
+    })
 }
 
 #[cfg(test)]
@@ -515,16 +627,51 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
+    struct CapturedRequest {
+        received: SystemTime,
+        bytes: String,
+    }
+
     fn fake_api(
-        responses: Vec<(u16, &'static str, &'static str)>,
-    ) -> (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        responses: Vec<(u16, impl Into<String>, &'static str)>,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<CapturedRequest>>>,
+        thread::JoinHandle<()>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake API");
+        listener.set_nonblocking(true).expect("bounded accept");
         let endpoint = format!("http://{}", listener.local_addr().expect("address"));
         let captured = Arc::new(Mutex::new(Vec::new()));
         let received = Arc::clone(&captured);
+        let responses: Vec<_> = responses
+            .into_iter()
+            .map(|(status, headers, body)| (status, headers.into(), body))
+            .collect();
         let handle = thread::spawn(move || {
             for (status, headers, body) in responses {
-                let (mut stream, _) = listener.accept().expect("accept request");
+                let started = Instant::now();
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                started.elapsed() < Duration::from_secs(8),
+                                "timed out accepting mock API request"
+                            );
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept mock API request: {error}"),
+                    }
+                };
+                let arrived = SystemTime::now();
+                stream.set_nonblocking(false).expect("blocking mock stream");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .expect("read timeout");
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .expect("write timeout");
                 let mut request = Vec::new();
                 let mut chunk = [0u8; 4096];
                 let header_end = loop {
@@ -554,7 +701,10 @@ mod tests {
                 received
                     .lock()
                     .expect("captured lock")
-                    .push(String::from_utf8_lossy(&request).into_owned());
+                    .push(CapturedRequest {
+                        received: arrived,
+                        bytes: String::from_utf8_lossy(&request).into_owned(),
+                    });
                 let reason = if status == 200 { "OK" } else { "Error" };
                 let response = format!(
                     "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -727,13 +877,102 @@ mod tests {
         );
         let requests = captured.lock().expect("captured");
         assert_eq!(requests.len(), 1);
-        assert!(requests[0].contains("\"service_tier\":\"priority\""));
+        assert!(requests[0].bytes.contains("\"service_tier\":\"priority\""));
     }
 
     #[test]
-    fn retry_delay_is_bounded_and_honors_larger_server_window() {
-        assert!(retry_delay(1, 0, Some(Duration::from_secs(1))) >= Duration::from_secs(1));
-        assert!(retry_delay(1, 2, Some(Duration::from_secs(20))) <= Duration::from_millis(2_127));
+    fn retry_delay_preserves_exponential_jitter_and_larger_server_window() {
+        assert_eq!(retry_delay(1, 0, None), Duration::from_millis(251));
+        assert_eq!(retry_delay(1, 1, None), Duration::from_millis(538));
+        assert_eq!(
+            retry_delay(1, 2, Some(Duration::from_secs(20))),
+            Duration::from_secs(20)
+        );
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates() {
+        // 1994-11-06 08:49:37 UTC is the HTTP specification's example date.
+        let now = SystemTime::UNIX_EPOCH + Duration::from_millis(784_111_775_500);
+        let seconds = parse_retry_after("60", now).expect("delta seconds");
+        assert_eq!(seconds.delay, Duration::from_secs(60));
+        assert_eq!(seconds.not_before_ms, 784_111_835_500);
+        let date = parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT", now).expect("HTTP date");
+        assert_eq!(date.delay, Duration::from_millis(1_500));
+        assert_eq!(date.not_before_ms, 784_111_777_000);
+        let past = parse_retry_after(
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            now + Duration::from_secs(2),
+        )
+        .expect("past date");
+        assert!(past.delay.is_zero());
+        assert!(parse_retry_after("invalid", now).is_none());
+        assert!(parse_retry_after("-1", now).is_none());
+        assert!(parse_retry_after("+60", now).is_none());
+        assert_eq!(
+            parse_retry_after("9999999999999999999999999", now)
+                .unwrap()
+                .not_before_ms,
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn retry_after_longer_than_worker_budget_is_terminal_for_429_and_503() {
+        for (status, headers) in [
+            (429, "Retry-After: 60\r\n"),
+            (503, "Retry-After: Thu, 31 Dec 2099 23:59:59 GMT\r\n"),
+        ] {
+            let (endpoint, captured, server) = fake_api(vec![(status, headers, "{}")]);
+            let mut input = request(Operation::Transform, "retry");
+            input.endpoint = endpoint;
+            let started = Instant::now();
+            let execution = execute(&input);
+            server.join().expect("retry window server");
+            assert_eq!(execution.attempts, 1);
+            assert_eq!(captured.lock().unwrap().len(), 1);
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(
+                matches!(execution.outcome, Outcome::RetryAfter { not_before_ms } if not_before_ms > 0)
+            );
+        }
+    }
+
+    #[test]
+    fn retry_after_is_compared_with_the_remaining_budget() {
+        let (endpoint, captured, server) = fake_api(vec![(429, "Retry-After: 1\r\n", "{}")]);
+        let mut input = request(Operation::Transform, "retry");
+        input.endpoint = endpoint;
+        let execution = execute_with_budget(&input, Duration::from_millis(900));
+        server.join().expect("short-budget server");
+        assert_eq!(execution.attempts, 1);
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        assert!(matches!(execution.outcome, Outcome::RetryAfter { .. }));
+    }
+
+    #[test]
+    fn authenticated_request_does_not_follow_redirect_to_another_endpoint() {
+        let redirected = TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
+        redirected
+            .set_nonblocking(true)
+            .expect("nonblocking redirect target");
+        let headers = format!(
+            "Location: http://{}/responses\r\n",
+            redirected.local_addr().unwrap()
+        );
+        let (endpoint, captured, server) = fake_api(vec![(307, headers, "{}")]);
+        let mut input = request(Operation::Transform, "private text");
+        input.endpoint = endpoint;
+        input.auth = Auth::ApiKey;
+        let execution = execute_with_budget(&input, Duration::from_secs(2));
+        server.join().expect("redirect source");
+        assert_eq!(execution.attempts, 1);
+        assert_eq!(execution.outcome, failure(Status::ApiError, "api_error"));
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        assert_eq!(
+            redirected.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
@@ -747,7 +986,7 @@ mod tests {
             "tab\tkey",
         ] {
             input.api_key = key.to_owned();
-            assert!(send(&input, b"{}").is_err());
+            assert!(send(&input, b"{}", RETRY_BUDGET).is_err());
         }
     }
 
@@ -777,7 +1016,8 @@ mod tests {
                 ..
             })
         ));
-        let request = captured.lock().expect("captured").join("");
+        let captured = captured.lock().expect("captured");
+        let request = &captured[0].bytes;
         assert!(request.starts_with("POST /responses HTTP/1.1"));
         assert!(request.contains("Authorization: Bearer test-key"));
         assert!(request.contains("\"model\":\"gpt-6.3-astra\""));
@@ -795,13 +1035,17 @@ mod tests {
         .expect("response JSON");
         let success: &'static str = Box::leak(success.into_boxed_str());
         let (endpoint, captured, server) =
-            fake_api(vec![(429, "Retry-After: 0\r\n", "{}"), (200, "", success)]);
+            fake_api(vec![(429, "Retry-After: 1\r\n", "{}"), (200, "", success)]);
         let mut input = request(Operation::Transform, "retry");
         input.endpoint = endpoint;
         let execution = execute(&input);
         server.join().expect("retry server");
         assert_eq!(execution.attempts, 2);
-        assert_eq!(captured.lock().expect("captured").len(), 2);
+        let captured = captured.lock().expect("captured");
+        let [first, retry] = captured.as_slice() else {
+            panic!("expected one retry")
+        };
+        assert!(retry.received.duration_since(first.received).unwrap() >= Duration::from_secs(1));
         assert!(matches!(execution.outcome, Outcome::Success(_)));
 
         let (endpoint, captured, server) = fake_api(vec![(400, "", "{}")]);

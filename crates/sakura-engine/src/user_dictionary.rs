@@ -4,14 +4,16 @@
 //! clones the last validated `Arc`, so malformed or partially written updates
 //! never replace usable state and never move disk I/O onto the keystroke path.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+
+use crate::file_watch::FileWatch;
 
 use sakura_core::{UserDictionary, UserDictionaryError};
 
@@ -21,7 +23,6 @@ use crate::dictionary::ConversionService;
 /// hostile file made mostly of comments or whitespace from growing memory.
 pub const MAX_USER_DICTIONARY_FILE_BYTES: u64 = 40 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_ERROR_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub enum ReloadError {
@@ -105,24 +106,17 @@ impl Status {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fingerprint {
-    Missing,
-    Present {
-        bytes: u64,
-        modified: Option<SystemTime>,
-        created: Option<SystemTime>,
-    },
-}
-
 /// Loads and publishes one complete snapshot. A missing file means an empty
 /// dictionary; every other failure leaves the previously published snapshot
 /// untouched.
 pub fn reload_now(service: &ConversionService, path: &Path) -> Result<usize, ReloadError> {
-    let dictionary = read_dictionary(path)?;
+    read_dictionary(path).map(|dictionary| publish_dictionary(service, dictionary))
+}
+
+fn publish_dictionary(service: &ConversionService, dictionary: UserDictionary) -> usize {
     let entries = dictionary.len();
     service.replace_user_dictionary(dictionary);
-    Ok(entries)
+    entries
 }
 
 fn read_dictionary(path: &Path) -> Result<UserDictionary, ReloadError> {
@@ -149,15 +143,18 @@ fn read_dictionary(path: &Path) -> Result<UserDictionary, ReloadError> {
     UserDictionary::parse_tsv(&source).map_err(Into::into)
 }
 
-fn fingerprint(path: &Path) -> io::Result<Fingerprint> {
-    match fs::metadata(path) {
-        Ok(metadata) => Ok(Fingerprint::Present {
-            bytes: metadata.len(),
-            modified: metadata.modified().ok(),
-            created: metadata.created().ok(),
-        }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Fingerprint::Missing),
-        Err(error) => Err(error),
+fn poll_dictionary(
+    watch: &mut FileWatch,
+    path: &Path,
+    service: &ConversionService,
+    status: &Status,
+) {
+    if let Some(result) = watch.observe(
+        path,
+        read_dictionary,
+        |error| matches!(error, ReloadError::Io(e) if e.kind() != io::ErrorKind::InvalidData),
+    ) {
+        status.record(&result.map(|dictionary| publish_dictionary(service, dictionary)));
     }
 }
 
@@ -183,23 +180,17 @@ impl UserDictionaryWatcher {
         interval: Duration,
     ) -> io::Result<Self> {
         let status = Arc::new(Status::default());
-        let initial = reload_now(&service, &path);
-        status.record(&initial);
-        let initial_fingerprint = fingerprint(&path).ok();
+        let mut watch = FileWatch::new(interval);
+        poll_dictionary(&mut watch, &path, &service, &status);
         let (stop, stopped) = mpsc::sync_channel(1);
         let owned_path = path.clone();
         let owned_status = Arc::clone(&status);
         let thread = thread::Builder::new()
             .name("sakura-user-dictionary".to_owned())
             .spawn(move || {
-                watch(
-                    &owned_path,
-                    &service,
-                    &owned_status,
-                    stopped,
-                    initial_fingerprint,
-                    interval,
-                )
+                watch.run(stopped, |watch| {
+                    poll_dictionary(watch, &owned_path, &service, &owned_status)
+                });
             })?;
         Ok(Self {
             path,
@@ -242,51 +233,6 @@ impl Drop for UserDictionaryWatcher {
     }
 }
 
-fn watch(
-    path: &Path,
-    service: &ConversionService,
-    status: &Status,
-    stop: Receiver<()>,
-    mut previous: Option<Fingerprint>,
-    base_interval: Duration,
-) {
-    let mut delay = base_interval;
-    loop {
-        match stop.recv_timeout(delay) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-
-        let observed = match fingerprint(path) {
-            Ok(observed) => {
-                delay = base_interval;
-                observed
-            }
-            Err(error) => {
-                status.record(&Err(ReloadError::Io(error)));
-                delay = doubled_delay(delay);
-                continue;
-            }
-        };
-        if previous == Some(observed) {
-            continue;
-        }
-
-        let result = reload_now(service, path);
-        status.record(&result);
-        // Record a malformed generation too: it is retried only after the file
-        // changes, rather than hammering the same invalid input every second.
-        previous = Some(observed);
-    }
-}
-
-fn doubled_delay(delay: Duration) -> Duration {
-    delay
-        .checked_mul(2)
-        .unwrap_or(MAX_ERROR_BACKOFF)
-        .min(MAX_ERROR_BACKOFF)
-}
-
 pub fn default_path() -> io::Result<PathBuf> {
     if let Some(path) = std::env::var_os("SAKURA_USER_DICTIONARY") {
         return Ok(PathBuf::from(path));
@@ -306,6 +252,7 @@ pub fn default_path() -> io::Result<PathBuf> {
 mod tests {
     use super::*;
     use sakura_core::{ConversionOptions, Converter};
+    use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
@@ -345,6 +292,60 @@ mod tests {
 
     fn source(entries: &str) -> String {
         format!("reading\tsurface\tpos\tcomment\n{entries}")
+    }
+
+    #[test]
+    fn user_dictionary_recovers_when_a_transient_lock_is_released() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = temporary_dictionary("sharing-violation");
+        let service = Arc::new(ConversionService::from_static_bytes(image()).unwrap());
+        fs::write(
+            &path,
+            source("さくら\tSakura Input\tproper-noun\tproject\n"),
+        )
+        .unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let watcher = UserDictionaryWatcher::start_with_interval(
+            path.clone(),
+            Arc::clone(&service),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        assert_eq!(watcher.stats().failed_reloads, 1);
+        assert!(watcher.last_error().unwrap().contains("32"));
+
+        drop(held);
+
+        assert_eq!(read_dictionary(&path).unwrap().len(), 1);
+        for _ in 0..300 {
+            if watcher.stats().successful_reloads != 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(watcher.stats().successful_reloads, 1);
+        assert_eq!(service.user_dictionary_snapshot().len(), 1);
+        let next = path.with_extension("next");
+        fs::write(
+            &next,
+            source("さくら\tSakura Input\tproper-noun\tproject2\n"),
+        )
+        .unwrap();
+        fs::rename(next, &path).unwrap();
+        for _ in 0..100 {
+            if watcher.stats().successful_reloads == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(service.user_dictionary_snapshot().len(), 1);
+        assert_eq!(watcher.stats().successful_reloads, 2);
+        watcher.stop().unwrap();
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -397,15 +398,17 @@ mod tests {
         .expect("watcher");
         assert_eq!(service.user_dictionary_snapshot().len(), 1);
 
+        let next = path.with_extension("next");
         fs::write(
-            &path,
+            &next,
             source(
                 "さくら\tSakura Input\tproper-noun\tproject\nこでっくす\tCodex\tproper-noun\ttool\n",
             ),
         )
         .expect("second generation");
+        fs::rename(next, &path).unwrap();
         for _ in 0..200 {
-            if service.user_dictionary_snapshot().len() == 2 {
+            if watcher.stats().successful_reloads >= 2 {
                 break;
             }
             thread::sleep(Duration::from_millis(5));

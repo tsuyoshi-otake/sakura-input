@@ -552,19 +552,6 @@ jobs:
             throw 'a test process survived its invocation'
           }
 
-      - name: Test real Pad password worker across process restart
-        shell: pwsh
-        run: |
-          cargo build --locked -p sakura-pad-worker --bin sakura_pad_session
-          if ($LASTEXITCODE -ne 0) { throw 'Pad session worker build failed' }
-          $env:SAKURA_PAD_SESSION_TEST_EXE = (Resolve-Path 'target/x86_64-pc-windows-msvc/debug/sakura_pad_session.exe').Path
-          try {
-            ./ci/run-test-quiet.ps1 -Name 'Pad real worker enrollment and save' -Command { cargo test --locked -p sakura-renderer --lib pad_protection::process_tests::real_worker_enroll_reopen_save_and_relock -- --ignored --exact --test-threads=1 }
-          } finally {
-            ./ci/check-process-clean.ps1 -RepositoryRoot $env:GITHUB_WORKSPACE
-            if ($LASTEXITCODE -ne 0) { throw 'a Pad test process survived its invocation' }
-          }
-
       # Keep --nocapture so a failure names the exact host-supported kernel
       # that disagreed with the scalar reference. Successful output remains
       # one PASS line like every other test gate. The filter is the module
@@ -635,6 +622,28 @@ jobs:
       # have broken builds that were green in debug. It is a gate, not a bonus.
       - name: Build release
         run: cargo build --workspace --release
+
+      - name: Verify desktop test inventory without running desktop tests
+        shell: pwsh
+        run: ./ci/desktop-test-inventory.ps1
+
+      # Reuse the shipped worker for the password/recovery tests. Debug
+      # key derivation can exhaust the per-request deadline on a busy runner.
+      - name: Run classified headless Pad worker tests
+        shell: pwsh
+        run: |
+          $env:SAKURA_PAD_SESSION_TEST_EXE = (Resolve-Path 'target/x86_64-pc-windows-msvc/release/sakura_pad_session.exe').Path
+          ./ci/desktop-test-inventory.ps1 -Action Headless
+
+      - name: Prove desktop inventory runners exited
+        if: always()
+        shell: pwsh
+        run: |
+          ./ci/check-process-clean.ps1 -RepositoryRoot $env:GITHUB_WORKSPACE
+          if ($LASTEXITCODE -ne 0) {
+            ./ci/check-process-clean.ps1 -RepositoryRoot $env:GITHUB_WORKSPACE -Terminate
+            throw 'a desktop inventory process survived its invocation'
+          }
 
       - name: Build the WOW64 text service
         run: cargo build --locked --release -p sakura-tsf --lib --target i686-pc-windows-msvc

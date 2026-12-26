@@ -36,6 +36,10 @@ impl Fixture {
             .position(|p| *p == AiProvider::OpenAi)
             .unwrap();
         select_combo(app.general.ai_provider, provider);
+        select_combo(
+            app.general.ai_auth,
+            enum_index(&AiAuth::ALL, AiAuth::Bearer),
+        );
         set_text(
             app.general.ai_endpoint,
             AiProvider::OpenAi.default_endpoint(),
@@ -166,6 +170,8 @@ struct Store {
     fail: Option<save::SaveStage>,
     calls: Vec<save::SaveStage>,
     credential_saved: bool,
+    credential_destination: Option<AiTextPreferences>,
+    preferences: Option<AiTextPreferences>,
     ai_model: Option<AiModel>,
 }
 
@@ -176,6 +182,8 @@ impl Store {
             fail,
             calls: Vec::new(),
             credential_saved: false,
+            credential_destination: None,
+            preferences: None,
             ai_model: None,
         }
     }
@@ -201,11 +209,13 @@ impl save::SettingsStore for Store {
     fn ai_preferences(&mut self, value: &AiTextPreferences) -> Result<(), String> {
         self.attempt(save::SaveStage::AiPreferences)?;
         self.ai_model = Some(value.model);
+        self.preferences = Some(value.clone());
         Ok(())
     }
-    fn api_key(&mut self, _: &str) -> Result<(), String> {
+    fn api_key(&mut self, preferences: &AiTextPreferences, _: &str) -> Result<(), String> {
         self.attempt(save::SaveStage::ApiKey)?;
         self.credential_saved = true;
+        self.credential_destination = Some(preferences.clone());
         Ok(())
     }
 }
@@ -254,12 +264,12 @@ fn oversized_api_key_prevents_every_write_and_keeps_the_saved_snapshot() {
 #[test]
 fn each_store_failure_reports_committed_uncertain_and_unattempted_settings() {
     use save::SaveStage::*;
-    let stages = [Configuration, AiTextKey, AiPreferences, ApiKey];
+    let stages = [Configuration, AiTextKey, ApiKey, AiPreferences];
     let labels = [
         "入力・変換の設定",
         "文章変換キー",
-        "AI文章変換の設定",
         "APIキー",
+        "AI文章変換の設定",
     ];
     for (index, stage) in stages.into_iter().enumerate() {
         let mut fixture = Fixture::new();
@@ -336,6 +346,73 @@ fn blank_api_key_is_preserved_and_reset_is_published_only_by_apply() {
         InputSupport::default()
     );
     assert_eq!(fixture.app.configuration, fixture.saved());
+}
+
+#[test]
+fn different_destination_never_receives_the_previous_key_on_blank_or_failed_save() {
+    use save::SaveStage::ApiKey;
+    let mut fixture = Fixture::new();
+    let mut store = Store::new(&fixture, None);
+    let first = "http://127.0.0.1:1234/v1";
+    let second = "http://127.0.0.1:1235/v1";
+    let endpoint = fixture.app.general.ai_endpoint;
+    let input = fixture.app.general.ai_api_key;
+    set_text(endpoint, first);
+    set_text(input, "dummy-first");
+    fixture.app.save_global_settings_to(&mut store).unwrap();
+    let original = store.credential_destination.clone();
+    assert_eq!(original.as_ref().unwrap().endpoint, first);
+    assert_eq!(store.preferences, original);
+
+    store.calls.clear();
+    fixture.app.save_global_settings_to(&mut store).unwrap();
+    assert!(!store.calls.contains(&ApiKey));
+    assert_eq!(store.credential_destination, original);
+    assert_eq!(store.preferences, original);
+
+    set_text(endpoint, second);
+    fixture.app.save_global_settings_to(&mut store).unwrap();
+    assert!(!store.calls.contains(&ApiKey));
+    assert_eq!(store.preferences.as_ref().unwrap().endpoint, second);
+    assert_eq!(store.credential_destination, original);
+
+    // A failed attempt to return to the bound destination must leave the
+    // current destination active, where the stored key does not match.
+    set_text(endpoint, first);
+    set_text(input, "dummy-replacement");
+    store.fail = Some(ApiKey);
+    assert!(fixture.app.save_global_settings_to(&mut store).is_err());
+    assert_eq!(store.preferences.as_ref().unwrap().endpoint, second);
+    assert_eq!(store.credential_destination, original);
+    assert_eq!(window_text(input), "dummy-replacement");
+
+    store.fail = None;
+    fixture.app.save_global_settings_to(&mut store).unwrap();
+    assert_eq!(store.preferences, store.credential_destination);
+}
+
+#[test]
+fn endpoint_and_auth_edits_discard_the_key_draft_and_no_auth_skips_key_save() {
+    let mut fixture = Fixture::new();
+    let input = fixture.app.general.ai_api_key;
+    set_text(input, "dummy-draft");
+    fixture
+        .app
+        .handle_command(fixture.app.general.ai_endpoint, EN_CHANGE as u16)
+        .unwrap();
+    assert!(window_text(input).is_empty());
+    let auth = fixture.app.general.ai_auth;
+    set_text(input, "dummy-draft");
+    select_combo(auth, enum_index(&AiAuth::ALL, AiAuth::None));
+    fixture
+        .app
+        .handle_command(auth, CBN_SELCHANGE as u16)
+        .unwrap();
+    assert!(window_text(input).is_empty());
+    set_text(input, "stale-hidden-draft");
+    let mut store = Store::new(&fixture, None);
+    fixture.app.save_global_settings_to(&mut store).unwrap();
+    assert!(!store.calls.contains(&save::SaveStage::ApiKey));
 }
 
 #[test]

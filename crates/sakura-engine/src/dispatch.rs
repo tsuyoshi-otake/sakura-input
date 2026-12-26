@@ -47,7 +47,7 @@ use sakura_core::{
     AppProfile, CandidateEvidence, CommitBridgeTail, ConversionCandidate, ConversionDiagnostics,
     ConversionMethod, ConversionOptions, ConversionSegment, EntryFlags, Input, InputMethod,
     NeuralRerankerScope, Preferences, SegmentTransform, ShiftSpaceBehavior, SpaceWidth,
-    SuggestAccept, TextSink,
+    SuggestAccept, TextSink, UserDictionary,
 };
 use sakura_ipc::debug_trace;
 use sakura_proto::{
@@ -82,12 +82,19 @@ use crate::ui;
 #[path = "space_nano.rs"]
 mod space_nano;
 
-/// Reported to a client that asks `Hello`. Not the protocol version (that is
-/// [`PROTOCOL_VERSION`], checked separately by `sakura_proto::decode_request`
-/// before a request ever reaches here) — this is the engine build itself,
-/// for diagnostics. There is no released engine yet to track compatibility
-/// against, so it simply mirrors the workspace version.
-const ENGINE_VERSION: [u16; 3] = [1, 0, 0];
+/// The diagnostic version in Hello is independent of the wire protocol.
+const ENGINE_VERSION: [u16; 3] = [
+    version_component(env!("CARGO_PKG_VERSION_MAJOR")),
+    version_component(env!("CARGO_PKG_VERSION_MINOR")),
+    version_component(env!("CARGO_PKG_VERSION_PATCH")),
+];
+
+const fn version_component(component: &str) -> u16 {
+    match u16::from_str_radix(component, 10) {
+        Ok(value) => value,
+        Err(_) => panic!("engine package version exceeds the Hello wire field"),
+    }
+}
 
 /// Why [`Dispatcher::new`] could not build itself from the shipped defaults.
 ///
@@ -2045,6 +2052,7 @@ pub(crate) fn take_conversion_lookup_count_for_test() -> u64 {
 struct SessionConversionInput<'a> {
     input: ConversionInput<'a>,
     raw_ascii: Option<&'a str>,
+    user_dictionary: Option<&'a UserDictionary>,
 }
 
 impl<'a> From<ConversionInput<'a>> for SessionConversionInput<'a> {
@@ -2052,6 +2060,7 @@ impl<'a> From<ConversionInput<'a>> for SessionConversionInput<'a> {
         Self {
             input,
             raw_ascii: None,
+            user_dictionary: None,
         }
     }
 }
@@ -2111,17 +2120,33 @@ fn with_session_conversion_input<'a, R>(
     let hint_refs: Vec<&str> = hints.iter().map(FixedStr::as_str).collect();
     #[cfg(test)]
     record_conversion_lookup_for_test();
-    if input.literal_policy == LiteralPolicy::Ranked {
-        conversion.with_conversion_input_bridge_hints(input, options, &hint_refs, bridge, consume)
-    } else {
-        conversion.with_conversion_input_bridge_hints(input, options, &hint_refs, None, consume)
-    }
+    conversion.with_conversion_using(
+        session_input.user_dictionary,
+        input,
+        options,
+        &hint_refs,
+        bridge.filter(|_| input.literal_policy == LiteralPolicy::Ranked),
+        consume,
+    )
 }
 
-/// Builds a classified conversion input from the session's staged exact
-/// surface. The caller must pass the reading slice that the selected segment
-/// actually owns; the class/policy remains the composition-level decision.
+/// The staged literal policy applies to whole-reading queries. The pinned
+/// dictionary also applies to any segment's shorter lookup reading.
 fn session_conversion_input<'a>(
+    session: &'a Session,
+    lookup_reading: &'a str,
+    full_span: bool,
+) -> SessionConversionInput<'a> {
+    let mut input = if full_span {
+        full_session_conversion_input(session, lookup_reading)
+    } else {
+        ConversionInput::ordinary(lookup_reading).into()
+    };
+    input.user_dictionary = session.conversion_user_dictionary();
+    input
+}
+
+fn full_session_conversion_input<'a>(
     session: &'a Session,
     lookup_reading: &'a str,
 ) -> SessionConversionInput<'a> {
@@ -2181,7 +2206,11 @@ fn session_conversion_input<'a>(
         && !raw.is_empty()
         && raw.is_ascii())
     .then_some(raw);
-    SessionConversionInput { input, raw_ascii }
+    SessionConversionInput {
+        input,
+        raw_ascii,
+        user_dictionary: None,
+    }
 }
 
 /// Input-aware one-slot conversion. The dictionary service keeps the slot
@@ -2221,7 +2250,8 @@ fn with_session_raw_conversion<'a, R>(
     let hint_refs: Vec<&str> = hints.iter().map(FixedStr::as_str).collect();
     #[cfg(test)]
     record_conversion_lookup_for_test();
-    conversion.with_raw_repair_conversion_input_hints(
+    conversion.with_raw_repair_conversion_using(
+        session_input.user_dictionary,
         input,
         plans,
         options,
@@ -4251,7 +4281,7 @@ fn apply_action(
                         _ => SegmentTransform::Katakana,
                     }
                 };
-                apply_transform(session, services, scratch, transform, out)?;
+                apply_transform(session, services, policy, scratch, transform, out)?;
             } else {
                 // With no input, NonConvert is the persistent input-mode
                 // cycle users expect from a Japanese keyboard.
@@ -4362,6 +4392,7 @@ fn apply_action(
                     ConversionTrigger {
                         is_space: key.code == KeyCode::Space,
                     },
+                    None,
                     out,
                 )?;
             }
@@ -4385,6 +4416,7 @@ fn apply_action(
                     ConversionTrigger {
                         is_space: key.code == KeyCode::Space,
                     },
+                    None,
                     out,
                 )?;
             }
@@ -4487,25 +4519,46 @@ fn apply_action(
         Action::CaretEnd => move_caret(session, services.table, scratch, CaretMove::End)?,
         Action::DeleteBack => apply_backspace(session, services.table, scratch)?,
         Action::DeleteForward => apply_delete_forward(session, services.table, scratch)?,
-        Action::TransformHiragana => {
-            apply_transform(session, services, scratch, SegmentTransform::Hiragana, out)?
-        }
-        Action::TransformKatakana => {
-            apply_transform(session, services, scratch, SegmentTransform::Katakana, out)?
-        }
+        Action::TransformHiragana => apply_transform(
+            session,
+            services,
+            policy,
+            scratch,
+            SegmentTransform::Hiragana,
+            out,
+        )?,
+        Action::TransformKatakana => apply_transform(
+            session,
+            services,
+            policy,
+            scratch,
+            SegmentTransform::Katakana,
+            out,
+        )?,
         Action::TransformHalfKatakana => apply_transform(
             session,
             services,
+            policy,
             scratch,
             SegmentTransform::HalfKatakana,
             out,
         )?,
-        Action::TransformFullAlnum => {
-            apply_transform(session, services, scratch, SegmentTransform::FullAlnum, out)?
-        }
-        Action::TransformHalfAlnum => {
-            apply_transform(session, services, scratch, SegmentTransform::HalfAlnum, out)?
-        }
+        Action::TransformFullAlnum => apply_transform(
+            session,
+            services,
+            policy,
+            scratch,
+            SegmentTransform::FullAlnum,
+            out,
+        )?,
+        Action::TransformHalfAlnum => apply_transform(
+            session,
+            services,
+            policy,
+            scratch,
+            SegmentTransform::HalfAlnum,
+            out,
+        )?,
         Action::UndoCommit => match session.undo_commit() {
             Some(surface) => {
                 if out.set_delete_before(surface.as_str()).is_err() {
@@ -4635,11 +4688,7 @@ fn commit_numbered_candidate(
                 &session.preedit.as_str()[range.clone()]
             };
             let full_span = raw_full || (range.start == 0 && range.end == session.preedit.len());
-            let input = if full_span {
-                session_conversion_input(session, reading)
-            } else {
-                ConversionInput::ordinary(reading).into()
-            };
+            let input = session_conversion_input(session, reading, full_span);
             let mut choose = |candidates: &[ConversionCandidate]| -> Result<Option<i16>, Overflow> {
                 if raw_full
                     && candidates.iter().any(|candidate| {
@@ -5237,7 +5286,7 @@ fn commit_staged_raw_conversion(
     out: &mut OutputBuf,
 ) -> Result<bool, Overflow> {
     let reading = session.preedit.as_str();
-    let input = session_conversion_input(session, reading);
+    let input = session_conversion_input(session, reading, true);
     let options = conversion_options(session, session.carry_right_id(), learning);
     let requested = session.segment_selection(session.focused_segment());
     let mut selected_text = FixedStr::<MAX_PREEDIT_BYTES>::new();
@@ -5467,11 +5516,7 @@ fn commit_converted_segments(
         let selection = session.segment_selection(index);
         let options = segment_conversion_options(session, context_right_id, learning, range.end);
         let full_span = range.start == 0 && range.end == session.preedit.len();
-        let input = if full_span {
-            session_conversion_input(session, reading)
-        } else {
-            ConversionInput::ordinary(reading).into()
-        };
+        let input = session_conversion_input(session, reading, full_span);
         let mut selected_surface = FixedStr::<MAX_PREEDIT_BYTES>::new();
         let mut render_candidate =
             |candidates: &[ConversionCandidate]| -> Result<Option<CommitSegmentMeta>, Overflow> {
@@ -5619,6 +5664,7 @@ fn begin_conversion(
     initial_selection: i16,
     previous_page: &[PredictionCandidate],
     trigger: ConversionTrigger,
+    reconversion_user_dictionary: Option<Arc<UserDictionary>>,
     out: &mut OutputBuf,
 ) -> Result<(), Overflow> {
     let long_conversion = if session.host_policy().allows_local_worker() {
@@ -5659,10 +5705,17 @@ fn begin_conversion(
     // admission decision and surface snapshot.
     session.stage_conversion_input(input_class, literal_policy, pending);
     let skip_dictionary_lookup = session.shifted_ascii && trigger.is_space;
+    let user_dictionary = reconversion_user_dictionary.or_else(|| {
+        if skip_dictionary_lookup {
+            None
+        } else {
+            conversion.map(ConversionService::user_dictionary_snapshot)
+        }
+    });
     let shifted_ascii_dictionary_hit = if skip_dictionary_lookup {
         false
     } else {
-        prepare_shifted_ascii_reading(session, conversion, input_class)?
+        prepare_shifted_ascii_reading(session, conversion, user_dictionary.as_deref(), input_class)?
     };
     match decide_shift_ascii_convert(ShiftAsciiConvertFacts {
         shifted_ascii: session.shifted_ascii,
@@ -5703,7 +5756,7 @@ fn begin_conversion(
     } else {
         None
     };
-    session.begin_conversion(options.skip_input_repair);
+    session.begin_conversion(options.skip_input_repair, user_dictionary);
     session.selected_candidate = initial_selection;
     let mut segments: FixedVec<ConversionSegment, MAX_SEGMENTS> = FixedVec::new();
     let mut selected_surface = FixedStr::<MAX_PREEDIT_BYTES>::new();
@@ -5719,7 +5772,7 @@ fn begin_conversion(
         match with_session_raw_conversion(
             service,
             learning,
-            session_conversion_input(session, session.preedit.as_str()),
+            session_conversion_input(session, session.preedit.as_str(), true),
             &raw_repair_plans,
             options,
             session.cross_commit_bridge(),
@@ -6056,7 +6109,7 @@ fn initial_segment_selections(
         let (selection, next_right_id, retain) = with_session_conversion_input(
             service,
             learning,
-            ConversionInput::ordinary(reading),
+            session_conversion_input(session, reading, false),
             options,
             bridge,
             |candidates, _| {
@@ -6113,6 +6166,7 @@ fn initial_segment_selections(
 fn prepare_shifted_ascii_reading(
     session: &mut Session,
     conversion: Option<&ConversionService>,
+    user_dictionary: Option<&UserDictionary>,
     input_class: ConversionInputClass,
 ) -> Result<bool, Overflow> {
     if !session.shifted_ascii || session.raw_input.is_empty() {
@@ -6126,7 +6180,12 @@ fn prepare_shifted_ascii_reading(
         || conversion
             .and_then(|service| {
                 let options = conversion_options(session, session.carry_right_id(), None);
-                with_session_candidates(service, None, reading.as_str(), options, |candidates| {
+                let input = SessionConversionInput {
+                    input: ConversionInput::ordinary(reading.as_str()),
+                    raw_ascii: None,
+                    user_dictionary,
+                };
+                with_session_candidates_input(service, None, input, options, |candidates| {
                     candidates.iter().any(|candidate| {
                         candidate
                             .segments()
@@ -6169,8 +6228,9 @@ fn build_reconversion(
     // Recover the reading before touching the session at all, so a failed
     // reverse scan leaves the live composition exactly as it was and the
     // caller's error reset never has partially-replaced state to clean up.
+    let user_dictionary = conversion.user_dictionary_snapshot();
     let recovered = conversion
-        .reconversion_reading(selected_text, scratch)
+        .reconversion_reading_using(&user_dictionary, selected_text, scratch)
         .map_err(|_| ErrorCode::Internal)?;
     if !recovered {
         scratch.clear();
@@ -6216,6 +6276,7 @@ fn build_reconversion(
         0,
         &[],
         ConversionTrigger::default(),
+        Some(user_dictionary),
         out,
     )
     .map_err(|_| ErrorCode::TooLarge)?;
@@ -6239,6 +6300,7 @@ fn build_reconversion(
 fn apply_transform(
     session: &mut Session,
     services: &KeyServices<'_>,
+    policy: ExecutionPolicy,
     scratch: &mut FixedStr<MAX_PREEDIT_BYTES>,
     transform: SegmentTransform,
     out: &mut OutputBuf,
@@ -6284,7 +6346,14 @@ fn apply_transform(
             out.beep = true;
             return Ok(());
         }
-        session.begin_conversion(repair_suppressed(session, services.learning));
+        let user_dictionary = services
+            .conversion
+            .filter(|_| policy.allows_dictionary_conversion())
+            .map(ConversionService::user_dictionary_snapshot);
+        session.begin_conversion(
+            repair_suppressed(session, services.learning),
+            user_dictionary,
+        );
     }
     session.apply_segment_transform(transform);
     Ok(())
@@ -7089,7 +7158,7 @@ fn render_staged_raw_repair(
     out: &mut OutputBuf,
 ) -> Result<bool, Overflow> {
     let reading = session.preedit.as_str();
-    let input = session_conversion_input(session, reading);
+    let input = session_conversion_input(session, reading, true);
     let options = conversion_options(session, session.carry_right_id(), learning);
     let focused = session.focused_segment();
     let requested = session.segment_selection(focused);
@@ -7392,11 +7461,7 @@ fn render_converted_segments(
         let requested_selection = session.segment_selection(index);
         let options = segment_conversion_options(session, context_right_id, learning, range.end);
         let full_span = range.start == 0 && range.end == session.preedit.len();
-        let input = if full_span {
-            session_conversion_input(session, reading)
-        } else {
-            ConversionInput::ordinary(reading).into()
-        };
+        let input = session_conversion_input(session, reading, full_span);
         let mut render_candidates = |candidates: &[ConversionCandidate]| -> Result<
             Option<(i16, usize, CommitSegmentMeta)>,
             Overflow,

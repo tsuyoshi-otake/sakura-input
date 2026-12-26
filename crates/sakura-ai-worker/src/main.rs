@@ -53,31 +53,41 @@ fn install_process_job() -> io::Result<()> {
 
 fn terminal(request: &Request, started: Instant, execution: openai::Execution) -> Response {
     let attempts = execution.attempts;
-    match execution.outcome {
-        openai::Outcome::Success(success) => Response {
-            id: request.id,
-            status: Status::Applied,
-            result: success.text,
-            model: success.model,
-            error_code: String::new(),
-            latency_ms: elapsed_ms(started),
-            input_tokens: success.input_tokens,
-            output_tokens: success.output_tokens,
-            cached_tokens: success.cached_tokens,
-            attempts,
-        },
-        openai::Outcome::Failure { status, code } => Response {
-            id: request.id,
-            status,
-            result: String::new(),
-            model: request.model.clone(),
-            error_code: code.to_owned(),
-            latency_ms: elapsed_ms(started),
-            input_tokens: 0,
-            output_tokens: 0,
-            cached_tokens: 0,
-            attempts,
-        },
+    let (status, error_code) = match execution.outcome {
+        openai::Outcome::Success(success) => {
+            return Response {
+                id: request.id,
+                status: Status::Applied,
+                result: success.text,
+                model: success.model,
+                error_code: String::new(),
+                latency_ms: elapsed_ms(started),
+                input_tokens: success.input_tokens,
+                output_tokens: success.output_tokens,
+                cached_tokens: success.cached_tokens,
+                attempts,
+            };
+        }
+        openai::Outcome::Failure { status, code } => (status, code.to_owned()),
+        openai::Outcome::RetryAfter { not_before_ms } => (
+            Status::ApiError,
+            format!(
+                "{}{not_before_ms}",
+                sakura_ai_proto::RETRY_AFTER_CODE_PREFIX
+            ),
+        ),
+    };
+    Response {
+        id: request.id,
+        status,
+        result: String::new(),
+        model: request.model.clone(),
+        error_code,
+        latency_ms: elapsed_ms(started),
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_tokens: 0,
+        attempts,
     }
 }
 

@@ -1,6 +1,120 @@
 use super::*;
 
 #[test]
+fn pad_task_timer_collects_result_when_post_message_fails() {
+    use windows::Win32::Foundation::E_FAIL;
+    use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, HWND_MESSAGE, PM_REMOVE};
+
+    struct MessageWindow(HWND);
+    impl Drop for MessageWindow {
+        fn drop(&mut self) {
+            // SAFETY: this test thread owns the window and its timer.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    // SAFETY: creates an invisible, message-only window on this thread.
+    let window = MessageWindow(unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            windows::core::w!("STATIC"),
+            PCWSTR::null(),
+            WS_CHILD,
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+        .expect("create message-only test window")
+    });
+    let (sender, receiver) = mpsc::channel();
+    let mut pending = Some(PadTask::new(receiver, PAD_TASK_BUDGET));
+    assert!(arm_pad_task_timer(window.0));
+    let attempts = Cell::new(0);
+    publish_pad_task_result(sender, 7, || {
+        attempts.set(attempts.get() + 1);
+        Err(E_FAIL.into())
+    });
+    assert_eq!(attempts.get(), 1);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut message = MSG::default();
+    loop {
+        // SAFETY: Windows writes to a live MSG on the window's owning thread.
+        if unsafe { PeekMessageW(&mut message, Some(window.0), WM_TIMER, WM_TIMER, PM_REMOVE) }
+            .as_bool()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Pad completion timer did not fire"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(message.wParam.0, PAD_TASK_POLL_TIMER);
+    assert_eq!(
+        poll_pad_task(&mut pending, Instant::now(), |&epoch| epoch == 7),
+        Some(Ok(7))
+    );
+    assert_eq!(poll_pad_task(&mut pending, Instant::now(), |_| true), None);
+}
+
+#[test]
+fn pad_task_wait_distinguishes_empty_disconnect_and_timeout() {
+    let (sender, receiver) = mpsc::channel::<u64>();
+    let mut pending = Some(PadTask::new(receiver, PAD_TASK_BUDGET));
+    assert_eq!(poll_pad_task(&mut pending, Instant::now(), |_| true), None);
+    assert!(pending.is_some());
+    drop(sender);
+    assert_eq!(
+        poll_pad_task(&mut pending, Instant::now(), |_| true),
+        Some(Err(PadTaskFailure::Disconnected))
+    );
+    assert!(pending.is_none());
+
+    let (sender, receiver) = mpsc::channel();
+    let task = PadTask::new(receiver, PAD_TASK_BUDGET);
+    let deadline = task.deadline;
+    let mut pending = Some(task);
+    assert_eq!(
+        poll_pad_task(&mut pending, deadline, |_| true),
+        Some(Err(PadTaskFailure::TimedOut))
+    );
+    assert!(pending.is_none());
+    publish_pad_task_result(sender, 7, || panic!("retired task must not post a wake"));
+}
+
+#[test]
+fn pad_task_cannot_publish_stale_or_expired_results() {
+    let (sender, receiver) = mpsc::channel();
+    let mut pending = Some(PadTask::new(receiver, PAD_TASK_BUDGET));
+    sender.send(6).unwrap();
+    assert_eq!(
+        poll_pad_task(&mut pending, Instant::now(), |&epoch| epoch == 7),
+        Some(Err(PadTaskFailure::Stale))
+    );
+    assert!(pending.is_none());
+
+    let (sender, receiver) = mpsc::channel();
+    let task = PadTask::new(receiver, PAD_TASK_BUDGET);
+    let deadline = task.deadline;
+    let mut pending = Some(task);
+    sender.send(7).unwrap();
+    assert_eq!(
+        poll_pad_task(&mut pending, deadline, |&epoch| epoch == 7),
+        Some(Err(PadTaskFailure::TimedOut))
+    );
+    assert!(pending.is_none());
+}
+
+#[test]
 fn settings_status_code_covers_method_lock_and_failure() {
     assert_eq!(pad_status_code(false, false, false, None, false), 1);
     assert_eq!(pad_status_code(true, true, false, None, false), 9);

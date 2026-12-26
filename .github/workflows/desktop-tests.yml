@@ -83,6 +83,10 @@ jobs:
             'crates/sakura-renderer/tests/watchdog_recovery.rs',
             'crates/sakura-renderer/tests/resource_budget.rs',
             'crates/sakura-renderer/tests/candidate_uia.rs',
+            'crates/sakura-renderer/src/memo_protection.rs',
+            'crates/sakura-renderer/src/pad_hardware.rs',
+            'crates/sakura-renderer/src/pad_protection.rs',
+            'ci/desktop-test-inventory.ps1',
             '.github/desktop-test-inventory.json',
             '.github/workflows/desktop-tests.yml'
           )
@@ -142,52 +146,14 @@ jobs:
           } catch { ($_ | Out-String) | Add-Content $raw; throw }
           finally { if ($input -and $input -ne [IntPtr]::Zero) { [void][SakuraDesktopProbe]::CloseDesktop($input) } }
 
-      - name: Inventory ignored tests from Cargo metadata
+      - name: Verify classified ignored test inventory
         run: |
           rustup show
           if ($LASTEXITCODE -ne 0) { throw 'pinned toolchain provisioning failed' }
           $cargo = (rustup.exe which cargo).Trim()
-          if (-not [IO.File]::Exists($cargo)) { throw 'cargo executable was not resolved' }
-          $metadataPath = Join-Path $env:SAKURA_DESKTOP_EVIDENCE 'cargo-metadata.json'
-          & $cargo metadata --locked --no-deps --format-version 1 1> $metadataPath 2> (Join-Path $env:SAKURA_DESKTOP_EVIDENCE 'cargo-metadata.stderr.log')
-          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed: $LASTEXITCODE" }
-          $metadata = Get-Content $metadataPath -Raw | ConvertFrom-Json
-          $manifest = Get-Content '.github/desktop-test-inventory.json' -Raw | ConvertFrom-Json
-          $selected = @($manifest.suites | Where-Object { $env:SAKURA_DESKTOP_MODE -in @('all', $_.mode) })
-          $observed = @()
-          foreach ($suite in $selected) {
-            $package = @($metadata.packages | Where-Object name -eq $suite.package)
-            if ($package.Count -ne 1) { throw "metadata package count for $($suite.package): $($package.Count)" }
-            $target = @($package[0].targets | Where-Object { $_.name -eq $suite.target -and $_.kind -contains $suite.kind })
-            if ($target.Count -ne 1) { throw "metadata target count for $($suite.package)/$($suite.target): $($target.Count)" }
-            $raw = Join-Path $env:SAKURA_DESKTOP_EVIDENCE "list-$($suite.id).cargo.raw.log"
-            $wrapper = Join-Path $env:SAKURA_DESKTOP_EVIDENCE "list-$($suite.id).wrapper.log"
-            [string[]]$selector = switch ($suite.kind) { 'lib' { @('--lib') }; 'bin' { @('--bin', $suite.target) }; 'test' { @('--test', $suite.target) }; default { throw "unsupported kind: $($suite.kind)" } }
-            [string[]]$release = if ($suite.release) { @('--release') } else { @() }
-            & ./ci/run-test-quiet.ps1 -Name "desktop inventory $($suite.id)" -Command {
-              & $cargo test --locked -p $suite.package @selector @release -- --list --ignored *> $raw
-              $exit = [int]$global:LASTEXITCODE; Get-Content $raw; $global:LASTEXITCODE = $exit
-            } *>&1 | Tee-Object -FilePath $wrapper
-            if ($LASTEXITCODE -ne 0) { throw "inventory failed: $($suite.id)" }
-            $names = @((Get-Content $raw) | ForEach-Object { if ($_ -match '^(.+): test$') { $Matches[1] } })
-            if (@($names | Sort-Object -Unique).Count -ne $names.Count) { throw "duplicate test identity: $($suite.id)" }
-            $expected = @($suite.tests)
-            $delta = @((Compare-Object ($expected | Sort-Object) ($names | Sort-Object)))
-            if ($delta.Count) { throw "ignored inventory drift for $($suite.id): $($delta | Out-String)" }
-            $observed += [ordered]@{ id=$suite.id; package=$suite.package; target=$suite.target; kind=$suite.kind; release=$suite.release; tests=$names }
-          }
-          $settingsSuites = @($observed | Where-Object id -eq 'settings-user32')
-          $settingsCount = @($settingsSuites.tests).Count
-          $rendererSuites = @($observed | Where-Object { $_.id -ne 'settings-user32' })
-          $rendererNames = @($rendererSuites.tests)
-          $excludedCount = @($rendererNames | Where-Object { $_ -eq 'the_pad_stays_open_for_a_look' }).Count
-          $rendererCount = @($rendererNames | Where-Object { $_ -ne 'the_pad_stays_open_for_a_look' }).Count
-          if ($env:SAKURA_DESKTOP_MODE -in @('all','settings') -and $settingsCount -ne 21) { throw "expected 21 settings tests; got $settingsCount" }
-          if ($env:SAKURA_DESKTOP_MODE -in @('all','renderer') -and $excludedCount -ne 1) { throw "expected the manual renderer exclusion once; got $excludedCount" }
-          if ($env:SAKURA_DESKTOP_MODE -in @('all','renderer') -and $rendererCount -ne 10) { throw "expected 10 automatic renderer tests; got $rendererCount" }
-          [ordered]@{ schema=1; commit=$env:GITHUB_SHA; mode=$env:SAKURA_DESKTOP_MODE; suites=$observed;
-            excluded=@([ordered]@{ identity='the_pad_stays_open_for_a_look'; reason='manual design review harness; default duration is 900 seconds' }) } |
-            ConvertTo-Json -Depth 8 | Set-Content (Join-Path $env:SAKURA_DESKTOP_EVIDENCE 'inventory.json') -Encoding utf8
+          if ($LASTEXITCODE -ne 0 -or -not [IO.File]::Exists($cargo)) { throw 'cargo executable was not resolved' }
+          ./ci/desktop-test-inventory.ps1 -Cargo $cargo -Mode $env:SAKURA_DESKTOP_MODE -EvidenceDirectory $env:SAKURA_DESKTOP_EVIDENCE
+
 
       - name: Build renderer desktop prerequisites
         if: env.SAKURA_DESKTOP_MODE == 'all' || env.SAKURA_DESKTOP_MODE == 'renderer'
@@ -202,6 +168,9 @@ jobs:
           $cargo = (rustup.exe which cargo).Trim()
           & $cargo build --locked --workspace *> (Join-Path $env:SAKURA_DESKTOP_EVIDENCE 'cargo-build-debug.raw.log')
           if ($LASTEXITCODE -ne 0) { throw "debug workspace build failed: $LASTEXITCODE" }
+          $worker = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\debug\sakura_pad_session.exe'
+          if (-not [IO.File]::Exists($worker)) { throw "Pad session worker missing: $worker" }
+          "SAKURA_PAD_SESSION_TEST_EXE=$worker" | Add-Content $env:GITHUB_ENV -Encoding utf8
           & $cargo build --locked -p sakura-engine -p sakura-renderer --release *> (Join-Path $env:SAKURA_DESKTOP_EVIDENCE 'cargo-build-release.raw.log')
           if ($LASTEXITCODE -ne 0) { throw "release renderer prerequisites failed: $LASTEXITCODE" }
           "SAKURA_PHASE1_DICTIONARY=$dictionary" | Add-Content $env:GITHUB_ENV -Encoding utf8
@@ -210,52 +179,9 @@ jobs:
       - name: Run selected desktop tests serially
         run: |
           $cargo = (rustup.exe which cargo).Trim()
-          $manifest = Get-Content '.github/desktop-test-inventory.json' -Raw | ConvertFrom-Json
-          $selected = @($manifest.suites | Where-Object { $env:SAKURA_DESKTOP_MODE -in @('all', $_.mode) })
-          $result = [Collections.Generic.List[object]]::new()
-          $resultPath = Join-Path $env:SAKURA_DESKTOP_EVIDENCE 'results.json'
-          function Write-DesktopResults([Collections.Generic.List[object]]$Records) {
-            [ordered]@{ schema=1; commit=$env:GITHUB_SHA; mode=$env:SAKURA_DESKTOP_MODE;
-              count=$Records.Count; results=@($Records | ForEach-Object { $_ }) } |
-              ConvertTo-Json -Depth 6 | Set-Content $resultPath -Encoding utf8
-          }
-          Write-DesktopResults $result
-          $sequence = 0
-          foreach ($suite in $selected) {
-            [string[]]$selector = switch ($suite.kind) { 'lib' { @('--lib') }; 'bin' { @('--bin', $suite.target) }; 'test' { @('--test', $suite.target) }; default { throw "unsupported kind: $($suite.kind)" } }
-            [string[]]$release = if ($suite.release) { @('--release') } else { @() }
-            foreach ($identity in @($suite.tests | Where-Object { $_ -notin @($manifest.excluded.identity) })) {
-              $sequence++
-              $slug = '{0:d3}-{1}' -f $sequence, ($identity -replace '[^A-Za-z0-9_.-]', '_')
-              $raw = Join-Path $env:SAKURA_DESKTOP_EVIDENCE "$slug.cargo.raw.log"
-              $wrapper = Join-Path $env:SAKURA_DESKTOP_EVIDENCE "$slug.wrapper.log"
-              $name = "desktop $($suite.mode) $identity"
-              $started = [DateTime]::UtcNow
-              & ./ci/run-test-quiet.ps1 -Name $name -Command {
-                & $cargo test --locked -p $suite.package @selector @release $identity -- --exact --ignored --show-output --test-threads=1 *> $raw
-                $exit = [int]$global:LASTEXITCODE; Get-Content $raw; $global:LASTEXITCODE = $exit
-              } *>&1 | Tee-Object -FilePath $wrapper
-              $testExit = [int]$LASTEXITCODE
-              $wrapperLines = @((Get-Content $wrapper) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-              if ($testExit -ne 0) { throw "desktop test failed: $identity (exit $testExit)" }
-              if ($wrapperLines.Count -ne 1 -or $wrapperLines[0] -ne "PASS: $name") { throw "quiet wrapper proof failed: $identity" }
-              $cargoLines = Get-Content $raw
-              $identityCount = @($cargoLines | Where-Object { $_ -match ('^test ' + [regex]::Escape($identity) + ' \.\.\. ok$') }).Count
-              $summaryCount = @($cargoLines | Where-Object { $_ -match '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; .+ finished in ' }).Count
-              if ($identityCount -ne 1 -or $summaryCount -ne 1) { throw "exact-one proof failed for ${identity}: identity=$identityCount summary=$summaryCount" }
-              $processLog = Join-Path $env:SAKURA_DESKTOP_EVIDENCE "$slug.process-clean.log"
-              & ./ci/check-process-clean.ps1 -RepositoryRoot $env:GITHUB_WORKSPACE *>&1 | Tee-Object -FilePath $processLog
-              if ($LASTEXITCODE -ne 0) {
-                & ./ci/check-process-clean.ps1 -RepositoryRoot $env:GITHUB_WORKSPACE -Terminate *>&1 | Tee-Object -FilePath $processLog -Append
-                & ./ci/check-process-clean.ps1 -RepositoryRoot $env:GITHUB_WORKSPACE *>&1 | Tee-Object -FilePath $processLog -Append
-                if ($LASTEXITCODE -ne 0) { throw "desktop process survived: $identity" }
-                throw "desktop test leaked a process and required termination: $identity"
-              }
-              $result.Add([ordered]@{ sequence=$sequence; mode=$suite.mode; suite=$suite.id; identity=$identity;
-                passed=1; failed=0; elapsed_seconds=([DateTime]::UtcNow-$started).TotalSeconds })
-              Write-DesktopResults $result
-            }
-          }
+          if ($LASTEXITCODE -ne 0 -or -not [IO.File]::Exists($cargo)) { throw 'cargo executable was not resolved' }
+          ./ci/desktop-test-inventory.ps1 -Action Desktop -Cargo $cargo -Mode $env:SAKURA_DESKTOP_MODE -EvidenceDirectory $env:SAKURA_DESKTOP_EVIDENCE
+
 
       - name: Prove process exit and clean task-owned state
         if: always()

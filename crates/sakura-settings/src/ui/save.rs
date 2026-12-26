@@ -11,8 +11,9 @@ impl ApiKeyDraft {
     pub(super) fn new(value: String) -> Result<Self, String> {
         let draft = Self(value);
         if !draft.0.trim().is_empty() {
-            user_preferences::validate_api_key(&draft.0)
-                .map_err(|_| "APIキーが長すぎます。入力内容を確認してください。".to_owned())?;
+            user_preferences::validate_api_key(&draft.0).map_err(|_| {
+                "APIキーに使用できない文字が含まれているか、長すぎます。".to_owned()
+            })?;
         }
         Ok(draft)
     }
@@ -38,7 +39,7 @@ pub(super) trait SettingsStore {
     fn configuration(&mut self, document: &mut ConfigurationDocument) -> Result<(), String>;
     fn ai_text_key(&mut self, value: AiTextKey) -> Result<(), String>;
     fn ai_preferences(&mut self, value: &AiTextPreferences) -> Result<(), String>;
-    fn api_key(&mut self, value: &str) -> Result<(), String>;
+    fn api_key(&mut self, preferences: &AiTextPreferences, value: &str) -> Result<(), String>;
 }
 
 pub(super) struct NativeSettingsStore<'a> {
@@ -57,8 +58,8 @@ impl SettingsStore for NativeSettingsStore<'_> {
     fn ai_preferences(&mut self, value: &AiTextPreferences) -> Result<(), String> {
         user_preferences::write_ai_text_preferences(value).map_err(|e| e.to_string())
     }
-    fn api_key(&mut self, value: &str) -> Result<(), String> {
-        user_preferences::write_api_key(value).map_err(|e| e.to_string())
+    fn api_key(&mut self, preferences: &AiTextPreferences, value: &str) -> Result<(), String> {
+        user_preferences::write_api_key(preferences, value).map_err(|e| e.to_string())
     }
 }
 
@@ -66,18 +67,11 @@ impl SettingsStore for NativeSettingsStore<'_> {
 pub(super) enum SaveStage {
     Configuration,
     AiTextKey,
-    AiPreferences,
     ApiKey,
+    AiPreferences,
 }
 
 impl SaveStage {
-    const ALL: [Self; 4] = [
-        Self::Configuration,
-        Self::AiTextKey,
-        Self::AiPreferences,
-        Self::ApiKey,
-    ];
-
     fn label(self) -> &'static str {
         match self {
             Self::Configuration => "入力・変換の設定",
@@ -97,7 +91,12 @@ pub(super) struct SaveFailure {
 
 impl fmt::Display for SaveFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let stages = &SaveStage::ALL[..if self.writes_api_key { 4 } else { 3 }];
+        use SaveStage::{AiPreferences, AiTextKey, ApiKey, Configuration};
+        let stages: &[SaveStage] = if self.writes_api_key {
+            &[Configuration, AiTextKey, ApiKey, AiPreferences]
+        } else {
+            &[Configuration, AiTextKey, AiPreferences]
+        };
         let failed = stages
             .iter()
             .position(|stage| *stage == self.stage)
@@ -125,7 +124,11 @@ impl PreparedSave {
         saved: &mut ConfigurationDocument,
         store: &mut impl SettingsStore,
     ) -> Result<(), SaveFailure> {
-        let writes_api_key = !self.api_key.0.trim().is_empty();
+        let writes_api_key = !self.api_key.0.trim().is_empty()
+            && self
+                .ai_preferences
+                .provider
+                .uses_api_key(self.ai_preferences.auth);
         let failure = |stage, detail| SaveFailure {
             stage,
             writes_api_key,
@@ -139,14 +142,16 @@ impl PreparedSave {
         store
             .ai_text_key(self.ai_text_key)
             .map_err(|e| failure(SaveStage::AiTextKey, e))?;
+        if writes_api_key {
+            // A failed replacement must not publish the new destination, even
+            // if its previously bound key still exists from an earlier save.
+            store
+                .api_key(&self.ai_preferences, &self.api_key.0)
+                .map_err(|e| failure(SaveStage::ApiKey, e))?;
+        }
         store
             .ai_preferences(&self.ai_preferences)
             .map_err(|e| failure(SaveStage::AiPreferences, e))?;
-        if writes_api_key {
-            store
-                .api_key(&self.api_key.0)
-                .map_err(|e| failure(SaveStage::ApiKey, e))?;
-        }
         Ok(())
     }
 }

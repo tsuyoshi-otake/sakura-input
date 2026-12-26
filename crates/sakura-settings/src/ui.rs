@@ -90,19 +90,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
     TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON,
     BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON, BS_TYPEMASK, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
-    ES_MULTILINE, ES_PASSWORD, ES_READONLY, ES_WANTRETURN, GWLP_USERDATA, GWL_STYLE, GW_CHILD,
-    GW_ENABLEDPOPUP, GW_HWNDNEXT, GW_OWNER, ICON_BIG, ICON_SMALL, IDC_ARROW, IDYES, IMAGE_ICON,
-    LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT,
-    LB_SETCURSEL, LR_LOADFROMFILE, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
-    MB_YESNO, MSG, SMTO_ABORTIFHUNG, SPI_GETHIGHCONTRAST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_NOTIFY, WM_SETFONT, WM_SETICON,
-    WM_SETTINGCHANGE, WM_THEMECHANGED, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_GROUP, WS_HSCROLL, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CW_USEDEFAULT, EN_CHANGE, EN_KILLFOCUS,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, ES_WANTRETURN,
+    GWLP_USERDATA, GWL_STYLE, GW_CHILD, GW_ENABLEDPOPUP, GW_HWNDNEXT, GW_OWNER, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IDYES, IMAGE_ICON, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
+    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LR_LOADFROMFILE, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SMTO_ABORTIFHUNG,
+    SPI_GETHIGHCONTRAST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SETTINGCHANGE, WM_THEMECHANGED, WNDCLASSW,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_GROUP,
+    WS_HSCROLL, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 #[cfg(test)]
@@ -1187,6 +1188,7 @@ impl App {
         }
         if source == self.general.ai_provider && notification == CBN_SELCHANGE as u16 {
             let provider = self.selected_ai_provider()?;
+            set_text(self.general.ai_api_key, "");
             set_text(self.general.ai_endpoint, provider.default_endpoint());
             select_combo(
                 self.general.ai_auth,
@@ -1197,14 +1199,26 @@ impl App {
         }
         if source == self.general.ai_auth && notification == CBN_SELCHANGE as u16 {
             let provider = self.selected_ai_provider()?;
+            set_text(self.general.ai_api_key, "");
             self.refresh_ai_provider_controls(provider);
             return Ok(());
         }
-        if source == self.general.ai_api_key_clear {
-            if confirm("保存済みのAI APIキーを削除しますか？") {
-                user_preferences::clear_api_key().map_err(display)?;
+        if source == self.general.ai_endpoint {
+            if notification == EN_CHANGE as u16 {
                 set_text(self.general.ai_api_key, "");
+                set_text(self.general.ai_api_key_status, "Endpointを編集中です。");
+            } else if notification == EN_KILLFOCUS as u16 {
                 self.refresh_ai_provider_controls(self.selected_ai_provider()?);
+            }
+            return Ok(());
+        }
+        if source == self.general.ai_api_key_clear {
+            if confirm("別の送信先や旧版のものも含め、保存済みのAI APIキーを削除しますか？")
+            {
+                let result = user_preferences::clear_api_key();
+                self.refresh_ai_provider_controls(self.selected_ai_provider()?);
+                result.map_err(display)?;
+                set_text(self.general.ai_api_key, "");
                 self.set_status("保存済みのAI APIキーを削除しました。");
             }
             return Ok(());
@@ -1861,11 +1875,10 @@ impl App {
     ) -> Result<(), String> {
         let prepared = self.prepare_global_settings()?;
         let provider = prepared.ai_preferences.provider;
-        prepared
-            .persist(&mut self.configuration, store)
-            .map_err(display)?;
-        set_text(self.general.ai_api_key, "");
+        let result = prepared.persist(&mut self.configuration, store);
         self.refresh_ai_provider_controls(provider);
+        result.map_err(display)?;
+        set_text(self.general.ai_api_key, "");
         self.set_status("既定の設定を保存しました。");
         Ok(())
     }
@@ -1936,7 +1949,12 @@ impl App {
             return Err("このモデルはEffortのnoneに未対応です。".to_owned());
         }
         configuration.preferences.normalizer = self.normalizer_from_controls()?;
-        let api_key = save::ApiKeyDraft::new(window_text(self.general.ai_api_key))?;
+        let key_text = if ai_provider.uses_api_key(ai_preferences.auth) {
+            window_text(self.general.ai_api_key)
+        } else {
+            String::new()
+        };
+        let api_key = save::ApiKeyDraft::new(key_text)?;
         Ok(save::PreparedSave {
             configuration,
             ai_text_key,
@@ -2055,20 +2073,28 @@ impl App {
     }
 
     fn refresh_ai_provider_controls(&self, provider: AiProvider) {
+        use user_preferences::ApiKeyStatus;
+
         let subscription = provider == AiProvider::ChatGptCodex;
-        let auth = enum_from_index(&AiAuth::ALL, combo_index(self.general.ai_auth), "認証")
-            .unwrap_or_default();
+        let auth = enum_from_index(&AiAuth::ALL, combo_index(self.general.ai_auth), "認証").ok();
+        #[cfg(not(test))]
+        let credential = auth.and_then(|auth| {
+            user_preferences::api_key_status(provider, &window_text(self.general.ai_endpoint), auth)
+                .ok()
+        });
+        #[cfg(test)]
+        let credential = Some(ApiKeyStatus::Missing);
         // SAFETY: every HWND belongs to this live settings window.
         unsafe {
             let _ = EnableWindow(self.general.ai_endpoint, !subscription);
             let _ = EnableWindow(self.general.ai_auth, !subscription);
             let _ = EnableWindow(
                 self.general.ai_api_key,
-                !subscription && auth != AiAuth::None,
+                auth.is_some_and(|auth| provider.uses_api_key(auth)),
             );
             let _ = EnableWindow(
                 self.general.ai_api_key_clear,
-                !subscription && user_preferences::api_key_is_saved(),
+                credential != Some(ApiKeyStatus::Missing),
             );
             let _ = EnableWindow(self.general.ai_service_tier, !subscription);
         }
@@ -2078,12 +2104,18 @@ impl App {
             } else {
                 "Codex CLIが見つかりません。インストール後に利用できます。"
             }
-        } else if auth == AiAuth::None {
+        } else if auth == Some(AiAuth::None) {
             "この設定ではAPIキーを送信しません。"
-        } else if user_preferences::api_key_is_saved() {
-            "APIキーはWindows資格情報マネージャーに保存済みです。"
         } else {
-            "APIキーは未設定です。空欄のまま保存しても既存値は変更しません。"
+            match credential {
+                Some(ApiKeyStatus::Matches) => "この送信先のAPIキーは保存済みです。空欄で保持します。",
+                Some(ApiKeyStatus::Missing | ApiKeyStatus::DifferentDestination) =>
+                    "この送信先のAPIキーを入力して保存してください。",
+                Some(ApiKeyStatus::Legacy) =>
+                    "旧版のキーは送信先が不明です。送信先を確認し、キーを再入力して保存してください。",
+                Some(ApiKeyStatus::Invalid) | None =>
+                    "APIキーを確認できません。保管状態を確認し、キーを入力して保存してください。",
+            }
         };
         set_text(self.general.ai_api_key_status, status);
     }
@@ -2523,13 +2555,9 @@ impl App {
             .cloned()
             .ok_or_else(|| "選択した辞書項目は存在しません。".to_owned())?;
         let replacement = self.dictionary_entry_from_controls()?;
-        self.dictionary = user_dictionary::update(
-            &self.dictionary_path,
-            &original.reading,
-            &original.surface,
-            replacement,
-        )
-        .map_err(display)?;
+        self.dictionary =
+            user_dictionary::update_selected(&self.dictionary_path, &original, replacement)
+                .map_err(display)?;
         self.populate_dictionary();
         self.set_status("ユーザー辞書の項目を更新しました。");
         Ok(())
@@ -2544,8 +2572,7 @@ impl App {
             .cloned()
             .ok_or_else(|| "選択した辞書項目は存在しません。".to_owned())?;
         self.dictionary =
-            user_dictionary::delete(&self.dictionary_path, &entry.reading, &entry.surface)
-                .map_err(display)?;
+            user_dictionary::delete_selected(&self.dictionary_path, &entry).map_err(display)?;
         self.populate_dictionary();
         self.set_status("ユーザー辞書の項目を削除しました。");
         Ok(())
