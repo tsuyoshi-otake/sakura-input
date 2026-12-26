@@ -1,5 +1,5 @@
 {
-  "schema": 1,
+  "schema": 2,
   "suites": [
     {
       "id": "settings-user32",
@@ -8,28 +8,33 @@
       "target": "settings_topic_user32",
       "kind": "test",
       "release": false,
-      "tests": [
-        "apply_persists_preferences_across_a_user32_relaunch",
-        "conversion_category_click_normalizes_to_segment_controls",
-        "dictionary_topic_click_shows_only_the_selected_dictionary_group",
-        "dpi_change_reflows_atok_property_sheet_grid_without_clipping",
-        "escape_cancel_discards_unapplied_preferences",
-        "input_assist_topic_click_shows_only_input_assist_controls",
-        "input_method_radio_controls_are_physical_and_persist_to_the_engine_config",
-        "input_support_topic_click_shows_prediction_assistance_controls",
-        "input_tree_click_shows_only_selected_conversion_controls",
-        "learning_and_update_topics_are_discoverable_and_clickable",
-        "normalizer_controls_are_discoverable_clickable_and_apply_persists_values",
-        "normalizer_reset_is_separate_from_its_group_and_restores_only_normalizer",
-        "notation_style_preset_writes_both_pages_and_persists",
-        "profile_topic_click_shows_only_profile_controls_and_keeps_status_out_of_actions",
-        "second_settings_launch_activates_the_existing_window",
-        "tab_focus_order_skips_hidden_topics_and_ends_at_actions",
-        "theme_combo_updates_input_tree_colors_through_user32",
-        "visual::capture_initial_compact_settings",
-        "visual::capture_native_settings_pages",
-        "visual::capture_settings_layout_matrix",
-        "visual::native_tabs_expose_selected_names_and_keyboard_focus_to_uia"
+      "groups": [
+        {
+          "classification": "desktop",
+          "tests": [
+            "apply_persists_preferences_across_a_user32_relaunch",
+            "conversion_category_click_normalizes_to_segment_controls",
+            "dictionary_topic_click_shows_only_the_selected_dictionary_group",
+            "dpi_change_reflows_atok_property_sheet_grid_without_clipping",
+            "escape_cancel_discards_unapplied_preferences",
+            "input_assist_topic_click_shows_only_input_assist_controls",
+            "input_method_radio_controls_are_physical_and_persist_to_the_engine_config",
+            "input_support_topic_click_shows_prediction_assistance_controls",
+            "input_tree_click_shows_only_selected_conversion_controls",
+            "learning_and_update_topics_are_discoverable_and_clickable",
+            "normalizer_controls_are_discoverable_clickable_and_apply_persists_values",
+            "normalizer_reset_is_separate_from_its_group_and_restores_only_normalizer",
+            "notation_style_preset_writes_both_pages_and_persists",
+            "profile_topic_click_shows_only_profile_controls_and_keeps_status_out_of_actions",
+            "second_settings_launch_activates_the_existing_window",
+            "tab_focus_order_skips_hidden_topics_and_ends_at_actions",
+            "theme_combo_updates_input_tree_colors_through_user32",
+            "visual::capture_initial_compact_settings",
+            "visual::capture_native_settings_pages",
+            "visual::capture_settings_layout_matrix",
+            "visual::native_tabs_expose_selected_names_and_keyboard_focus_to_uia"
+          ]
+        }
       ]
     },
     {
@@ -39,8 +44,38 @@
       "target": "sakura_renderer",
       "kind": "lib",
       "release": false,
-      "tests": [
-        "indicator::tests::repositioning_moves_a_visible_bar_and_leaves_a_hidden_one_alone"
+      "groups": [
+        {
+          "classification": "desktop",
+          "tests": [
+            "indicator::tests::repositioning_moves_a_visible_bar_and_leaves_a_hidden_one_alone"
+          ]
+        },
+        {
+          "classification": "headless-worker",
+          "tests": [
+            "memo_protection::tests::real_worker_memo_scope_round_trip_and_rejection",
+            "memo_protection::tests::real_worker_recovery_key_round_trip_and_rejection",
+            "memo_protection::tests::real_worker_v3_memo_prf_and_recovery_routes",
+            "pad_protection::process_tests::real_worker_enroll_reopen_save_and_relock",
+            "pad_protection::process_tests::real_worker_hardware_v3_requires_selected_factors_and_recovers",
+            "pad_protection::process_tests::real_worker_hardware_v4_cutover_preserves_document_scope",
+            "pad_protection::process_tests::real_worker_password_change_preserves_recovery_and_rejects_old_replay",
+            "pad_protection::process_tests::real_worker_recovery_prepare_confirm_reopen_and_save",
+            "pad_protection::process_tests::real_worker_v1_envelope_rejects_recovery_route",
+            "pad_protection::process_tests::real_worker_v4_memo_then_whole_pad_preserves_independent_scope",
+            "pad_protection::process_tests::real_worker_whole_pad_and_memo_require_independent_passwords"
+          ]
+        },
+        {
+          "classification": "hardware",
+          "reason": "Connected YubiKey 5 and interactive Windows desktop. The real protection flows also use the Pad session worker.",
+          "tests": [
+            "memo_protection::tests::physical_yubikey5_seals_and_reopens_isolated_memo",
+            "pad_hardware::tests::physical_yubikey5_pad_prf_enroll_and_reopen",
+            "pad_protection::process_tests::physical_yubikey5_seals_and_reopens_isolated_whole_pad"
+          ]
+        }
       ]
     },
     {
@@ -50,10 +85,59 @@
       "target": "pad_ui",
       "kind": "test",
       "release": false,
-      "tests": [
-        "the_pad_splits_above_the_breakpoint_and_folds_below_it",
-        "the_pad_stays_open_for_a_look",
-        "typing_into_a_fresh_pad_puts_the_memo_in_the_list"
+      "groups": [
+        {
+          "classification": "desktop",
+          "tests": [
+            "a_title_edited_just_before_a_failed_copy_survives_restart",
+            "a_title_edited_just_before_shutdown_survives_restart",
+            "a_title_edited_just_before_switching_memos_survives_restart",
+            "dark_enrollment_restores_a_resized_pad_on_cancel",
+            "enrollment_prompt_can_cancel_without_cutover",
+            "long_pad_fixture_keeps_watch_feed_alive",
+            "migrated_protected_pad_starts_and_reopens_without_legacy_text",
+            "only_whole_pad_offers_enrollment_and_hides_unused_password_fields",
+            "renaming_a_scrolled_title_preserves_selection_and_scroll",
+            "settings_protection_and_lock_messages_route_to_isolated_pad",
+            "settings_registered_message_opens_pad_in_isolated_renderer",
+            "the_pad_splits_above_the_breakpoint_and_folds_below_it",
+            "typing_into_a_fresh_pad_puts_the_memo_in_the_list",
+            "v4_draft_survives_forced_exit_and_can_be_deferred_then_restored"
+          ]
+        },
+        {
+          "classification": "desktop-worker",
+          "tests": [
+            "cancelling_whole_pad_recovery_key_display_restores_legacy_writer",
+            "host_suspend_masks_unlocked_whole_pad_before_reopen",
+            "legacy_memo_totp_still_gates_password_unlock_until_code",
+            "legacy_memo_unlocks_with_password_or_recovery_without_new_settings",
+            "one_locked_memo_hides_its_title_from_native_controls_and_search",
+            "session_lock_removes_unlocked_protected_memo_hwnds",
+            "v3_draft_requires_password_before_choice_and_restores_after_forced_exit",
+            "v4_memo_can_add_whole_pad_protection_after_cancelled_attempt",
+            "whole_pad_enrollment_polls_when_completion_posts_are_lost",
+            "whole_pad_password_change_rejects_old_password_and_preserves_memo",
+            "whole_pad_password_change_requires_fresh_totp_before_rewrap",
+            "whole_pad_recovery_key_is_confirmed_before_cutover_and_unlocks_after_reopen",
+            "whole_pad_totp_setup_gates_password_unlock_until_code",
+            "windows_lock_clears_unconfirmed_whole_pad_recovery_key"
+          ]
+        },
+        {
+          "classification": "hardware",
+          "reason": "Connected YubiKey 5, Pad session worker, and interactive Windows desktop.",
+          "tests": [
+            "physical_yubikey5_whole_pad_ui_enroll_and_unlock"
+          ]
+        },
+        {
+          "classification": "manual",
+          "reason": "Manual design review harness. The default duration is 900 seconds.",
+          "tests": [
+            "the_pad_stays_open_for_a_look"
+          ]
+        }
       ]
     },
     {
@@ -63,11 +147,16 @@
       "target": "candidate_detail_uia",
       "kind": "test",
       "release": false,
-      "tests": [
-        "appearance_switch_repaints_a_visible_candidate_popup",
-        "history_delete_uses_typed_index_keeps_popup_until_next_ui_state_and_never_activates",
-        "mode_indicator_is_horizontal_nonactivating_and_repaints_light_and_dark",
-        "selected_detail_is_fresh_complete_and_noninteractive_over_an_owned_pipe"
+      "groups": [
+        {
+          "classification": "desktop",
+          "tests": [
+            "appearance_switch_repaints_a_visible_candidate_popup",
+            "history_delete_uses_typed_index_keeps_popup_until_next_ui_state_and_never_activates",
+            "mode_indicator_is_horizontal_nonactivating_and_repaints_light_and_dark",
+            "selected_detail_is_fresh_complete_and_noninteractive_over_an_owned_pipe"
+          ]
+        }
       ]
     },
     {
@@ -77,8 +166,13 @@
       "target": "watchdog_recovery",
       "kind": "test",
       "release": false,
-      "tests": [
-        "a_killed_engine_comes_back_only_when_the_renderer_is_watching"
+      "groups": [
+        {
+          "classification": "desktop",
+          "tests": [
+            "a_killed_engine_comes_back_only_when_the_renderer_is_watching"
+          ]
+        }
       ]
     },
     {
@@ -88,8 +182,13 @@
       "target": "resource_budget",
       "kind": "test",
       "release": true,
-      "tests": [
-        "renderer_with_candidates_stays_within_its_footprint_budget"
+      "groups": [
+        {
+          "classification": "desktop",
+          "tests": [
+            "renderer_with_candidates_stays_within_its_footprint_budget"
+          ]
+        }
       ]
     },
     {
@@ -99,15 +198,14 @@
       "target": "candidate_uia",
       "kind": "test",
       "release": true,
-      "tests": [
-        "popup_follows_caret_pages_selects_by_digit_and_exposes_uia"
+      "groups": [
+        {
+          "classification": "desktop",
+          "tests": [
+            "popup_follows_caret_pages_selects_by_digit_and_exposes_uia"
+          ]
+        }
       ]
-    }
-  ],
-  "excluded": [
-    {
-      "identity": "the_pad_stays_open_for_a_look",
-      "reason": "manual design review harness; default duration is 900 seconds"
     }
   ]
 }

@@ -8,7 +8,9 @@ Keep the one secret store and the small cross-bitness user preferences in a crat
 
 ## Owns
 
-`AiTextKey` (the HKCU DWORD read by the TSF key path), `AiTextPreferences` and its provider/auth/style/effort/service-tier values, their HKCU read/write functions, and the Credential Manager API-key functions (`api_key_is_saved`, `read_api_key`, `write_api_key`, `clear_api_key`).
+`AiTextKey` (the HKCU DWORD read by the TSF key path), `AiTextPreferences` and its provider/auth/style/effort/service-tier values, their HKCU read/write functions, and the Credential Manager API-key functions (`api_key_status`, `validate_api_key`, `read_api_key`, `write_api_key`, `clear_api_key`).
+
+The credential binds the key to the provider, endpoint and authentication mode in one write (#533). `ApiKeyStatus` lets settings distinguish an unrelated or legacy key without loading a secret into the UI. The engine must supply the exact selected preferences when reading a key. Clearing removes both credential versions.
 
 ## Must not own
 
@@ -24,7 +26,7 @@ GUIDs, COM/TSF registration, registry layout primitives (`RegKey`, `RegistryView
 
 ## Public API budget
 
-At most 8 public types and 8 public functions. Every public function reads, writes, or clears one persisted user value.
+The persistence API has eight preference types and eight read, write, status or clear functions. `ApiKeyStatus` describes the result of the destination check. The existing pure `validate_api_key` helper checks a draft before settings publish any changes.
 
 ## Issue types
 

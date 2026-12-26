@@ -3,9 +3,11 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+
+use crate::file_watch::FileWatch;
 
 use sakura_core::{
     default_app_profiles, parse_preferences, serialize_preferences_with_profiles, AppProfile,
@@ -15,7 +17,6 @@ use sakura_core::{
 /// The appearance preference is independent of per-session input state, so it
 /// can be safely reloaded without rebuilding pipe workers or their dispatchers.
 const APPEARANCE_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const MAX_APPEARANCE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub enum LoadError {
@@ -56,33 +57,27 @@ pub struct LoadedConfiguration {
 }
 
 pub fn load(path: &Path) -> Result<LoadedConfiguration, LoadError> {
-    if !path.exists() {
-        return Ok(LoadedConfiguration {
-            preferences: Preferences::default(),
-            profiles: default_app_profiles(Preferences::default()),
-            source_version: CONFIG_FORMAT_VERSION,
-            backup: None,
-        });
+    let mut configuration = load_runtime(path)?;
+    if configuration.source_version < CONFIG_FORMAT_VERSION {
+        let _update = match sakura_store::try_lock_file_for_update(path) {
+            Ok(guard) => guard,
+            // A settings writer already owns publication. Start with the last
+            // readable snapshot and defer migration to a later startup.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(configuration),
+            Err(error) => return Err(error.into()),
+        };
+        // Settings or another engine may have published after our first read.
+        configuration = load_runtime(path)?;
+        if configuration.source_version < CONFIG_FORMAT_VERSION {
+            configuration.backup = Some(upgrade(
+                path,
+                configuration.preferences,
+                &configuration.profiles,
+                configuration.source_version,
+            )?);
+        }
     }
-
-    let source = fs::read_to_string(path)?;
-    let parsed = parse_preferences(&source)?;
-    let backup = if parsed.source_version < CONFIG_FORMAT_VERSION {
-        Some(upgrade(
-            path,
-            parsed.preferences,
-            &parsed.profiles,
-            parsed.source_version,
-        )?)
-    } else {
-        None
-    };
-    Ok(LoadedConfiguration {
-        preferences: parsed.preferences,
-        profiles: parsed.profiles,
-        source_version: parsed.source_version,
-        backup,
-    })
+    Ok(configuration)
 }
 
 /// Loads a configuration snapshot for a live engine without performing the
@@ -90,17 +85,19 @@ pub fn load(path: &Path) -> Result<LoadedConfiguration, LoadError> {
 /// rewrite a file merely because it observed a new fingerprint; it either
 /// publishes this complete, valid snapshot or keeps the last one active.
 pub fn load_runtime(path: &Path) -> Result<LoadedConfiguration, LoadError> {
-    if !path.exists() {
-        let preferences = Preferences::default();
-        return Ok(LoadedConfiguration {
-            preferences,
-            profiles: default_app_profiles(preferences),
-            source_version: CONFIG_FORMAT_VERSION,
-            backup: None,
-        });
-    }
-
-    let source = fs::read_to_string(path)?;
+    let source = match fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let preferences = Preferences::default();
+            return Ok(LoadedConfiguration {
+                preferences,
+                profiles: default_app_profiles(preferences),
+                source_version: CONFIG_FORMAT_VERSION,
+                backup: None,
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
     let parsed = parse_preferences(&source)?;
     Ok(LoadedConfiguration {
         preferences: parsed.preferences,
@@ -115,33 +112,11 @@ pub fn load_runtime(path: &Path) -> Result<LoadedConfiguration, LoadError> {
 /// noticed a change; a malformed or inaccessible file is reported to its
 /// caller so the last published theme can remain active.
 pub fn load_appearance(path: &Path) -> Result<AppearanceTheme, LoadError> {
-    if !path.exists() {
-        return Ok(AppearanceTheme::Auto);
-    }
-    let source = fs::read_to_string(path)?;
-    Ok(parse_preferences(&source)?.preferences.appearance_theme)
+    Ok(load_runtime(path)?.preferences.appearance_theme)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fingerprint {
-    Missing,
-    Present {
-        bytes: u64,
-        modified: Option<SystemTime>,
-        created: Option<SystemTime>,
-    },
-}
-
-fn fingerprint(path: &Path) -> io::Result<Fingerprint> {
-    match fs::metadata(path) {
-        Ok(metadata) => Ok(Fingerprint::Present {
-            bytes: metadata.len(),
-            modified: metadata.modified().ok(),
-            created: metadata.created().ok(),
-        }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Fingerprint::Missing),
-        Err(error) => Err(error),
-    }
+fn retryable(error: &LoadError) -> bool {
+    matches!(error, LoadError::Io(e) if e.kind() != io::ErrorKind::InvalidData)
 }
 
 /// Owns the bounded background reload path for the global renderer appearance.
@@ -166,12 +141,15 @@ impl AppearanceWatcher {
     where
         F: Fn(AppearanceTheme) + Send + 'static,
     {
-        let initial_fingerprint = fingerprint(&path).ok();
         let (stop, stopped) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("sakura-appearance".to_owned())
             .spawn(move || {
-                watch_appearance(&path, &publish, stopped, initial_fingerprint, interval)
+                FileWatch::new(interval).run(stopped, |watch| {
+                    if let Some(Ok(value)) = watch.observe(&path, load_appearance, retryable) {
+                        publish(value);
+                    }
+                });
             })?;
         Ok(Self {
             stop: Some(stop),
@@ -223,12 +201,15 @@ impl ConfigurationWatcher {
     where
         F: Fn(Preferences, Vec<AppProfile>) + Send + 'static,
     {
-        let initial_fingerprint = fingerprint(&path).ok();
         let (stop, stopped) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("sakura-configuration".to_owned())
             .spawn(move || {
-                watch_configuration(&path, &publish, stopped, initial_fingerprint, interval)
+                FileWatch::new(interval).run(stopped, |watch| {
+                    if let Some(Ok(value)) = watch.observe(&path, load_runtime, retryable) {
+                        publish(value.preferences, value.profiles);
+                    }
+                });
             })?;
         Ok(Self {
             stop: Some(stop),
@@ -255,94 +236,6 @@ impl Drop for ConfigurationWatcher {
     fn drop(&mut self) {
         let _ = self.stop_and_join();
     }
-}
-
-fn watch_appearance<F>(
-    path: &Path,
-    publish: &F,
-    stop: Receiver<()>,
-    mut previous: Option<Fingerprint>,
-    base_interval: Duration,
-) where
-    F: Fn(AppearanceTheme),
-{
-    let mut delay = base_interval;
-    loop {
-        match stop.recv_timeout(delay) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-
-        let observed = match fingerprint(path) {
-            Ok(observed) => {
-                delay = base_interval;
-                observed
-            }
-            Err(_) => {
-                delay = doubled_appearance_delay(delay);
-                continue;
-            }
-        };
-        if previous == Some(observed) {
-            continue;
-        }
-
-        // A failed read/parse is a terminal observation of this file version:
-        // wait for a different fingerprint instead of repeatedly reading an
-        // invalid file. The callback is invoked only for a complete, valid
-        // configuration, making the previously published theme atomic.
-        if let Ok(theme) = load_appearance(path) {
-            publish(theme);
-        }
-        previous = Some(observed);
-    }
-}
-
-fn watch_configuration<F>(
-    path: &Path,
-    publish: &F,
-    stop: Receiver<()>,
-    mut previous: Option<Fingerprint>,
-    base_interval: Duration,
-) where
-    F: Fn(Preferences, Vec<AppProfile>),
-{
-    let mut delay = base_interval;
-    loop {
-        match stop.recv_timeout(delay) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-
-        let observed = match fingerprint(path) {
-            Ok(observed) => {
-                delay = base_interval;
-                observed
-            }
-            Err(_) => {
-                delay = doubled_appearance_delay(delay);
-                continue;
-            }
-        };
-        if previous == Some(observed) {
-            continue;
-        }
-
-        if let Ok(loaded) = load_runtime(path) {
-            publish(loaded.preferences, loaded.profiles);
-        }
-        // Treat a malformed version as the terminal observation for this
-        // fingerprint. A later atomic save gets a new fingerprint and is
-        // then parsed and published normally.
-        previous = Some(observed);
-    }
-}
-
-fn doubled_appearance_delay(delay: Duration) -> Duration {
-    delay
-        .checked_mul(2)
-        .unwrap_or(MAX_APPEARANCE_POLL_INTERVAL)
-        .min(MAX_APPEARANCE_POLL_INTERVAL)
 }
 
 pub fn default_path() -> io::Result<PathBuf> {
@@ -490,6 +383,21 @@ mod tests {
     }
 
     #[test]
+    fn startup_does_not_replace_a_configuration_with_an_active_writer() {
+        let path = temporary_config("upgrade-busy");
+        let previous = "[settings]\nformat-version = \"1\"\nkeymap = \"atok\"\n";
+        fs::write(&path, previous).expect("previous config");
+        let writer = sakura_store::try_lock_file_for_update(&path).expect("hold settings lock");
+        let loaded = load(&path).expect("use valid previous snapshot");
+        assert_eq!(loaded.preferences.keymap_preset, sakura_core::Preset::Atok);
+        assert!(loaded.backup.is_none());
+        assert_eq!(fs::read_to_string(&path).expect("unchanged"), previous);
+        drop(writer);
+        assert!(load(&path).expect("retry at startup").backup.is_some());
+        fs::remove_dir_all(path.parent().expect("parent")).expect("remove fixture");
+    }
+
+    #[test]
     fn previous_file_is_upgraded_and_the_exact_original_is_retained() {
         let path = temporary_config("upgrade");
         let previous = "[settings]\nformat-version = \"1\"\nkeymap = \"atok\"\nprediction = \"false\"\nunknown = \"keep in backup\"\n";
@@ -537,6 +445,10 @@ mod tests {
             Duration::from_millis(5),
         )
         .expect("watcher");
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            AppearanceTheme::Auto
+        );
 
         replace_configuration(
             &path,
@@ -581,6 +493,49 @@ mod tests {
     }
 
     #[test]
+    fn configuration_recovers_when_a_transient_lock_is_released() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = temporary_config("review");
+        let (published, received) = mpsc::channel();
+        let watcher = ConfigurationWatcher::start_with_interval(
+            path.clone(),
+            move |prefs, _| published.send(prefs.keymap_preset).unwrap(),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Preferences::default().keymap_preset
+        );
+        let file = path.with_extension("new");
+        fs::write(&file, "[input]\nkeymap-preset = \"atok\"\n").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(4)
+            .open(&file)
+            .unwrap();
+        fs::rename(&file, &path).unwrap();
+
+        assert!(load_runtime(&path).is_err());
+        assert!(received.recv_timeout(Duration::from_millis(120)).is_err());
+        drop(held);
+
+        assert_eq!(
+            load_runtime(&path).unwrap().preferences.keymap_preset,
+            sakura_core::Preset::Atok
+        );
+        let observed = received.recv_timeout(Duration::from_secs(3));
+        replace_configuration(&path, "[input]\nkeymap-preset = \"ms-ime\"\n");
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            sakura_core::Preset::MsIme
+        );
+        watcher.stop().unwrap();
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(observed, Ok(sakura_core::Preset::Atok));
+    }
+
+    #[test]
     fn configuration_watcher_publishes_complete_valid_snapshots_only() {
         let path = temporary_config("configuration-watcher");
         let (published, received) = mpsc::channel();
@@ -594,6 +549,10 @@ mod tests {
             Duration::from_millis(5),
         )
         .expect("watcher");
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap().0,
+            Preferences::default()
+        );
 
         replace_configuration(
             &path,
@@ -664,8 +623,8 @@ mod tests {
             .expect("held handle without delete share")
     }
 
-    // E1/E3: a successful upgrade leaves exactly the canonical file plus the
-    // retained v1 backup holding the original bytes byte-for-byte.
+    // E1/E3: a successful upgrade retains the v1 backup byte-for-byte and
+    // leaves no temporary publication files.
     #[test]
     fn upgrade_leaves_no_publish_artifacts_and_retains_exact_backup() {
         let path = temporary_config("upgrade-clean");
@@ -676,7 +635,11 @@ mod tests {
 
         assert_eq!(
             sibling_names(&path),
-            vec!["config.toml".to_owned(), "config.toml.v1.bak".to_owned()]
+            [
+                "config.toml",
+                "config.toml.v1.bak",
+                "config.toml.writer.lock"
+            ]
         );
         assert_eq!(
             fs::read_to_string(path.with_file_name("config.toml.v1.bak")).expect("backup"),
@@ -725,14 +688,18 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).expect("canonical"), previous);
         assert_eq!(
             sibling_names(&path),
-            vec!["config.toml".to_owned()],
+            ["config.toml", "config.toml.writer.lock"],
             "partial backup and temporary were removed"
         );
 
         load(&path).expect("upgrade retries");
         assert_eq!(
             sibling_names(&path),
-            vec!["config.toml".to_owned(), "config.toml.v1.bak".to_owned()]
+            [
+                "config.toml",
+                "config.toml.v1.bak",
+                "config.toml.writer.lock"
+            ]
         );
         let _ = fs::remove_dir_all(path.parent().expect("parent"));
     }

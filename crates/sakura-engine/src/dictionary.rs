@@ -146,8 +146,16 @@ impl ConversionService {
         surface: &str,
         output: &mut FixedStr<MAX_PREEDIT_BYTES>,
     ) -> Result<bool, sakura_core::dictionary::Error> {
+        self.reconversion_reading_using(&self.user_dictionary_snapshot(), surface, output)
+    }
+
+    pub(crate) fn reconversion_reading_using(
+        &self,
+        user_dictionary: &UserDictionary,
+        surface: &str,
+        output: &mut FixedStr<MAX_PREEDIT_BYTES>,
+    ) -> Result<bool, sakura_core::dictionary::Error> {
         output.clear();
-        let user_dictionary = self.user_dictionary_snapshot();
         if let Some(entry) = user_dictionary
             .entries()
             .iter()
@@ -287,7 +295,34 @@ impl ConversionService {
         bridge: Option<CrossCommitBridge<'_>>,
         consume: impl FnOnce(&[ConversionCandidate], ConversionDiagnostics) -> R,
     ) -> Result<R, ConvertFailure> {
-        let user_dictionary = self.user_dictionary_snapshot();
+        self.with_conversion_using(
+            None,
+            input,
+            options,
+            commit_repair_readings,
+            bridge,
+            consume,
+        )
+    }
+
+    /// Reuses a live conversion's dictionary when supplied. Standalone
+    /// queries use the latest dictionary and release it on return.
+    pub(crate) fn with_conversion_using<R>(
+        &self,
+        user_dictionary: Option<&UserDictionary>,
+        input: ConversionInput<'_>,
+        options: ConversionOptions,
+        commit_repair_readings: &[&str],
+        bridge: Option<CrossCommitBridge<'_>>,
+        consume: impl FnOnce(&[ConversionCandidate], ConversionDiagnostics) -> R,
+    ) -> Result<R, ConvertFailure> {
+        let active;
+        let user_dictionary = if let Some(pinned) = user_dictionary {
+            pinned
+        } else {
+            active = self.user_dictionary_snapshot();
+            &active
+        };
         let civil_date = local_civil_date();
         let mut consume = Some(consume);
         for slot in &self.converters {
@@ -303,7 +338,7 @@ impl ConversionService {
             let result = converter
                 .convert_with_user_dictionary_input_bridge_detailed(
                     &self.dictionary,
-                    (!user_dictionary.is_empty()).then_some(user_dictionary.as_ref()),
+                    (!user_dictionary.is_empty()).then_some(user_dictionary),
                     input,
                     options,
                     bridge,
@@ -385,7 +420,32 @@ impl ConversionService {
         commit_repair_readings: &[&str],
         consume: impl FnOnce(&[ConversionCandidate], ConversionDiagnostics) -> R,
     ) -> Result<R, ConvertFailure> {
-        let user_dictionary = self.user_dictionary_snapshot();
+        self.with_raw_repair_conversion_using(
+            None,
+            original_input,
+            plans,
+            options,
+            commit_repair_readings,
+            consume,
+        )
+    }
+
+    pub(crate) fn with_raw_repair_conversion_using<R>(
+        &self,
+        user_dictionary: Option<&UserDictionary>,
+        original_input: ConversionInput<'_>,
+        plans: &[RawRepairPlan],
+        options: ConversionOptions,
+        commit_repair_readings: &[&str],
+        consume: impl FnOnce(&[ConversionCandidate], ConversionDiagnostics) -> R,
+    ) -> Result<R, ConvertFailure> {
+        let active;
+        let user_dictionary = if let Some(pinned) = user_dictionary {
+            pinned
+        } else {
+            active = self.user_dictionary_snapshot();
+            &active
+        };
         let civil_date = local_civil_date();
         let mut consume = Some(consume);
         for slot in &self.converters {
@@ -401,7 +461,7 @@ impl ConversionService {
             let result = converter
                 .with_raw_repair_input_conversion(
                     &self.dictionary,
-                    (!user_dictionary.is_empty()).then_some(user_dictionary.as_ref()),
+                    (!user_dictionary.is_empty()).then_some(user_dictionary),
                     original_input,
                     plans,
                     options,

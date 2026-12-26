@@ -99,6 +99,27 @@ fn ai_parameter_errors_name_the_action_without_provider_message_text() {
 }
 
 #[test]
+fn ai_retry_after_reports_when_the_user_can_retry() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .expect("test clock after Unix epoch")
+        .as_millis();
+    let message = ai_error_message(
+        AiTextStatus::ApiError,
+        &format!("retry_after.{}", now + 60_000),
+    );
+    assert!(message.contains("秒後に再試行できます"));
+    assert_eq!(
+        ai_error_message(AiTextStatus::ApiError, "retry_after.0"),
+        "AIリクエストは再試行できます"
+    );
+    assert!(
+        ai_error_message(AiTextStatus::MissingKey, "missing_api_key")
+            .contains("この送信先のAPIキー")
+    );
+}
+
+#[test]
 fn wait_status_labels_name_the_in_flight_ai_operation() {
     assert_eq!(
         ai_wait_status_label(AiTextOperation::Transform),

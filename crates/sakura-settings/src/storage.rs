@@ -8,6 +8,33 @@ use std::time::{Duration, SystemTime};
 
 static NEXT_ARTIFACT: AtomicU64 = AtomicU64::new(1);
 
+/// Give simultaneous GUI/CLI writes a bounded chance to serialize. A stale
+/// document detected *after* acquisition must never be retried automatically.
+pub(crate) fn lock_file_for_update(path: &Path) -> io::Result<fs::File> {
+    let start = std::time::Instant::now();
+    let mut delay = Duration::from_millis(4);
+    loop {
+        match sakura_store::try_lock_file_for_update(path) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            result => return result,
+        }
+        let elapsed = start.elapsed();
+        let remaining = Duration::from_secs(2).saturating_sub(elapsed);
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "another writer is updating {}; retry the operation",
+                    path.display()
+                ),
+            ));
+        }
+        let jitter = Duration::from_millis(u64::from(elapsed.subsec_nanos() % 4));
+        std::thread::sleep((delay + jitter).min(remaining));
+        delay = (delay * 2).min(Duration::from_millis(32));
+    }
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()

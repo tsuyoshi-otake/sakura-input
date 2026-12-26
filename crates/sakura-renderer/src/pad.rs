@@ -17,6 +17,7 @@
 //! the two Sakura-owned windows cannot drift into two products.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -123,10 +124,15 @@ const PAD_ENROLL_PREPARE_BUDGET: Duration = Duration::from_secs(150);
 const PAD_ENROLL_CONFIRM_BUDGET: Duration = Duration::from_secs(600);
 const PAD_ENROLL_COMMIT_BUDGET: Duration = Duration::from_secs(120);
 const PAD_ENROLL_CANCEL_BUDGET: Duration = Duration::from_secs(30);
+const PAD_TASK_POLL_TIMER: usize = 0x5349;
+const PAD_TASK_POLL_MS: u32 = 100;
+// Allow the 120-second Windows security-key dialog and the worker's own IPC
+// budget to finish before expiring the UI operation.
+const PAD_TASK_BUDGET: Duration = Duration::from_secs(180);
+const PAD_RESEAL_BUDGET: Duration = Duration::from_secs(30);
 const PROTECTED_CLIPBOARD_LIFETIME_MS: u32 = 15_000;
-const WM_PAD_UNLOCK_FINISHED: u32 = WM_APP + 7;
+const WM_PAD_TASK_WAKE: u32 = WM_APP + 7;
 const WM_PAD_MASK_FOR_SESSION: u32 = WM_APP + 8;
-const WM_PAD_SECURITY_FINISHED: u32 = WM_APP + 11;
 const WM_PAD_OPEN_PROTECTION: u32 = WM_APP + 12;
 const MAX_PASSWORD_UTF16_UNITS: usize = 256;
 
@@ -367,7 +373,6 @@ const ENROLL_STATUS_ID: u16 = 130;
 const MEMO_PROTECT_ID: u16 = 131;
 const ENROLL_INPUT_LABEL_ID: u16 = 132;
 const WM_PAD_ENROLL_FINISHED: u32 = WM_APP + 9;
-const WM_PAD_MEMO_FINISHED: u32 = WM_APP + 10;
 const ENROLL_CONTROL_IDS: [u16; 9] = [
     ENROLL_HEADLINE_ID,
     ENROLL_PASSWORD_LABEL_ID,
@@ -546,7 +551,6 @@ struct OpenMemo {
 }
 
 struct MemoDraft {
-    id: u64,
     title: Zeroizing<String>,
     body: Zeroizing<String>,
     base_envelope: Vec<u8>,
@@ -575,6 +579,75 @@ struct MemoTaskCompletion {
     memo_id: u64,
     revision: u64,
     result: MemoTaskResult,
+}
+
+struct PadTask<T> {
+    receiver: Receiver<T>,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PadTaskFailure {
+    Disconnected,
+    TimedOut,
+    Stale,
+}
+
+impl<T> PadTask<T> {
+    fn new(receiver: Receiver<T>, budget: Duration) -> Self {
+        Self {
+            receiver,
+            deadline: Instant::now() + budget,
+        }
+    }
+}
+
+fn poll_pad_task<T>(
+    pending: &mut Option<PadTask<T>>,
+    now: Instant,
+    is_current: impl FnOnce(&T) -> bool,
+) -> Option<std::result::Result<T, PadTaskFailure>> {
+    let task = pending.as_ref()?;
+    let outcome = match task.receiver.try_recv() {
+        Ok(_) | Err(TryRecvError::Empty) if now >= task.deadline => Err(PadTaskFailure::TimedOut),
+        Ok(completion) if is_current(&completion) => Ok(completion),
+        Ok(_) => Err(PadTaskFailure::Stale),
+        Err(TryRecvError::Disconnected) => Err(PadTaskFailure::Disconnected),
+        Err(TryRecvError::Empty) => return None,
+    };
+    *pending = None;
+    Some(outcome)
+}
+
+fn arm_pad_task_timer(window: HWND) -> bool {
+    // SAFETY: the caller starts work on the owning Pad UI thread while this
+    // HWND is live. The timer drives the receiver even if posting fails.
+    unsafe { SetTimer(Some(window), PAD_TASK_POLL_TIMER, PAD_TASK_POLL_MS, None) != 0 }
+}
+
+fn publish_pad_task_result<T>(
+    sender: Sender<T>,
+    completion: T,
+    wake: impl FnOnce() -> windows::core::Result<()>,
+) {
+    if sender.send(completion).is_ok() {
+        // The UI has already armed its timer. A missed wake only delays receipt
+        // until the next tick. No payload or authority travels in the message.
+        let _ = wake();
+    }
+}
+
+fn post_pad_task_wake(window: isize) -> windows::core::Result<()> {
+    // SAFETY: HWND originated on the Pad UI thread. The message carries no
+    // data, and the receiver is scoped to one operation on one live window.
+    unsafe {
+        PostMessageW(
+            Some(HWND(window as *mut c_void)),
+            WM_PAD_TASK_WAKE,
+            WPARAM(0),
+            LPARAM(0),
+        )
+    }
 }
 
 struct EnrollCompletion {
@@ -1405,11 +1478,14 @@ struct PadState {
     lock_status: HWND,
     unlock_epoch: u64,
     unlock_in_flight: bool,
-    unlock_result: Option<Receiver<UnlockCompletion>>,
+    unlock_result: Option<PadTask<UnlockCompletion>>,
+    unlock_worker: Option<thread::JoinHandle<()>>,
     unlock_failures: u32,
     unlock_retry_at: Option<Instant>,
     security_epoch: u64,
-    security_result: Option<Receiver<SecurityCompletion>>,
+    security_result: Option<PadTask<SecurityCompletion>>,
+    security_worker: Option<thread::JoinHandle<()>>,
+    security_cancel: Option<Arc<HardwareCancellation>>,
     pad_unlock_with_recovery: bool,
     pad_hardware_hint: Option<crate::pad_storage::PadHardwareHint>,
     pad_protection_method: ProtectionMethod,
@@ -1423,9 +1499,9 @@ struct PadState {
     recovery_copy_check: Option<RecoveryCopyCheck>,
     pad_enroll_masked: bool,
     memo_open: Option<OpenMemo>,
-    memo_recovery: Option<MemoDraft>,
+    memo_recovery: HashMap<u64, MemoDraft>,
     memo_task_epoch: u64,
-    memo_task_result: Option<Receiver<MemoTaskCompletion>>,
+    memo_task_result: Option<PadTask<MemoTaskCompletion>>,
     memo_unlock_with_recovery: bool,
     memo_cancel: Option<PadCryptoCancellation>,
     memo_hardware_cancel: Option<Arc<HardwareCancellation>>,
@@ -1633,10 +1709,13 @@ impl PadWindow {
             unlock_epoch: 0,
             unlock_in_flight: false,
             unlock_result: None,
+            unlock_worker: None,
             unlock_failures: 0,
             unlock_retry_at: None,
             security_epoch: 0,
             security_result: None,
+            security_worker: None,
+            security_cancel: None,
             pad_unlock_with_recovery: false,
             pad_hardware_hint: None,
             pad_protection_method: ProtectionMethod::Password,
@@ -1650,7 +1729,7 @@ impl PadWindow {
             recovery_copy_check: None,
             pad_enroll_masked: false,
             memo_open: None,
-            memo_recovery: None,
+            memo_recovery: HashMap::new(),
             memo_task_epoch: 0,
             memo_task_result: None,
             memo_unlock_with_recovery: false,
@@ -1998,7 +2077,7 @@ impl PadWindow {
         } else {
             state.save_blocked
         }) || state.unsaved_recovery.is_some()
-            || state.memo_recovery.is_some()
+            || !state.memo_recovery.is_empty()
             || state.memo_save_pending.is_some()
             || state.recovery_conflict;
         pad_status_code(
@@ -2108,6 +2187,7 @@ fn pad_mask_reply(
 
 impl Drop for PadWindow {
     fn drop(&mut self) {
+        self.state.cancel_security_job();
         if let Some(cancel) = self.state.pad_hardware_cancel.take() {
             let _ = cancel.cancel();
         }
@@ -2118,6 +2198,9 @@ impl Drop for PadWindow {
         self.state.enroll_wait = None;
         if let Some(cancel) = self.state.memo_hardware_cancel.take() {
             let _ = cancel.cancel();
+        }
+        if let Some(cancel) = self.state.memo_cancel.take() {
+            cancel.cancel();
         }
         if self.state.protected_worker.is_some() {
             self.state.lock_protected(self.hwnd, true);
@@ -2137,6 +2220,7 @@ impl Drop for PadWindow {
             let _ = KillTimer(Some(self.hwnd), PAD_PROTECTED_CLIPBOARD_TIMER);
             let _ = KillTimer(Some(self.hwnd), PAD_IDLE_LOCK_TIMER);
             let _ = KillTimer(Some(self.hwnd), PAD_ENROLL_POLL_TIMER);
+            let _ = KillTimer(Some(self.hwnd), PAD_TASK_POLL_TIMER);
             let _ = DestroyWindow(self.hwnd);
         }
         if let Some(worker) = self.state.worker.as_mut() {
@@ -3978,6 +4062,16 @@ impl PadState {
         if self.security_result.is_some() {
             return;
         }
+        if self.security_worker_still_running() {
+            self.report_security_completion_lost(
+                "前の認証設定処理が終了してから再試行してください",
+            );
+            return;
+        }
+        if !arm_pad_task_timer(window) {
+            self.report_security_completion_lost("認証設定を開始できません。再試行してください");
+            return;
+        }
         let hardware_cancel = match &job {
             SecurityJob::Begin(auth) | SecurityJob::Disable { auth, .. } => {
                 auth.cancellation.clone()
@@ -4080,23 +4174,15 @@ impl PadState {
                         },
                     },
                 };
-                if sender.send(SecurityCompletion { epoch, result }).is_ok() {
-                    // SAFETY: the receiver and epoch reject a stale HWND;
-                    // posting carries no secret or borrowed pointer.
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(raw_window as *mut c_void)),
-                            WM_PAD_SECURITY_FINISHED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
+                publish_pad_task_result(sender, SecurityCompletion { epoch, result }, || {
+                    post_pad_task_wake(raw_window)
+                });
             });
-        if launched.is_ok() {
+        if let Ok(worker) = launched {
             self.security_epoch = epoch;
-            self.security_result = Some(receiver);
-            self.pad_hardware_cancel = hardware_cancel;
+            self.security_result = Some(PadTask::new(receiver, PAD_TASK_BUDGET));
+            self.security_worker = Some(worker);
+            self.security_cancel = hardware_cancel;
             if self.locked {
                 set_control_text(self.lock_status, "パスワードを変更しています…");
             } else {
@@ -4112,19 +4198,86 @@ impl PadState {
         self.update_status();
     }
 
-    fn finish_security_job(&mut self, window: HWND) {
-        let Some(completion) = self
-            .security_result
+    fn security_worker_still_running(&self) -> bool {
+        self.security_worker
             .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
-        else {
+            .is_some_and(|worker| !worker.is_finished())
+    }
+
+    fn cancel_security_job(&mut self) {
+        self.security_epoch = self.security_epoch.wrapping_add(1);
+        self.security_result = None;
+        if let Some(cancel) = self.security_cancel.take() {
+            let _ = cancel.cancel();
+        }
+    }
+
+    fn report_security_completion_lost(&mut self, message: &str) {
+        if self.locked {
+            set_control_text(self.lock_status, message);
+        } else {
+            self.set_status(message.to_owned());
+            self.update_status();
+        }
+    }
+
+    fn poll_async_tasks(&mut self, window: HWND) {
+        let was_locked = self.locked;
+        let had_memo_open = self.memo_open.is_some();
+        self.finish_unlock(window);
+        self.finish_memo_task(window);
+        if ((was_locked && !self.locked) || (!had_memo_open && self.memo_open.is_some()))
+            && !self.restart_idle_lock(window)
+        {
+            self.mask_memo_for_session(window);
+            // SAFETY: this is the live Pad window and its protected content
+            // has just been masked because the idle timer could not be armed.
+            unsafe {
+                let _ = ShowWindow(window, SW_HIDE);
+            }
+        }
+        self.finish_security_job(window);
+        if self.unlock_result.is_none()
+            && self.memo_task_result.is_none()
+            && self.security_result.is_none()
+        {
+            // SAFETY: the Pad UI thread owns the window and its timer.
+            unsafe {
+                let _ = KillTimer(Some(window), PAD_TASK_POLL_TIMER);
+            }
+        }
+    }
+
+    fn finish_security_job(&mut self, window: HWND) {
+        let epoch = self.security_epoch;
+        let Some(outcome) = poll_pad_task(&mut self.security_result, Instant::now(), |value| {
+            value.epoch == epoch
+        }) else {
             return;
         };
-        self.security_result = None;
-        self.pad_hardware_cancel = None;
-        if completion.epoch != self.security_epoch {
-            return;
-        }
+        let completion = match outcome {
+            Ok(completion) => {
+                self.security_cancel = None;
+                // The worker publishes only after completing the store operation.
+                self.security_worker = None;
+                completion
+            }
+            Err(failure) => {
+                self.cancel_security_job();
+                self.report_security_completion_lost(match (self.locked, failure) {
+                    (true, _) => {
+                        "変更結果を確認できません。新旧パスワードか復旧キーで解除してください"
+                    }
+                    (false, PadTaskFailure::TimedOut) => {
+                        "認証設定の確認が時間切れになりました。設定を開き直して確認してください"
+                    }
+                    (false, _) => {
+                        "認証設定の結果を受け取れません。設定を開き直して確認してください"
+                    }
+                });
+                return;
+            }
+        };
         if let SecurityTaskResult::PasswordChanged(result) = completion.result {
             if self.locked {
                 let status = match result {
@@ -4157,28 +4310,37 @@ impl PadState {
         match completion.result {
             SecurityTaskResult::Status(Ok(status)) => {
                 let enabled = status == EnrollmentStatus::Enabled;
-                match pad_totp_ui::choose_totp_action(window, enabled) {
+                let action = pad_totp_ui::choose_totp_action(window, enabled);
+                if self.locked || self.security_epoch != completion.epoch {
+                    return;
+                }
+                match action {
                     pad_totp_ui::TotpAction::Enable => {
-                        if let Some(auth) = self.prompt_security_auth(window, "確認コードを設定")
-                        {
-                            if !self.locked {
-                                self.start_security_job(window, SecurityJob::Begin(auth));
-                            }
+                        let auth = self.prompt_security_auth(window, "確認コードを設定");
+                        if self.locked || self.security_epoch != completion.epoch {
+                            return;
+                        }
+                        if let Some(auth) = auth {
+                            self.start_security_job(window, SecurityJob::Begin(auth));
                         } else {
                             self.set_status("設定変更を中止しました".to_owned());
                         }
                     }
                     pad_totp_ui::TotpAction::Disable => {
-                        if let Some(auth) = self.prompt_security_auth(window, "確認コードを解除")
-                        {
-                            if let Some(code) = pad_totp_ui::prompt_code(window, "確認コードを解除")
-                            {
-                                if !self.locked {
-                                    self.start_security_job(
-                                        window,
-                                        SecurityJob::Disable { auth, code },
-                                    );
-                                }
+                        let auth = self.prompt_security_auth(window, "確認コードを解除");
+                        if self.locked || self.security_epoch != completion.epoch {
+                            return;
+                        }
+                        if let Some(auth) = auth {
+                            let code = pad_totp_ui::prompt_code(window, "確認コードを解除");
+                            if self.locked || self.security_epoch != completion.epoch {
+                                return;
+                            }
+                            if let Some(code) = code {
+                                self.start_security_job(
+                                    window,
+                                    SecurityJob::Disable { auth, code },
+                                );
                             } else {
                                 self.set_status("設定変更を中止しました".to_owned());
                             }
@@ -4193,11 +4355,13 @@ impl PadState {
             }
             SecurityTaskResult::Status(Err(message)) => self.set_status(message.to_owned()),
             SecurityTaskResult::Prepared(Ok(secret)) => {
-                if let Some(code) = pad_totp_ui::prompt_setup(window, &secret) {
-                    if !self.locked {
-                        self.start_security_job(window, SecurityJob::Confirm { code });
-                    }
-                } else if !self.locked {
+                let code = pad_totp_ui::prompt_setup(window, &secret);
+                if self.locked || self.security_epoch != completion.epoch {
+                    return;
+                }
+                if let Some(code) = code {
+                    self.start_security_job(window, SecurityJob::Confirm { code });
+                } else {
                     self.start_security_job(window, SecurityJob::Cancel);
                 }
             }
@@ -4303,7 +4467,7 @@ impl PadState {
             || self.save_blocked
             || self.memo_transfer_pending.is_some()
             || self.security_result.is_some()
-            || self.memo_recovery.is_some()
+            || !self.memo_recovery.is_empty()
             || !self.active_is_legacy()
         {
             self.set_status("保存状態を確認できないため移行を中止しました".to_owned());
@@ -4663,6 +4827,13 @@ impl PadState {
             None
         };
         let worker_hardware_cancel = hardware_cancel.clone();
+        if !arm_pad_task_timer(window) {
+            set_control_text(
+                self.enroll_controls[7],
+                "解除を開始できません。再試行してください",
+            );
+            return;
+        }
         let epoch = self.memo_task_epoch.wrapping_add(1);
         let (sender, receiver) = mpsc::channel();
         let raw_window = window.0 as isize;
@@ -4706,33 +4877,23 @@ impl PadState {
                     let (title, body) = decoded?;
                     Ok((session, Zeroizing::new(title), Zeroizing::new(body)))
                 })();
-                if sender
-                    .send(MemoTaskCompletion {
+                publish_pad_task_result(
+                    sender,
+                    MemoTaskCompletion {
                         epoch,
                         memo_id,
                         revision: 0,
                         result: MemoTaskResult::Unlocked(result),
-                    })
-                    .is_ok()
-                {
-                    // SAFETY: the HWND value originated on the Pad UI thread;
-                    // receiver/epoch checks reject a stale completion.
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(raw_window as *mut c_void)),
-                            WM_PAD_MEMO_FINISHED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
+                    },
+                    || post_pad_task_wake(raw_window),
+                );
             });
         if launched.is_err() {
             set_control_text(self.enroll_controls[7], "解除を開始できません");
             return;
         }
         self.memo_task_epoch = epoch;
-        self.memo_task_result = Some(receiver);
+        self.memo_task_result = Some(PadTask::new(receiver, PAD_TASK_BUDGET));
         self.memo_hardware_cancel = hardware_cancel;
         self.enroll_phase = EnrollPhase::MemoUnlockRunning;
         set_control_text(self.enroll_controls[7], "このメモを解除しています…");
@@ -4901,19 +5062,44 @@ impl PadState {
     }
 
     fn finish_memo_task(&mut self, window: HWND) {
-        let Some(completion) = self
-            .memo_task_result
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
-        else {
+        let epoch = self.memo_task_epoch;
+        let active = self.active;
+        let Some(outcome) = poll_pad_task(&mut self.memo_task_result, Instant::now(), |value| {
+            value.epoch == epoch && value.memo_id == active
+        }) else {
             return;
         };
-        self.memo_task_result = None;
+        let completion = match outcome {
+            Ok(completion) => completion,
+            Err(failure) => {
+                if let Some(cancel) = self.memo_hardware_cancel.take() {
+                    let _ = cancel.cancel();
+                }
+                if self.enroll_phase == EnrollPhase::MemoUnlockRunning {
+                    self.memo_task_epoch = self.memo_task_epoch.wrapping_add(1);
+                    self.enroll_phase = EnrollPhase::MemoUnlockPrompt;
+                    set_control_text(
+                        self.enroll_controls[7],
+                        match failure {
+                            PadTaskFailure::TimedOut => {
+                                "解除が時間切れになりました。再試行してください"
+                            }
+                            _ => "解除結果を受け取れません。再試行してください",
+                        },
+                    );
+                    // SAFETY: on this UI thread, these are the live prompt buttons.
+                    unsafe {
+                        let _ = EnableWindow(self.enroll_controls[5], true);
+                        let _ = EnableWindow(self.enroll_controls[6], true);
+                    }
+                } else if self.memo_open.is_some() {
+                    self.recover_failed_reseal(window);
+                }
+                return;
+            }
+        };
         self.memo_cancel = None;
         self.memo_hardware_cancel = None;
-        if completion.epoch != self.memo_task_epoch || completion.memo_id != self.active {
-            return;
-        }
         match completion.result {
             MemoTaskResult::Unlocked(Ok((session, mut title, mut body)))
                 if self.enroll_phase == EnrollPhase::MemoUnlockRunning =>
@@ -4974,23 +5160,17 @@ impl PadState {
                     }
                 }
                 let mut dirty = false;
-                if let Some(recovery) = self.memo_recovery.take() {
+                if let Some(recovery) = self.memo_recovery.remove(&self.active) {
                     let current = self
                         .document
                         .find(self.active)
                         .and_then(PadMemo::protected_envelope);
-                    if recovery.id == self.active
-                        && current == Some(recovery.base_envelope.as_slice())
-                    {
-                        title = recovery.title;
-                        body = recovery.body;
-                        dirty = true;
-                    } else {
-                        title = recovery.title;
-                        body = recovery.body;
-                        dirty = true;
+                    if current != Some(recovery.base_envelope.as_slice()) {
                         self.save_blocked = true;
                     }
+                    title = recovery.title;
+                    body = recovery.body;
+                    dirty = true;
                 }
                 self.memo_open = Some(OpenMemo {
                     id: self.active,
@@ -5081,12 +5261,18 @@ impl PadState {
                 }
             }
             MemoTaskResult::Resealed(Err(_)) => {
-                self.save_blocked = true;
-                self.set_status("メモの再暗号化に失敗しました。コピーしてください".to_owned());
-                self.update_status();
+                self.recover_failed_reseal(window);
             }
             MemoTaskResult::Unlocked(_) => {}
         }
+    }
+
+    fn recover_failed_reseal(&mut self, window: HWND) {
+        // Reseal took the old crypto session. Capture the latest controls into
+        // the existing draft slot, mask the editor, and retry after unlocking.
+        self.force_lock_open_memo(window);
+        self.set_status("暗号化した保存を完了できません。未保存の編集は保持されました。メモを解除して再試行してください".to_owned());
+        self.update_status();
     }
 
     fn start_memo_reseal(&mut self, window: HWND) {
@@ -5096,6 +5282,11 @@ impl PadState {
         let Some(open) = self.memo_open.as_mut().filter(|open| open.dirty) else {
             return;
         };
+        if !arm_pad_task_timer(window) {
+            self.set_status("再暗号化を開始できません。編集を保持しています".to_owned());
+            self.update_status();
+            return;
+        }
         let Some(mut session) = open.session.take() else {
             return;
         };
@@ -5121,35 +5312,23 @@ impl PadState {
                 let result = session
                     .reseal(SecretBytes::new(encoded))
                     .map(|envelope| (session, envelope.to_vec()));
-                if sender
-                    .send(MemoTaskCompletion {
+                publish_pad_task_result(
+                    sender,
+                    MemoTaskCompletion {
                         epoch,
                         memo_id,
                         revision,
                         result: MemoTaskResult::Resealed(result),
-                    })
-                    .is_ok()
-                {
-                    // SAFETY: this HWND value originated on the Pad UI thread;
-                    // receiver/epoch checks reject a stale completion.
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(raw_window as *mut c_void)),
-                            WM_PAD_MEMO_FINISHED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
+                    },
+                    || post_pad_task_wake(raw_window),
+                );
             });
         if launched.is_err() {
-            self.save_blocked = true;
-            self.set_status("再暗号化を開始できません。コピーしてください".to_owned());
-            self.update_status();
+            self.recover_failed_reseal(window);
             return;
         }
         self.memo_task_epoch = epoch;
-        self.memo_task_result = Some(receiver);
+        self.memo_task_result = Some(PadTask::new(receiver, PAD_RESEAL_BUDGET));
         self.set_status("メモを再暗号化しています…".to_owned());
         self.update_status();
     }
@@ -5161,6 +5340,10 @@ impl PadState {
         self.capture_controls();
         if self.memo_open.as_ref().is_some_and(|open| open.dirty) {
             self.start_memo_reseal(window);
+            if self.memo_task_result.is_none() {
+                // Preserve the start failure or draft recovery status.
+                return false;
+            }
         }
         if self.memo_task_result.is_some()
             || self.memo_save_pending.is_some()
@@ -5201,12 +5384,14 @@ impl PadState {
                     .and_then(PadMemo::protected_envelope)
                     .map(Vec::from)
                     .unwrap_or_default();
-                self.memo_recovery = Some(MemoDraft {
-                    id: open.id,
-                    title: Zeroizing::new((*open.title).clone()),
-                    body: Zeroizing::new((*open.body).clone()),
-                    base_envelope,
-                });
+                self.memo_recovery.insert(
+                    open.id,
+                    MemoDraft {
+                        title: Zeroizing::new((*open.title).clone()),
+                        body: Zeroizing::new((*open.body).clone()),
+                        base_envelope,
+                    },
+                );
             }
         }
         if let Some(cancel) = self.memo_cancel.take() {
@@ -5221,8 +5406,7 @@ impl PadState {
         if self.locked {
             self.cancel_unlock();
         }
-        self.security_epoch = self.security_epoch.wrapping_add(1);
-        self.security_result = None;
+        self.cancel_security_job();
         if let Some(cancel) = self.pad_hardware_cancel.take() {
             let _ = cancel.cancel();
         }
@@ -5270,6 +5454,7 @@ impl PadState {
         if self.v4_mode
             && (self.memo_task_result.is_some()
                 || self.memo_save_pending.is_some()
+                || !self.memo_recovery.is_empty()
                 || !self.close_open_memo(window))
         {
             self.set_status("メモの暗号化保存が完了してから保護してください".to_owned());
@@ -6240,6 +6425,24 @@ impl PadState {
         if !self.locked || self.unlock_in_flight {
             return;
         }
+        if self.security_result.is_some() || self.security_worker_still_running() {
+            set_control_text(
+                self.lock_status,
+                "認証設定処理が終了してから解除してください",
+            );
+            return;
+        }
+        if self
+            .unlock_worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            set_control_text(
+                self.lock_status,
+                "前の解除処理が終了してから再試行してください",
+            );
+            return;
+        }
         if self.v4_mode {
             set_control_text(self.lock_status, "メモ別保護の復旧が必要です");
             return;
@@ -6311,6 +6514,10 @@ impl PadState {
                 return;
             }
         };
+        if !arm_pad_task_timer(self.window) {
+            set_control_text(self.lock_status, "解除を開始できません。再試行してください");
+            return;
+        }
         let window = self.window.0 as isize;
         let worker_hardware_cancel = hardware_cancel.clone();
         let spawn = thread::Builder::new()
@@ -6355,29 +6562,20 @@ impl PadState {
                     };
                     Ok((loaded, engine, needs_totp, draft))
                 });
-                if sender
-                    .send(UnlockCompletion {
+                publish_pad_task_result(
+                    sender,
+                    UnlockCompletion {
                         epoch,
                         totp_attempt: false,
                         result,
-                    })
-                    .is_ok()
-                {
-                    // SAFETY: posting is harmless if the Pad closed during the
-                    // bounded request; the epoch and receiver gate delivery.
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(window as *mut c_void)),
-                            WM_PAD_UNLOCK_FINISHED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
+                    },
+                    || post_pad_task_wake(window),
+                );
             });
         match spawn {
-            Ok(_) => {
-                self.unlock_result = Some(receiver);
+            Ok(worker) => {
+                self.unlock_result = Some(PadTask::new(receiver, PAD_TASK_BUDGET));
+                self.unlock_worker = Some(worker);
                 self.unlock_in_flight = true;
                 self.pad_hardware_cancel = hardware_cancel;
                 set_control_text(
@@ -6421,17 +6619,34 @@ impl PadState {
     }
 
     fn finish_unlock(&mut self, window: HWND) {
-        let Some(completion) = self
-            .unlock_result
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
-        else {
+        let epoch = self.unlock_epoch;
+        let can_unlock = self.locked && self.unlock_in_flight;
+        let Some(outcome) = poll_pad_task(&mut self.unlock_result, Instant::now(), |value| {
+            can_unlock && value.epoch == epoch
+        }) else {
             return;
         };
-        if !self.locked || !self.unlock_in_flight || completion.epoch != self.unlock_epoch {
-            return;
-        }
-        self.unlock_result = None;
+        let completion = match outcome {
+            Ok(completion) => {
+                self.unlock_worker = None;
+                completion
+            }
+            Err(failure) => {
+                self.cancel_unlock();
+                if self.locked {
+                    set_control_text(
+                        self.lock_status,
+                        match failure {
+                            PadTaskFailure::TimedOut => {
+                                "解除が時間切れになりました。再試行してください"
+                            }
+                            _ => "解除結果を受け取れません。再試行してください",
+                        },
+                    );
+                }
+                return;
+            }
+        };
         self.unlock_in_flight = false;
         self.pad_hardware_cancel = None;
         let (loaded, mut engine, needs_totp, draft_probe) = match completion.result {
@@ -6478,7 +6693,11 @@ impl PadState {
             }
         };
         if needs_totp {
-            let Some(code) = pad_totp_ui::prompt_code(window, "Pad 全体") else {
+            let code = pad_totp_ui::prompt_code(window, "Pad 全体");
+            if !self.locked || completion.epoch != self.unlock_epoch {
+                return;
+            }
+            let Some(code) = code else {
                 set_control_text(self.lock_status, "確認コードの入力を中止しました");
                 // SAFETY: the locked surface is still live.
                 unsafe {
@@ -6486,7 +6705,15 @@ impl PadState {
                 }
                 return;
             };
-            if !self.locked || completion.epoch != self.unlock_epoch {
+            if !arm_pad_task_timer(window) {
+                set_control_text(
+                    self.lock_status,
+                    "確認コードの検証を開始できません。再試行してください",
+                );
+                // SAFETY: this is still the live locked surface.
+                unsafe {
+                    let _ = EnableWindow(self.lock_unlock, true);
+                }
                 return;
             }
             let epoch = self.unlock_epoch.wrapping_add(1);
@@ -6516,36 +6743,27 @@ impl PadState {
                         );
                         Ok((loaded, engine, false, draft))
                     })();
-                    if sender
-                        .send(UnlockCompletion {
+                    publish_pad_task_result(
+                        sender,
+                        UnlockCompletion {
                             epoch,
                             totp_attempt: true,
                             result,
-                        })
-                        .is_ok()
-                    {
-                        // SAFETY: stale or destroyed HWNDs are rejected by the
-                        // receiver's epoch and live-window checks.
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(raw_window as *mut c_void)),
-                                WM_PAD_UNLOCK_FINISHED,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                    }
+                        },
+                        || post_pad_task_wake(raw_window),
+                    );
                 });
-            if launched.is_err() {
+            let Ok(worker) = launched else {
                 set_control_text(self.lock_status, "確認コードの検証を開始できません");
                 // SAFETY: the locked surface is still live.
                 unsafe {
                     let _ = EnableWindow(self.lock_unlock, true);
                 }
                 return;
-            }
+            };
             self.unlock_epoch = epoch;
-            self.unlock_result = Some(receiver);
+            self.unlock_result = Some(PadTask::new(receiver, PAD_TASK_BUDGET));
+            self.unlock_worker = Some(worker);
             self.unlock_in_flight = true;
             set_control_text(self.lock_status, "確認コードを検証しています…");
             return;
@@ -8128,19 +8346,11 @@ extern "system" fn pad_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
             }
             LRESULT(0)
         }
-        WM_PAD_UNLOCK_FINISHED if !state_ptr.is_null() => {
-            // SAFETY: completion was posted to this live Pad HWND; the epoch
-            // check inside rejects a result from an earlier visible session.
+        WM_PAD_TASK_WAKE if !state_ptr.is_null() => {
+            // SAFETY: this Pad window owns the pointer. The wake carries no
+            // result, and each receiver checks its operation's identity.
             let state = unsafe { &mut *state_ptr };
-            state.finish_unlock(window);
-            if !state.restart_idle_lock(window) {
-                state.mask_memo_for_session(window);
-                // SAFETY: the window is this live Pad HWND. Hiding follows
-                // the fail-closed protected-content mask above.
-                unsafe {
-                    let _ = ShowWindow(window, SW_HIDE);
-                }
-            }
+            state.poll_async_tasks(window);
             LRESULT(0)
         }
         WM_PAD_ENROLL_FINISHED if !state_ptr.is_null() => {
@@ -8158,25 +8368,10 @@ extern "system" fn pad_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
             }
             LRESULT(0)
         }
-        WM_PAD_SECURITY_FINISHED if !state_ptr.is_null() => {
-            // SAFETY: this Pad window owns the only UI-thread state pointer.
+        WM_TIMER if !state_ptr.is_null() && w.0 == PAD_TASK_POLL_TIMER => {
+            // SAFETY: this live Pad HWND owns the timer and the state pointer.
             let state = unsafe { &mut *state_ptr };
-            state.finish_security_job(window);
-            LRESULT(0)
-        }
-        WM_PAD_MEMO_FINISHED if !state_ptr.is_null() => {
-            // SAFETY: state_ptr belongs to this live Pad HWND and this
-            // completion is processed on its owning UI thread.
-            let state = unsafe { &mut *state_ptr };
-            state.finish_memo_task(window);
-            if !state.restart_idle_lock(window) {
-                state.mask_memo_for_session(window);
-                // SAFETY: the window is this live Pad HWND. Hiding follows
-                // the fail-closed protected-content mask above.
-                unsafe {
-                    let _ = ShowWindow(window, SW_HIDE);
-                }
-            }
+            state.poll_async_tasks(window);
             LRESULT(0)
         }
         WM_TIMER if !state_ptr.is_null() && w.0 == PAD_IDLE_LOCK_TIMER => {
@@ -8297,6 +8492,9 @@ extern "system" fn pad_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
                 } else {
                     may_hide = state.lock_protected(window, false);
                 }
+                if may_hide {
+                    state.cancel_security_job();
+                }
             }
             if may_hide {
                 // SAFETY: the window is live.
@@ -8328,7 +8526,7 @@ extern "system" fn pad_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
                 hidden,
                 !state.recovery_conflict
                     && state.unsaved_recovery.is_none()
-                    && state.memo_recovery.is_none()
+                    && state.memo_recovery.is_empty()
                     && state.memo_save_pending.is_none()
                     && state.memo_transfer_pending.is_none()
                     && (!state.save_blocked || state.locked),

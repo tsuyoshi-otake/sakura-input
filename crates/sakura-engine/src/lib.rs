@@ -37,6 +37,7 @@ mod digest;
 pub mod dispatch;
 pub mod event_log;
 pub mod fault_injection;
+mod file_watch;
 mod history_runtime;
 pub mod input_history;
 pub mod learning;

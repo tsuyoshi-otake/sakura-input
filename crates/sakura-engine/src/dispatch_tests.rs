@@ -8684,13 +8684,16 @@ fn hello_with_v24_version_is_accepted() {
         &mut out,
     );
 
-    assert_eq!(
-        reply,
-        Reply::Message(Response::Hello {
-            server_version: PROTOCOL_VERSION,
-            engine_version: ENGINE_VERSION
-        })
-    );
+    let Reply::Message(Response::Hello {
+        server_version,
+        engine_version: [major, minor, patch],
+    }) = reply
+    else {
+        panic!("expected Hello response, got {reply:?}");
+    };
+    assert_eq!(server_version, PROTOCOL_VERSION);
+    let package = env!("CARGO_PKG_VERSION").split(['-', '+']).next().unwrap();
+    assert_eq!(format!("{major}.{minor}.{patch}"), package);
 }
 
 #[test]
@@ -12794,7 +12797,7 @@ fn issue_506_missing_row(last: &str) -> (Dispatcher, SessionId) {
             ..ConversionSegment::default()
         },
     ];
-    session.begin_conversion(false);
+    session.begin_conversion(false, None);
     assert!(session.set_segments(&segments));
     let selections = initial_segment_selections(
         session,

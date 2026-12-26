@@ -916,7 +916,7 @@ fn issue_487_any_change_to_the_conversion_forgets_the_auto_selection() {
         }),
         ("cancel", Session::cancel_conversion),
         ("reset", Session::reset),
-        ("new conversion", |s| s.begin_conversion(false)),
+        ("new conversion", |s| s.begin_conversion(false, None)),
     ];
     let mut session = Session::new("editor.exe");
     session.mark_retype_auto_selection(SECOND);

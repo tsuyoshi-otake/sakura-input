@@ -6,16 +6,16 @@
 
 #![cfg(windows)]
 
-use windows::Win32::Foundation::ERROR_NOT_FOUND;
-use windows::Win32::Security::Credentials::{
-    CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
-    CRED_TYPE_GENERIC,
-};
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
-use windows_core::{Result, HRESULT, PCWSTR, PWSTR};
+use windows_core::Result;
 
 use sakura_reg::registry::{RegKey, RegistryView};
-use sakura_reg::wide::to_wide_nul;
+
+mod api_key;
+
+pub use api_key::{
+    api_key_status, clear_api_key, read_api_key, validate_api_key, write_api_key, ApiKeyStatus,
+};
 
 const KEY: &str = r"SOFTWARE\SakuraInput\Preferences";
 const AI_TEXT_KEY: &str = "AiTextKey";
@@ -26,8 +26,6 @@ const AI_MODEL: &str = "AiModel";
 const AI_STYLE: &str = "AiStyle";
 const AI_EFFORT: &str = "AiEffort";
 const AI_SERVICE_TIER: &str = "AiServiceTier";
-const API_KEY_TARGET: &str = "SakuraInput/AI/APIKey";
-const MAX_API_KEY_BYTES: usize = 2_048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u32)]
@@ -83,6 +81,10 @@ impl AiProvider {
             Self::Custom => AiAuth::Bearer,
             Self::ChatGptCodex => AiAuth::None,
         }
+    }
+
+    pub const fn uses_api_key(self, auth: AiAuth) -> bool {
+        !matches!(self, Self::ChatGptCodex) && !matches!(auth, AiAuth::None)
     }
 }
 
@@ -384,105 +386,11 @@ pub fn write_ai_text_preferences(value: &AiTextPreferences) -> Result<()> {
     key.set_dword(AI_SERVICE_TIER, value.service_tier as u32)
 }
 
-pub fn api_key_is_saved() -> bool {
-    read_api_key().ok().flatten().is_some()
-}
-
-pub fn read_api_key() -> Result<Option<String>> {
-    let target = to_wide_nul(API_KEY_TARGET);
-    let mut raw = core::ptr::null_mut::<CREDENTIALW>();
-    // SAFETY: `target` is NUL-terminated and `raw` is a valid out pointer.
-    let read = unsafe { CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None, &mut raw) };
-    if let Err(error) = read {
-        if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) {
-            return Ok(None);
-        }
-        return Err(error);
-    }
-    if raw.is_null() {
-        return Ok(None);
-    }
-    // SAFETY: CredReadW returned a live CREDENTIALW whose fields remain valid
-    // until the paired CredFree below. Treat externally modified, oversized or
-    // null blobs as corrupt rather than allocating from an untrusted size.
-    let credential = unsafe { &*raw };
-    let size = credential.CredentialBlobSize as usize;
-    let mut owned =
-        if size > MAX_API_KEY_BYTES || (size != 0 && credential.CredentialBlob.is_null()) {
-            None
-        } else if size == 0 {
-            Some(Vec::new())
-        } else {
-            // SAFETY: the non-null credential blob is live and contains `size`
-            // bytes according to the successful CredReadW result.
-            Some(unsafe { core::slice::from_raw_parts(credential.CredentialBlob, size).to_vec() })
-        };
-    let decoded = match owned.take() {
-        Some(bytes) => match String::from_utf8(bytes) {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                let mut bytes = error.into_bytes();
-                bytes.fill(0);
-                Err(invalid_credential_data())
-            }
-        },
-        None => Err(invalid_credential_data()),
-    };
-    // SAFETY: `raw` is the allocation returned by CredReadW exactly once.
-    unsafe { CredFree(raw.cast()) };
-    decoded.map(Some)
-}
-
-fn invalid_credential_data() -> windows_core::Error {
-    windows_core::Error::from_hresult(HRESULT::from_win32(
-        windows::Win32::Foundation::ERROR_INVALID_DATA.0,
-    ))
-}
-
-/// Validates an API key without reading or writing credentials.
-pub fn validate_api_key(api_key: &str) -> Result<()> {
-    let trimmed = api_key.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_API_KEY_BYTES {
-        return Err(invalid_credential_data());
-    }
-    Ok(())
-}
-
-pub fn write_api_key(api_key: &str) -> Result<()> {
-    validate_api_key(api_key)?;
-    let trimmed = api_key.trim();
-    let mut target = to_wide_nul(API_KEY_TARGET);
-    let mut user = to_wide_nul("Sakura Input AI");
-    let mut blob = trimmed.as_bytes().to_vec();
-    let credential = CREDENTIALW {
-        Type: CRED_TYPE_GENERIC,
-        TargetName: PWSTR(target.as_mut_ptr()),
-        CredentialBlobSize: blob.len() as u32,
-        CredentialBlob: blob.as_mut_ptr(),
-        Persist: CRED_PERSIST_LOCAL_MACHINE,
-        UserName: PWSTR(user.as_mut_ptr()),
-        ..Default::default()
-    };
-    // SAFETY: every pointer in `credential` refers to live storage for the
-    // synchronous call. CredWriteW copies the values before returning.
-    let result = unsafe { CredWriteW(&credential, 0) };
-    blob.fill(0);
-    result
-}
-
-pub fn clear_api_key() -> Result<()> {
-    let target = to_wide_nul(API_KEY_TARGET);
-    // SAFETY: `target` is NUL-terminated and live for the synchronous call.
-    match unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None) } {
-        Ok(()) => Ok(()),
-        Err(error) if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use api_key::MAX_API_KEY_BYTES;
+    use windows_core::HRESULT;
 
     fn invalid_data_code() -> HRESULT {
         HRESULT::from_win32(windows::Win32::Foundation::ERROR_INVALID_DATA.0)

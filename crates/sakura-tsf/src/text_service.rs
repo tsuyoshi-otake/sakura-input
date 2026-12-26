@@ -4487,7 +4487,25 @@ fn ai_wait_status_label(operation: AiTextOperation) -> &'static str {
 }
 
 fn ai_error_message(status: AiTextStatus, error_code: &str) -> String {
+    if status == AiTextStatus::MissingKey && error_code == "missing_api_key" {
+        return "AI文章変換の設定で、この送信先のAPIキーを入力して保存してください".to_owned();
+    }
     if status == AiTextStatus::ApiError {
+        if let Some(timestamp) = error_code
+            .strip_prefix("retry_after.")
+            .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let seconds = u128::from(timestamp).saturating_sub(now).div_ceil(1_000);
+            if seconds == 0 {
+                return "AIリクエストは再試行できます".to_owned();
+            }
+            return format!("AIリクエストは{seconds}秒後に再試行できます");
+        }
         match error_code {
             "service_tier_rejected" => return "指定したTierをAPIが拒否しました。AI文章変換の設定で標準Tierを選ぶか、APIプロジェクトの利用権限を確認してください".to_owned(),
             "reasoning_effort_rejected" => return "指定したEffortをAPIが拒否しました。AI文章変換の設定を確認してください".to_owned(),
