@@ -87,8 +87,19 @@ provenance; active work should load the smaller matching topic extracts above.
   spelling to another reading (string or bunsetsu stem) and putting an earlier
   surface from history first both broke more rows than they fixed (#498,
   `docs/decisions/issue-498-stem-transfer.md`).
+  Measure before recommending it, too: "a kana commit supersedes older learned
+  spellings" was recommended unmeasured and then fixed 2 and broke 40 (#488).
+- A cost that only ranks a path must not feed the windows that drop paths.
+  Compare which candidates stay on the page with the shipped version, not only
+  the first one: #372 improved every top-1 count and still lost a real word.
 - Candidate order and selected candidate are separate contracts; assertions
   that cover only one do not prove committed output.
+- Before answering or fixing a conversion complaint, read what Space showed in
+  the owner's history and the learning export for that reading. A clean-profile
+  or learning-free result (`ime-eval capture`, which also lists rows in list
+  order, not the highlighted one) describes a different machine, and a
+  complaint investigated that way was "fixed" in 2.0.37 without touching what
+  the owner saw (#488).
 - A selection the engine made for the user (an initial skip, a default) is
   not a user choice: learning that treats a commit as a correction must first
   ask whether the user changed the conversion. A "changed" mark cleared in
