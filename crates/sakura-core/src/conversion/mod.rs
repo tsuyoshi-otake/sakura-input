@@ -49,7 +49,8 @@ pub use options::{candidate_budget, ConversionOptions};
 /// test can guard them without `sakura-core` reading `id.def` itself.
 pub use ranking::it_terms::{IT_SUFFIX_CLASS_RANGE, PLAIN_NOUN_STEM_RANGES, SOU_STEM_CLAIM_RANGES};
 pub(in crate::conversion) use ranking::{
-    connection_cost, final_particle_connection, is_kana_fragment_prefix_split, numeric_form_cost,
+    connection_cost, final_particle_connection, function_word_start_cost,
+    is_kana_fragment_prefix_split, noun_covers_reading, numeric_form_cost, ordinal_prefix_cost,
     sort_by_cost, synthetic_run_cost, ClosingParticle,
 };
 pub use repair_plan::{
@@ -203,6 +204,9 @@ pub struct Converter {
     /// Class of the final particle that reads the last kana of that reading,
     /// when it ends in `ね` or `よ` (#488).
     closing_particle: Option<ClosingParticle>,
+    /// A common noun covers that reading and nothing precedes it, so a
+    /// particle or auxiliary is an unlikely start (#372).
+    noun_covers_input: bool,
     /// Present only while materializing the bounded tail+current pass.
     cross_commit_reading_boundary: Option<usize>,
     lattice_node_budget: usize,
@@ -251,6 +255,7 @@ impl Converter {
             open_end: false,
             input_len: 0,
             closing_particle: None,
+            noun_covers_input: false,
             cross_commit_reading_boundary: None,
             lattice_node_budget: MAX_LATTICE_NODES,
             search_state_budget: MAX_SEARCH_STATES,
@@ -469,12 +474,8 @@ impl Converter {
                         }
                     }
                     if self.candidates.len() < options.max_candidates {
-                        search = self.search_n_best(
-                            dictionary,
-                            user_dictionary,
-                            reading,
-                            options.max_candidates,
-                        )?;
+                        search =
+                            self.search_n_best(dictionary, user_dictionary, reading, options)?;
                     } else {
                         search.terminal = ConversionSearchTerminal::CandidateLimitReached;
                     }
@@ -969,7 +970,13 @@ impl Converter {
                                 dictionary,
                                 user_dictionary,
                                 input.lookup_reading,
-                                alternative_limit,
+                                // The compound coherence pass does not run on
+                                // these alternatives, so no support is kept.
+                                ConversionOptions {
+                                    max_candidates: alternative_limit,
+                                    it_bias_per_mille: 0,
+                                    ..options
+                                },
                             )?;
                         } else if !self.candidates.is_empty() {
                             search.terminal = ConversionSearchTerminal::CandidateLimitReached;
@@ -1209,8 +1216,8 @@ impl Converter {
         let lexical_predecessor = span.counter == Some(NumericCounter::Day)
             && start > 0
             && self.has_lexical_predecessor(start);
-        let form_cost =
-            numeric_form_cost(&reading[start..end], span).saturating_add(if lexical_predecessor {
+        let form_cost = Self::generated_form_cost(dictionary, &reading[start..end], span)?
+            .saturating_add(if lexical_predecessor {
                 GENERATED_DAY_SUFFIX_PENALTY
             } else {
                 0

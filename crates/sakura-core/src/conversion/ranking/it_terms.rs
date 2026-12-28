@@ -138,50 +138,98 @@ impl Converter {
         reading: &str,
         options: ConversionOptions,
     ) -> Result<(), ConversionError> {
-        if reading.chars().count() < MIN_IT_COMPOUND_READING_CHARS || options.it_bias_per_mille == 0
-        {
+        if !rewards_it_compounds(reading, options) {
             return Ok(());
         }
 
         for candidate in &mut self.candidates {
-            if is_whole_query_yield(candidate) {
-                continue;
-            }
-            let evidence = candidate.path_evidence();
-            if evidence.fallback_edges != 0
-                || evidence.generated_edges != 0
-                || evidence.spelling_edges != 0
-            {
-                continue;
-            }
-            let segments = candidate.segments();
-            let mut it_words = 0u16;
-            for (index, segment) in segments.iter().enumerate() {
-                if segment.it_word_count == 0 {
-                    continue;
-                }
-                // A lone IT word led by a suffix class is evidence only when
-                // `it_suffix_counts` accepts it; a fused entry carrying more
-                // than one IT word counts fully since the lexicon already
-                // priced the phrase (若年層).
-                if segment.it_word_count == 1
-                    && IT_SUFFIX_CLASS_RANGE.contains(&segment.left_id)
-                    && !it_suffix_counts(dictionary, reading, segments, index)?
-                {
-                    continue;
-                }
-                it_words = it_words.saturating_add(u16::from(segment.it_word_count));
-            }
-            if it_words == 0 {
-                continue;
-            }
-            let boost = i64::from(it_words)
-                .saturating_mul(IT_COMPOUND_WORD_BONUS)
-                .min(MAX_IT_COMPOUND_BOOST);
-            candidate.cost = candidate.cost.saturating_sub(boost);
+            let support = it_compound_support(dictionary, reading, candidate)?;
+            candidate.cost = candidate.cost.saturating_sub(support);
         }
         Ok(())
     }
+
+    /// Search keeps only the cheapest path of each spelling, and the IT support
+    /// above belongs to a path. A compound stored as one ordinary word therefore
+    /// hid its own two-word path: 確認画面 (6,826, no support) was found before
+    /// 確認 + 画面 (7,070, support 2,400), the support was lost, and 確認 +
+    /// スクリーン led the list at 6,590 (Issue #495). `duplicate` is such a later
+    /// path of `self.candidates[index]`; the kept candidate takes the cost at
+    /// which both reach the same total once
+    /// [`Self::apply_it_compound_coherence`] has run. Its segments, evidence and
+    /// dictionary identity stay those of the whole word. One IT word in an
+    /// ordinary phrase is not a technical compound and is not inherited:
+    /// 大きな + 自信 would otherwise take おおきなじしん from 大きな地震.
+    pub(in crate::conversion) fn keep_it_compound_support(
+        &mut self,
+        dictionary: &Dictionary<'_>,
+        reading: &str,
+        options: ConversionOptions,
+        index: usize,
+        duplicate: &ConversionCandidate,
+    ) -> Result<(), ConversionError> {
+        if !rewards_it_compounds(reading, options) {
+            return Ok(());
+        }
+        let duplicate_support = it_compound_support(dictionary, reading, duplicate)?;
+        if duplicate_support < MAX_IT_COMPOUND_BOOST {
+            return Ok(());
+        }
+        let kept = &mut self.candidates[index];
+        if is_whole_query_yield(kept) {
+            return Ok(());
+        }
+        let kept_support = it_compound_support(dictionary, reading, kept)?;
+        kept.cost = kept.cost.min(
+            duplicate
+                .cost
+                .saturating_sub(duplicate_support)
+                .saturating_add(kept_support),
+        );
+        Ok(())
+    }
+}
+
+fn rewards_it_compounds(reading: &str, options: ConversionOptions) -> bool {
+    options.it_bias_per_mille != 0 && reading.chars().count() >= MIN_IT_COMPOUND_READING_CHARS
+}
+
+/// The bounded reduction one candidate's own path earns; zero when the path
+/// carries no IT word or is not wholly lexical.
+fn it_compound_support(
+    dictionary: &Dictionary<'_>,
+    reading: &str,
+    candidate: &ConversionCandidate,
+) -> Result<i64, ConversionError> {
+    if is_whole_query_yield(candidate) {
+        return Ok(0);
+    }
+    let evidence = candidate.path_evidence();
+    if evidence.fallback_edges != 0 || evidence.generated_edges != 0 || evidence.spelling_edges != 0
+    {
+        return Ok(0);
+    }
+    let segments = candidate.segments();
+    let mut it_words = 0u16;
+    for (index, segment) in segments.iter().enumerate() {
+        if segment.it_word_count == 0 {
+            continue;
+        }
+        // A lone IT word led by a suffix class is evidence only when
+        // `it_suffix_counts` accepts it; a fused entry carrying more
+        // than one IT word counts fully since the lexicon already
+        // priced the phrase (若年層).
+        if segment.it_word_count == 1
+            && IT_SUFFIX_CLASS_RANGE.contains(&segment.left_id)
+            && !it_suffix_counts(dictionary, reading, segments, index)?
+        {
+            continue;
+        }
+        it_words = it_words.saturating_add(u16::from(segment.it_word_count));
+    }
+    Ok(i64::from(it_words)
+        .saturating_mul(IT_COMPOUND_WORD_BONUS)
+        .min(MAX_IT_COMPOUND_BOOST))
 }
 
 /// Whether one suffix-class IT word counts as compound evidence. A

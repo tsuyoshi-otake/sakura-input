@@ -8,6 +8,7 @@ use super::{
     MAX_CONVERSION_CANDIDATES, MAX_DICTIONARY_SURFACES_PER_READING, SINGLE_KANJI_ANNOTATION,
 };
 use crate::dictionary::{image_format, Dictionary, EntryFlags};
+use crate::numerals::parse_numeric_prefix;
 use crate::preferences::ConversionMethod;
 use crate::user_dictionary::UserDictionary;
 use crate::width::{CommaMark, PeriodMark, PunctuationStyle};
@@ -2320,6 +2321,111 @@ fn issue_306_exact_system_evidence_controls_only_internal_alias_admission() {
 }
 
 #[test]
+fn issue_495_a_whole_word_admits_only_the_alias_it_is_spelled_with() {
+    for (rows, expected) in [
+        (
+            vec![fixture_entry("ながわ", "名側", 1_000, EntryFlags::NONE)],
+            "名側",
+        ),
+        (
+            vec![fixture_entry("ながわ", "名川", 5_000, EntryFlags::NONE)],
+            "名川",
+        ),
+        (
+            vec![
+                fixture_entry("ながわ", "名側", 1_000, EntryFlags::NONE),
+                fixture_entry("ながわ", "名川", 5_000, EntryFlags::NONE),
+            ],
+            "名川",
+        ),
+    ] {
+        let mut rows = rows;
+        rows.extend([
+            fixture_entry("な", "名", 100, EntryFlags::NONE),
+            fixture_entry("がわ", "川", 100, EntryFlags::BOUNDARY_ALIAS),
+            fixture_entry("がわ", "側", 2_000, EntryFlags::NONE),
+        ]);
+        let bytes = synthetic_dictionary(&rows);
+        let dictionary = Dictionary::parse(&bytes).expect("dictionary");
+        let mut converter = Converter::new();
+        let candidates = converter
+            .convert(&dictionary, "ながわ", ConversionOptions::default())
+            .expect("conversion");
+        assert_eq!(candidates[0].text(), expected);
+    }
+}
+
+#[test]
+fn issue_495_a_counter_reading_known_only_as_a_word_keeps_the_word_first() {
+    let bytes = synthetic_dictionary(&[
+        fixture_entry("きゅうしゅう", "九州", 3_000, EntryFlags::NONE),
+        fixture_entry("いっしゅう", "一周", 3_000, EntryFlags::NONE),
+        fixture_entry("いっしゅう", "一週", 3_500, EntryFlags::NONE),
+        fixture_entry("は", "は", 100, EntryFlags::NONE),
+    ]);
+    let dictionary = Dictionary::parse(&bytes).expect("synthetic dictionary");
+    let mut converter = Converter::new();
+    for (reading, expected, alternate) in [
+        ("きゅうしゅう", "九州", "九週"),
+        ("きゅうしゅうは", "九州は", "九週は"),
+    ] {
+        let candidates = converter
+            .convert(&dictionary, reading, ConversionOptions::default())
+            .expect("counter reading");
+        assert_eq!(candidates[0].text(), expected);
+        assert!(candidates
+            .iter()
+            .any(|candidate| candidate.text() == alternate));
+    }
+
+    // Only an ordinary word; a word and a lexical number; no entry at all.
+    for (reading, expected) in [
+        ("きゅうしゅう", 5_000),
+        ("いっしゅう", 800),
+        ("ろくしゅう", 800),
+    ] {
+        let span = parse_numeric_prefix(reading).expect("number with a counter");
+        assert!(span.counter.is_some() && span.bytes == reading.len());
+        assert_eq!(
+            Converter::generated_form_cost(&dictionary, reading, span).expect("form cost"),
+            expected,
+            "{reading}"
+        );
+    }
+}
+
+#[test]
+fn issue_495_a_whole_word_inherits_the_support_of_its_technical_compound() {
+    let bytes = synthetic_dictionary(&[
+        fixture_entry("かくにんがめん", "確認画面", 5_000, EntryFlags::NONE),
+        fixture_entry("かくにん", "確認", 2_700, EntryFlags::IT),
+        fixture_entry("がめん", "画面", 3_200, EntryFlags::IT),
+        fixture_entry("がめん", "スクリーン", 3_300, EntryFlags::IT),
+        // One IT word in an ordinary phrase is not a technical compound.
+        fixture_entry("おおきなじしん", "大きな地震", 4_500, EntryFlags::NONE),
+        fixture_entry("おおきなじしん", "大きな自信", 5_000, EntryFlags::NONE),
+        fixture_entry("おおきな", "大きな", 2_000, EntryFlags::NONE),
+        fixture_entry("じしん", "自信", 3_500, EntryFlags::IT),
+    ]);
+    let dictionary = Dictionary::parse(&bytes).expect("synthetic dictionary");
+    let mut converter = Converter::new();
+    for (reading, expected) in [
+        ("かくにんがめん", ["確認画面", "確認スクリーン"]),
+        ("おおきなじしん", ["大きな地震", "大きな自信"]),
+    ] {
+        let candidates = converter
+            .convert(&dictionary, reading, ConversionOptions::default())
+            .expect("compound conversion");
+        assert_eq!([candidates[0].text(), candidates[1].text()], expected);
+        assert_eq!(
+            candidates[0].segments().len(),
+            1,
+            "the whole word keeps its own segments"
+        );
+    }
+}
+
+#[test]
 fn issue_306_boundary_alias_survives_v1_image_round_trip() {
     let flags = EntryFlags::BOUNDARY_ALIAS | EntryFlags::PREDICTION;
     let bytes = synthetic_dictionary(&[fixture_entry("がわ", "川", 1667, flags)]);
@@ -2367,12 +2473,20 @@ fn issue_306_user_word_does_not_grant_system_exact_reading_exception() {
 
 #[test]
 fn issue_306_repaired_alias_uses_the_same_boundary_admission() {
-    let bytes =
-        synthetic_dictionary(&[fixture_entry("がわ", "川", 100, EntryFlags::BOUNDARY_ALIAS)]);
+    let bytes = synthetic_dictionary(&[
+        fixture_entry("がわ", "川", 100, EntryFlags::BOUNDARY_ALIAS),
+        fixture_entry("ながわ", "名川", 5000, EntryFlags::NONE),
+        fixture_entry("てがわ", "手側", 5000, EntryFlags::NONE),
+    ]);
     let dictionary = Dictionary::parse(&bytes).expect("dictionary");
     let mut converter = Converter::new();
-    for (start, exact, expected) in [(0, false, 1), (0, true, 1), (3, false, 0), (3, true, 1)] {
-        converter.reset(start + "がわ".len());
+    for (start, reading, expected) in [
+        (0, "がわ", 1),
+        (3, "きがわ", 0),
+        (3, "ながわ", 1),
+        (3, "てがわ", 0),
+    ] {
+        converter.reset(reading.len());
         if start > 0 {
             converter
                 .add_node(
@@ -2399,10 +2513,10 @@ fn issue_306_repaired_alias_uses_the_same_boundary_admission() {
                 1,
                 ConversionOptions::default(),
                 RepairKind::Rule,
-                exact,
+                reading,
             )
             .expect("repair admission");
-        assert_eq!(added, expected, "start={start} exact={exact}");
+        assert_eq!(added, expected, "reading={reading}");
         assert_eq!(converter.nodes.len() - before, expected);
     }
 }

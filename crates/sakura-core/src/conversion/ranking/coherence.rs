@@ -1,4 +1,5 @@
 use super::super::{char_class, CharClass, ConversionCandidate, Converter};
+use super::initial_word::function_word_start_cost;
 
 /// A one-character hiragana lead segment carries no lexical evidence of its
 /// own: nothing in it says the user meant a phrase to start there. A path that
@@ -19,7 +20,9 @@ impl Converter {
     /// Drops the kana-fragment splices described on
     /// [`KANA_FRAGMENT_SPLIT_COST_WINDOW`]. The window is measured from the
     /// cheapest whole-reading path, so a reading that produced no whole-reading
-    /// candidate at all keeps everything it found.
+    /// candidate at all keeps everything it found. It asks how good the splice
+    /// is, so the cost that only ranks a function-word start (Issue #372) does
+    /// not count: と場 would otherwise leave the page it belongs to.
     pub(in crate::conversion) fn drop_kana_fragment_prefix_splits(&mut self) {
         let Some(best_whole_reading_cost) = self
             .candidates
@@ -31,8 +34,14 @@ impl Converter {
             return;
         };
         let ceiling = best_whole_reading_cost.saturating_add(KANA_FRAGMENT_SPLIT_COST_WINDOW);
+        let noun_covers_input = self.noun_covers_input;
         self.candidates.retain(|candidate| {
-            candidate.cost <= ceiling || !is_kana_fragment_prefix_split(candidate)
+            let start_cost = match candidate.segments().first() {
+                Some(first) if noun_covers_input => function_word_start_cost(first.left_id),
+                _ => 0,
+            };
+            candidate.cost.saturating_sub(start_cost) <= ceiling
+                || !is_kana_fragment_prefix_split(candidate)
         });
     }
 }

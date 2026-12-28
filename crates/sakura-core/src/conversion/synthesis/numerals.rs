@@ -10,7 +10,8 @@ use super::super::{
     dictionary_exact_surface_entry, numeric_form_cost, sort_by_cost, CandidateEvidence,
     CandidateOrigin, CommitBridgeTailStorage, ConversionCandidate, ConversionError,
     ConversionSegment, Converter, GeneratedSurface, NodeSpec, PathEvidence, Surface,
-    MAX_GENERATED_SURFACES, NONE, NO_SYSTEM_ENTRY_INDEX, NUMBER_FORM_COST,
+    BARE_KANA_NUMBER_FORM_COST, MAX_GENERATED_SURFACES, NONE, NO_SYSTEM_ENTRY_INDEX,
+    NUMBER_FORM_COST,
 };
 
 enum QuantityContext {
@@ -45,6 +46,46 @@ impl Converter {
             index = node.next_at_end;
         }
         context
+    }
+
+    /// Cost of the generated spellings of `reading`, which `span` covers.
+    ///
+    /// A counter normally proves that kana spells a number, so the forms are
+    /// cheap. It proves nothing when the lexicon knows the reading only as an
+    /// ordinary word: きゅうしゅう is 九州 and 吸収 there and never 九週, yet
+    /// 九週は led きゅうしゅうは (Issue #495). Such forms take the cost of a
+    /// number without a counter and stay selectable. A reading with a lexical
+    /// number (二時 next to 虹) keeps the cheap forms.
+    pub(in crate::conversion) fn generated_form_cost(
+        dictionary: &Dictionary<'_>,
+        reading: &str,
+        span: NumericSpan,
+    ) -> Result<i64, ConversionError> {
+        let cost = numeric_form_cost(reading, span);
+        if span.counter.is_none() {
+            return Ok(cost);
+        }
+        let mut is_word = false;
+        dictionary
+            .common_prefix_search(reading, |matched| {
+                is_word = matched.matched_bytes == reading.len()
+                    && !matched.entry.flags.contains(EntryFlags::NON_INITIAL);
+                !is_word
+            })
+            .map_err(ConversionError::Dictionary)?;
+        if !is_word {
+            return Ok(cost);
+        }
+        for style in NUMERIC_STYLES {
+            let mut text = FixedStr::<MAX_PREEDIT_BYTES>::new();
+            if style.write(span, &mut text).is_ok()
+                && dictionary_exact_surface_entry(dictionary, reading, text.as_str(), None)?
+                    .is_some()
+            {
+                return Ok(cost);
+            }
+        }
+        Ok(cost.max(BARE_KANA_NUMBER_FORM_COST))
     }
 
     /// One additional path for the complete quantity. Leave dictionary and
@@ -180,7 +221,7 @@ impl Converter {
         if span.bytes != reading.len() || !should_emit_numeric_span(span) {
             return Ok(());
         }
-        let form_cost = numeric_form_cost(reading, span);
+        let form_cost = Self::generated_form_cost(dictionary, reading, span)?;
         let mut forms = Vec::new();
         for style in Self::numeric_styles(dictionary, reading, span)? {
             let mut text = FixedStr::<MAX_PREEDIT_BYTES>::new();

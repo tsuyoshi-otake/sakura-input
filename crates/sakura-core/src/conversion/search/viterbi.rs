@@ -6,8 +6,8 @@ use crate::dictionary::Dictionary;
 use crate::user_dictionary::UserDictionary;
 
 use super::super::{
-    connection_cost, make_candidate, CandidateMaterialization, ConversionError,
-    ConversionSearchTerminal, Converter, LeftContextId, RightContextId, Surface, NONE, NONE_STATE,
+    make_candidate, CandidateMaterialization, ConversionError, ConversionOptions,
+    ConversionSearchTerminal, Converter, Surface, NONE, NONE_STATE,
 };
 use super::Node;
 
@@ -177,7 +177,7 @@ impl Converter {
         dictionary: &Dictionary<'_>,
         user_dictionary: Option<&UserDictionary>,
         reading: &str,
-        wanted: usize,
+        options: ConversionOptions,
     ) -> Result<SearchRun, ConversionError> {
         let mut budget_reached = false;
         let mut incoherent_prefixes_pruned = 0usize;
@@ -185,12 +185,9 @@ impl Converter {
         while node != NONE {
             let lattice_node = self.nodes[node];
             if lattice_node.suffix_cost != i64::MAX {
-                let cost = connection_cost(
-                    dictionary,
-                    RightContextId::new(self.initial_right_id),
-                    LeftContextId::new(lattice_node.left_id),
-                )
-                .saturating_add(lattice_node.local_cost);
+                let cost = self
+                    .start_edge_cost(dictionary, lattice_node.left_id, lattice_node.end)
+                    .saturating_add(lattice_node.local_cost);
                 if !self.push_state(
                     node,
                     cost,
@@ -274,10 +271,14 @@ impl Converter {
                     if existing_repair && !candidate.path_evidence().has_unconfirmed_repair() {
                         self.candidates.remove(index);
                         self.candidates.push(candidate);
+                    } else {
+                        self.keep_it_compound_support(
+                            dictionary, reading, options, index, &candidate,
+                        )?;
                     }
                 } else {
                     self.candidates.push(candidate);
-                    if self.candidates.len() >= wanted {
+                    if self.candidates.len() >= options.max_candidates {
                         return Ok(SearchRun {
                             terminal: ConversionSearchTerminal::CandidateLimitReached,
                             states_pushed: self.states.len(),

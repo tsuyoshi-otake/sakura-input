@@ -1,6 +1,6 @@
 use sakura_values::{FixedStr, MAX_PREEDIT_BYTES};
 
-use crate::dictionary::{Dictionary, EntryFlags};
+use crate::dictionary::{Dictionary, Entry, EntryFlags};
 use crate::input_repair::{
     allows_system_entry, collect_repair_variants, english_spelling_katakana_reading, RepairKind,
     COMMIT_HISTORY_PENALTY, ENGLISH_KATAKANA_PENALTY, EXACT_SPAN_REPAIR_PENALTY,
@@ -12,11 +12,12 @@ use crate::user_dictionary::UserDictionary;
 
 use super::super::ranking::homophone::HomophoneHint;
 use super::super::{
-    connection_cost, final_particle_connection, synthetic_run_cost, ClosingParticle,
-    ConversionError, ConversionOptions, Converter, LeftContextId, RightContextId, Surface,
-    BASE_DICTIONARY_EDGES_PER_READING, COUNTER_FORMS, COUNTER_WORD_COST, DEFAULT_NOUN_ID,
-    DIGIT_NOUN_ID, FALLBACK_WORD_COST, KATAKANA_BASE_COST, KATAKANA_COST_PER_CHAR,
-    MAX_DICTIONARY_SURFACES_PER_READING, NONE, RUN_BASE_COST, RUN_COST_PER_CHAR,
+    connection_cost, final_particle_connection, function_word_start_cost, noun_covers_reading,
+    ordinal_prefix_cost, synthetic_run_cost, ClosingParticle, ConversionError, ConversionOptions,
+    Converter, LeftContextId, RightContextId, Surface, BASE_DICTIONARY_EDGES_PER_READING,
+    COUNTER_FORMS, COUNTER_WORD_COST, DEFAULT_NOUN_ID, DIGIT_NOUN_ID, FALLBACK_WORD_COST,
+    KATAKANA_BASE_COST, KATAKANA_COST_PER_CHAR, MAX_DICTIONARY_SURFACES_PER_READING, NONE,
+    RUN_BASE_COST, RUN_COST_PER_CHAR,
 };
 
 /// Extra cost of ending the input on a `NON_FINAL` stem (Issue #372). It must
@@ -135,14 +136,51 @@ struct CharRun {
     chars: usize,
 }
 
-fn admits_system_boundary(flags: EntryFlags, start: usize, has_exact_system_reading: bool) -> bool {
-    // #306: this is a query-level guard, not a per-span guard. A protected
-    // word inside a longer phrase (e.g. あおがわのほとり) may still change.
+/// Whether an entry with `flags` may stand at `start` of a query.
+/// `whole_word_keeps_alias` answers [`whole_word_contains`] and runs only for
+/// a boundary alias inside the query.
+///
+/// #306: this is a query-level guard, not a per-span guard. A protected
+/// word inside a longer phrase (e.g. あおがわのほとり) may still change.
+fn admits_system_boundary<E>(
+    flags: EntryFlags,
+    start: usize,
+    whole_word_keeps_alias: impl FnOnce() -> Result<bool, E>,
+) -> Result<bool, E> {
     if start == 0 {
-        !flags.contains(EntryFlags::NON_INITIAL)
+        Ok(!flags.contains(EntryFlags::NON_INITIAL))
+    } else if flags.contains(EntryFlags::BOUNDARY_ALIAS) {
+        whole_word_keeps_alias()
     } else {
-        !flags.contains(EntryFlags::BOUNDARY_ALIAS) || has_exact_system_reading
+        Ok(true)
     }
+}
+
+/// Whether some system word reads exactly `reading` and is spelled with
+/// `alias`. 石川 keeps the 川 alias in いしがわ. An exact reading spelled any
+/// other way is evidence against the alias: 会社側 alone used to admit it and
+/// then lose かいしゃがわ to 会社 + 川 (Issue #495).
+fn whole_word_contains(
+    dictionary: &Dictionary<'_>,
+    reading: &str,
+    alias: Entry,
+) -> Result<bool, crate::dictionary::Error> {
+    let mut alias_text = FixedStr::<MAX_PREEDIT_BYTES>::new();
+    dictionary.write_surface(alias, &mut alias_text)?;
+    let mut found = false;
+    let mut failure = None;
+    dictionary.common_prefix_search(reading, |matched| {
+        if matched.matched_bytes != reading.len() {
+            return true;
+        }
+        let mut word = FixedStr::<MAX_PREEDIT_BYTES>::new();
+        match dictionary.write_surface(matched.entry, &mut word) {
+            Ok(()) => found = word.as_str().contains(alias_text.as_str()),
+            Err(error) => failure = Some(error),
+        }
+        !found && failure.is_none()
+    })?;
+    failure.map_or(Ok(found), Err)
 }
 
 fn char_run(reading: &str, start: usize) -> CharRun {
@@ -207,6 +245,12 @@ impl Converter {
             RightContextId::new(previous_right_id),
             LeftContextId::new(left_id),
         );
+        let connection = match surface {
+            Surface::Dictionary { .. } => {
+                connection.saturating_add(ordinal_prefix_cost(previous_right_id, left_id))
+            }
+            _ => connection,
+        };
         if end != self.input_len || self.open_end {
             return connection;
         }
@@ -228,6 +272,27 @@ impl Converter {
         }
     }
 
+    /// Cost of the edge from the left context to a word that starts the
+    /// reading in `left_id` and ends at byte `end`. The forward pass and the
+    /// N-best search share it for the same reason as [`Self::word_edge_cost`].
+    pub(in crate::conversion) fn start_edge_cost(
+        &self,
+        dictionary: &Dictionary<'_>,
+        left_id: u16,
+        end: usize,
+    ) -> i64 {
+        let connection = connection_cost(
+            dictionary,
+            RightContextId::new(self.initial_right_id),
+            LeftContextId::new(left_id),
+        );
+        if self.noun_covers_input && end != self.input_len {
+            connection.saturating_add(function_word_start_cost(left_id))
+        } else {
+            connection
+        }
+    }
+
     pub(in crate::conversion) fn build_lattice(
         &mut self,
         dictionary: &Dictionary<'_>,
@@ -237,6 +302,7 @@ impl Converter {
         commit_repairs: &[FixedStr<MAX_PREEDIT_BYTES>],
     ) -> Result<(), ConversionError> {
         self.closing_particle = ClosingParticle::for_reading(reading);
+        self.noun_covers_input = false;
         if options.method == ConversionMethod::SingleSegment {
             return self.build_single_segment_lattice(
                 dictionary,
@@ -257,16 +323,21 @@ impl Converter {
             synthetic_id
         };
         let mut previous_class = None;
-        let mut has_exact_system_reading = false;
-        dictionary
-            .common_prefix_search(reading, |matched| {
-                if matched.matched_bytes == reading.len() {
-                    has_exact_system_reading = true;
-                    return false;
-                }
-                true
-            })
-            .map_err(ConversionError::Dictionary)?;
+        if self.initial_right_id == 0 && !options.open_end {
+            let mut noun_covers_input = false;
+            dictionary
+                .common_prefix_search(reading, |matched| {
+                    noun_covers_input = !matched.entry.flags.contains(EntryFlags::NON_INITIAL)
+                        && noun_covers_reading(
+                            matched.entry.right_id,
+                            &reading[..matched.matched_bytes],
+                            &reading[matched.matched_bytes..],
+                        );
+                    !noun_covers_input
+                })
+                .map_err(ConversionError::Dictionary)?;
+            self.noun_covers_input = noun_covers_input;
+        }
         // One slot-owned budget for the whole lattice, reset per reading
         // start: a fresh one per start cost a 1,040-byte stack construction
         // per character before #94/#95, and a heap one would allocate.
@@ -302,12 +373,18 @@ impl Converter {
                         options.input_support,
                         options.skip_input_repair,
                         matched.entry.flags,
-                    ) || !admits_system_boundary(
-                        matched.entry.flags,
-                        start,
-                        has_exact_system_reading,
                     ) {
                         return true;
+                    }
+                    match admits_system_boundary(matched.entry.flags, start, || {
+                        whole_word_contains(dictionary, reading, matched.entry)
+                    }) {
+                        Ok(true) => {}
+                        Ok(false) => return true,
+                        Err(error) => {
+                            failure = Some(ConversionError::Dictionary(error));
+                            return false;
+                        }
                     }
                     if matched.matched_bytes != last_length {
                         last_length = matched.matched_bytes;
@@ -393,11 +470,10 @@ impl Converter {
             // rule those edges use.
             let _ = self.add_local_repair_edges(
                 dictionary,
-                &reading[start..],
+                reading,
                 start,
                 candidates_for_length,
                 options,
-                has_exact_system_reading,
                 |end| {
                     !(atomic_token && (!at_token_start || end < run.end))
                         && user_dictionary
@@ -557,13 +633,13 @@ impl Converter {
     pub(in crate::conversion) fn add_local_repair_edges(
         &mut self,
         dictionary: &Dictionary<'_>,
-        typed_suffix: &str,
+        reading: &str,
         start: usize,
         exact_edges_for_length: usize,
         options: ConversionOptions,
-        has_exact_system_reading: bool,
         user_word_ends_at: impl Fn(usize) -> bool,
     ) -> Result<(), ConversionError> {
+        let typed_suffix = &reading[start..];
         let mut support = options.input_support;
         if !support.is_active() || options.skip_input_repair || typed_suffix.is_empty() {
             return Ok(());
@@ -600,7 +676,7 @@ impl Converter {
                 remaining_slots,
                 options,
                 variant.kind,
-                has_exact_system_reading,
+                reading,
             )?;
             remaining_slots = remaining_slots.saturating_sub(added);
         }
@@ -616,7 +692,7 @@ impl Converter {
                     remaining_slots,
                     options,
                     RepairKind::EnglishSpelling,
-                    has_exact_system_reading,
+                    reading,
                 )?;
             }
         }
@@ -685,7 +761,7 @@ impl Converter {
                 remaining_slots,
                 options,
                 RepairKind::CommitHistory,
-                false, // Whole-query repairs always start at zero.
+                reading,
             )?;
             remaining_slots = remaining_slots.saturating_sub(added);
         }
@@ -703,13 +779,14 @@ impl Converter {
         remaining_slots: usize,
         options: ConversionOptions,
         repair: RepairKind,
-        has_exact_system_reading: bool,
+        reading: &str,
     ) -> Result<usize, ConversionError> {
         if remaining_slots == 0 || repaired.is_empty() {
             return Ok(0);
         }
         let mut added = 0usize;
         let mut lattice_full = false;
+        let mut failure = None;
         let result = dictionary.common_prefix_search(repaired, |matched| {
             if matched.matched_bytes != repaired.len() {
                 return true;
@@ -718,9 +795,18 @@ impl Converter {
                 options.input_support,
                 options.skip_input_repair,
                 matched.entry.flags,
-            ) || !admits_system_boundary(matched.entry.flags, start, has_exact_system_reading)
-            {
+            ) {
                 return true;
+            }
+            match admits_system_boundary(matched.entry.flags, start, || {
+                whole_word_contains(dictionary, reading, matched.entry)
+            }) {
+                Ok(true) => {}
+                Ok(false) => return true,
+                Err(error) => {
+                    failure = Some(error);
+                    return false;
+                }
             }
             if added >= remaining_slots {
                 return false;
@@ -765,7 +851,9 @@ impl Converter {
         if lattice_full {
             return Ok(added);
         }
-        result.map_err(ConversionError::Dictionary)?;
+        result
+            .and(failure.map_or(Ok(()), Err))
+            .map_err(ConversionError::Dictionary)?;
         Ok(added)
     }
 
@@ -848,7 +936,6 @@ impl Converter {
             0,
             exact_edges_added,
             options,
-            false,
             |end| {
                 end == reading_len
                     && user_dictionary.is_some_and(|user| user_defines_reading(user, reading))
@@ -962,12 +1049,8 @@ impl Converter {
         }
         let (best_cost, best_previous) = if spec.start == 0 {
             (
-                connection_cost(
-                    dictionary,
-                    RightContextId::new(self.initial_right_id),
-                    LeftContextId::new(spec.left_id),
-                )
-                .saturating_add(spec.local_cost),
+                self.start_edge_cost(dictionary, spec.left_id, spec.end)
+                    .saturating_add(spec.local_cost),
                 NONE,
             )
         } else {
@@ -1122,8 +1205,8 @@ mod boundary_tests {
                 .zip(expected)
             {
                 assert_eq!(
-                    admits_system_boundary(flags, start, exact),
-                    expected,
+                    admits_system_boundary(flags, start, || Ok::<_, ()>(exact)),
+                    Ok(expected),
                     "flags={flags:?} start={start} exact={exact}"
                 );
             }
