@@ -4839,6 +4839,92 @@ fn issue_372_a_segment_before_more_preedit_keeps_its_stem() {
     assert_ne!(top(false), "歩い");
 }
 
+/// Issue #495: a word that owns the whole reading, against the splice that led
+/// in 2.0.49. The rules and the rejected variants are in
+/// `docs/decisions/issue-372-initial-word.md`.
+const ISSUE_495_LEADERS: &[(&str, &str)] = &[
+    // A particle, an auxiliary or the ordinal 第 does not start these.
+    ("にしゅうかん", "二週間"),
+    ("はちょう", "波長"),
+    ("ただいがく", "他大学"),
+    ("だいもんだい", "大問題"),
+    // がわ is 川 only inside a word spelled with it.
+    ("かいしゃがわ", "会社側"),
+    ("かいはつがわ", "開発側"),
+    // The lexicon knows no number with these readings.
+    ("きゅうしゅうは", "吸収は"),
+    ("じっしゅう", "実習"),
+    ("れいねん", "例年"),
+    // One whole word keeps the support of 確認 + 画面.
+    ("かくにんがめん", "確認画面"),
+    ("がめんきょうゆう", "画面共有"),
+    // No katakana echo of a native word.
+    ("はいし", "廃止"),
+    ("かいしゃが", "会社が"),
+    // Priced rows, one or two per reason.
+    ("ごけんち", "誤検知"),
+    ("ごどうさ", "誤動作"),
+    ("しきべつし", "識別子"),
+    ("しんこくさ", "深刻さ"),
+    ("いちじょうほう", "位置情報"),
+    ("さいぶんか", "細分化"),
+    ("せんたくか", "選択可"),
+    ("ついかきのう", "追加機能"),
+    ("ごごきゅう", "午後休"),
+    ("まんかい", "満開"),
+    ("てんぽよくすすめる", "テンポよく進める"),
+    ("わんりょく", "腕力"),
+    ("らんし", "卵子"),
+    ("こうしんひんど", "更新頻度"),
+];
+
+/// Issue #495: the readings next to those keep their own spelling.
+const ISSUE_495_CONTROLS: &[(&str, &str)] = &[
+    ("をかくにん", "を確認"),
+    ("がひつよう", "が必要"),
+    ("だいいっかい", "第一回"),
+    ("だいなんかい", "第何回"),
+    ("いしかわ", "石川"),
+    ("さんじかん", "三時間"),
+    ("ろくにん", "六人"),
+    ("おおきなじしん", "大きな地震"),
+    ("しきべつします", "識別します"),
+    ("かくちょうしない", "拡張しない"),
+    ("さぎした", "詐欺した"),
+    ("せんたくかのう", "選択可能"),
+    ("すうまんかい", "数万回"),
+    ("きのうはありがとう", "昨日はありがとう"),
+    ("ごはんていをおねがいします", "ご判定をお願いします"),
+    ("てんぽ", "店舗"),
+    ("わん", "ワン"),
+    ("ろう", "ロウ"),
+    ("らん", "ラン"),
+    ("ひんと", "ヒント"),
+];
+
+fn issue_495_wrong_tops(expected: &[(&str, &str)]) -> Vec<String> {
+    expected
+        .iter()
+        .map(|&(reading, expected)| (reading, expected, top_text(reading)))
+        .filter(|(_, expected, top)| top != expected)
+        .map(|(reading, expected, top)| format!("{reading}: expected {expected}, got {top}"))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs the built system dictionary in artifacts/release"]
+fn issue_495_a_word_that_owns_the_reading_leads_the_splice() {
+    let wrong = issue_495_wrong_tops(ISSUE_495_LEADERS);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+#[ignore = "needs the built system dictionary in artifacts/release"]
+fn issue_495_neighbouring_readings_keep_their_spelling() {
+    let wrong = issue_495_wrong_tops(ISSUE_495_CONTROLS);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Issue #454: five reported readings led with a wrong context-free top-1
 /// (将暉 over 正気, the 第+全 splice over 大全, 貧弱層 over 貧弱そう, a
 /// と+カタカナ splice over トランスクリプト, and 維持+れるように over the

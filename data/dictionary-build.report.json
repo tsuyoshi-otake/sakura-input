@@ -50,8 +50,8 @@
           },
           {
             "file": "curated-homophone-details.tsv",
-            "bytes": 124568,
-            "sha256": "c4789acacb967632c04860f4b790ba08b7452f434289958697a23e6cbf421e37"
+            "bytes": 123395,
+            "sha256": "41e5ec80a5d7b2d168b44935f6481bfa9bcb99eda3e7f014314b7e5df5cd6355"
           },
           {
             "file": "curated-symbol-details.tsv",
@@ -194,8 +194,8 @@
     },
     "curated_homophone_details": {
       "file": "curated-homophone-details.tsv",
-      "bytes": 124568,
-      "sha256": "c4789acacb967632c04860f4b790ba08b7452f434289958697a23e6cbf421e37"
+      "bytes": 123395,
+      "sha256": "41e5ec80a5d7b2d168b44935f6481bfa9bcb99eda3e7f014314b7e5df5cd6355"
     },
     "curated_symbol_details": {
       "file": "curated-symbol-details.tsv",
@@ -224,8 +224,8 @@
     },
     "conversion_priorities": {
       "file": "conversion-priorities.tsv",
-      "bytes": 39069,
-      "sha256": "13d185bd37d35bfc8725d79462e382c1d3bdf03299ca2804eb4f41f3cbf3c25b"
+      "bytes": 42388,
+      "sha256": "f7a590fcf033670aae48458c2d5342015977e442cda98a0bbdc23bbd8d814741"
     },
     "verb_collocation_edges": {
       "file": "verb-collocation-edges.tsv",
@@ -251,13 +251,13 @@
     },
     "overlay_tsv": {
       "file": "it-terms.tsv",
-      "bytes": 2232583,
-      "sha256": "cb4297bb4440d4433f30d9d5c34c64f4a982af8fdf1c4d49ceef97d3da652a25"
+      "bytes": 2231131,
+      "sha256": "172edf1983c38eba1c5db1264a4cccf27b838812e43d1ffa9a18f4c48cb1da73"
     },
     "overlay_report": {
       "file": "it-terms.report.json",
       "bytes": 6146,
-      "sha256": "c81c6f25440d4102487c1a809f0e8e66ddbf0ed17c2cc1ff185a49bbd0116a00"
+      "sha256": "b0b5d322862d0c7ccc369c927b521e033ebb45fc4358f987332716247051573a"
     },
     "inflection_tsv": {
       "file": "inflection.tsv",
@@ -271,8 +271,8 @@
     },
     "dictionary": {
       "file": "system.dic",
-      "bytes": 46608804,
-      "sha256": "7f26790a3fe9bffefd2bdcdbc7d75958e9bddf1b1b9ad5331b43cf85c07848bf"
+      "bytes": 46607972,
+      "sha256": "46e57fc44e73835b1c6a312ca9a07439c483752c619df3236906690fae83b266"
     },
     "wordnet_report": {
       "file": "wordnet.report.json",
@@ -303,7 +303,7 @@
       {
         "file": "01_文法・機能語.tsv",
         "bytes": 1883710,
-        "sha256": "8628161279244cd9b0ecac8760cb7f70119c4c4d802a1498ae46bf4f03ade4da"
+        "sha256": "705a2beead70b3f0e7118b1310af7d17a02200171d25a6290379553faf026239"
       },
       {
         "file": "02_活用語.tsv",
@@ -312,8 +312,8 @@
       },
       {
         "file": "03_一般語.tsv",
-        "bytes": 6358380,
-        "sha256": "6f010eec57f646ddac274247f4b35d8cf0bdf3096057bc18e0cf192266f3c229"
+        "bytes": 6358673,
+        "sha256": "1dbe1ecebaf914813756583282897ecc78bd814ab5f9786eb21dc2be88c88562"
       },
       {
         "file": "04_慣用句・定型表現.tsv",
@@ -322,13 +322,13 @@
       },
       {
         "file": "05_数値・日付・単位.tsv",
-        "bytes": 343470,
-        "sha256": "0b7bcfb1c44b034e661b2aec89f43c51ac3f4b2c9011f2f97fb0dca695eaca3c"
+        "bytes": 343519,
+        "sha256": "1d31e4786f2db94d569b2c534945d041de57a108f2b4ea0fb609caa54567d620"
       },
       {
         "file": "06_人名.tsv",
-        "bytes": 4381714,
-        "sha256": "c6f798184be3eceef3bf50c07626228e10bd4c89bc653dde3a4918219795dc09"
+        "bytes": 4381855,
+        "sha256": "0ad6ffd43e28634c70c75f334d76b472fd3cbbd8f841f2dd471f360a4c756c00"
       },
       {
         "file": "07_地名.tsv",
@@ -342,8 +342,8 @@
       },
       {
         "file": "09_外来語・カタカナ語.tsv",
-        "bytes": 2478411,
-        "sha256": "bc69fc30d2e67a45a8d3c9b09101296d581993dfce2dc466eed200c723310b03"
+        "bytes": 2478755,
+        "sha256": "771d1a0593f1bd48fd56c7571d19c54c74b09d1b8d3882921d3c45e19ff94500"
       },
       {
         "file": "10_略語・英数字.tsv",
@@ -352,8 +352,8 @@
       },
       {
         "file": "11_IT・技術用語.tsv",
-        "bytes": 2297274,
-        "sha256": "b42eed7e03b7afbdc68494dd1957748a84312d8146eae441ea75e73ab751c9e0"
+        "bytes": 2295885,
+        "sha256": "faf621da5b82c470bc46e1dc7c6bc10c1bada35979e3750ecb3bdfba99afaeb0"
       },
       {
         "file": "12_専門用語.tsv",

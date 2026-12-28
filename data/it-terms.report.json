@@ -10,10 +10,10 @@
   "mozc_shards": 10,
   "upstream_systems": 2,
   "terms": 9653,
-  "surfaces": 32152,
+  "surfaces": 32125,
   "ascii_aliases": 17224,
   "ascii_only_terms": 1470,
-  "matched_to_mozc": 2283,
+  "matched_to_mozc": 2256,
   "defaulted": 29869,
   "duplicate_surfaces": 48,
   "upstream_yields": [

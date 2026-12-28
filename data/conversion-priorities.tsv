@@ -335,10 +335,6 @@ reading	surface	left_id	right_id	word_cost	prediction_cost	flags	annotation
 # が はか 接頭の候補9枠から 測る を押し出さない帯 (測るは 4800 未満で脱落)。
 はかく	破格	1931	1931	3800	5000	predict	
 はかく	破格	1851	1851	3800	5000	predict	
-# かいしゃ: カタカナ表記の カイシャ (2335) が漢字の 会社 (2750) より安く、
-# かいしゃさん / かいしゃが でカタカナが top になった。常用の漢字形を上に
-# するためカタカナ側を同音のまれな表記の帯 (3200) へ。
-かいしゃ	カイシャ	1851	1851	3200	4400	predict	
 # いてれーしょん: 反復 (4990) は綴り修復系の誤マッピングで、辞書にある
 # イテレーション (2886) を上回っていた。語彙欠落ではなく価格の問題。
 いてれーしょん	反復	1851	1851	7500	-		
@@ -598,3 +594,73 @@ reading	surface	left_id	right_id	word_cost	prediction_cost	flags	annotation
 # Keep the existing mixed-script alternative selectable after the compound
 # displaces the split null + ポインタ path. Do not spend another prediction slot.
 ぬるぽいんた	nullポインタ	1851	1851	6500	-	it	
+# Issue #495. Everyday words whose own entry lost to a phrase nobody writes.
+# Each price sits 60 below the path that led in 2.0.49, so an attached form
+# (識別します, 詐欺した) keeps its verb and a longer word keeps its own entry.
+# Readings with two current spellings (支援期間/支援機関, 決裁処理/決済処理)
+# are left as they were.
+# 誤 + noun lost to the honorific ご + the same noun. ご判定, ご表記 and ご情報 are
+# in polite use (ご判定をお願いします) and stay first.
+ごけんち	誤検知	2600	1841	3378	4578	predict	
+ごけんしゅつ	誤検出	2600	1841	3847	5047	predict	
+ごどうさ	誤動作	1841	1841	4801	6001	predict	
+ごぶんるい	誤分類	2600	1841	3664	4864	predict	
+ごけいほう	誤警報	2600	1841	4410	5610	predict	
+# A noun lost to the verb stem of its own first part, or to a homophone of it.
+かくちょうし	拡張子	1851	1851	5215	6415	predict	
+しきべつし	識別子	1851	1851	5441	6641	predict	
+さぎし	詐欺師	1841	1949	5095	6295	predict	
+ほいくし	保育士	1841	1949	4895	6095	predict	
+しんこくさ	深刻さ	1931	2033	4642	5842	predict	
+# A compound lost to two cheaper pieces that do not belong together.
+いちじょうほう	位置情報	1841	1851	4792	5992	predict	
+じどうせってい	自動設定	1851	1841	6187	-		
+じゅしんせってい	受信設定	1841	1841	6327	-		
+ぎょうむていけい	業務提携	1841	1841	5601	6801	predict	
+ぎょうむりょう	業務量	1841	1949	5169	6369	predict	
+しきんけいかく	資金計画	1851	1841	5840	7040	predict	
+ざいさんかんり	財産管理	1851	1841	6286	-		
+せいさんこうてい	生産工程	1841	1851	6205	-		
+きょういくきかん	教育機関	1841	1884	4713	5913	predict	
+にんしょうきかん	認証機関	1841	1884	5328	6528	predict	
+せいちょうきかい	成長機会	1841	1881	5929	7129	predict	
+がくしゅうきかい	学習機会	1841	1881	6062	-		
+きょういくかてい	教育課程	1841	1892	5810	7010	predict	
+こうえんしゃ	講演者	1841	1986	6334	-		
+とくべつしょう	特別賞	1931	1995	5014	6214	predict	
+だいしきゅう	大至急	2616	1851	4626	5826	predict	
+かくにんねがい	確認願い	1841	829	6791	-		
+こうしんりょう	香辛料	1851	1851	5286	6486	predict	
+こうしんりょう	更新料	1841	1949	5142	6342	predict	
+# 〜化 and 再〜 are productive, but 再文化, 利用化 and 選択化 are not words.
+さいぶんか	細分化	1841	1941	6402	-		
+りようか	利用可	1841	1949	5129	6329	predict	
+せんたくか	選択可	1841	1949	6225	-		
+へんこうか	変更可	1841	1949	6177	-		
+こうにゅうか	購入可	1841	1949	6029	-		
+# The adverbial 昨日 is priced to lead きのう (#537); after a noun it is 機能.
+ついかきのう	追加機能	1841	1841	5402	6602	predict	
+かんりきのう	管理機能	1841	1841	5158	6358	predict	
+つうちきのう	通知機能	1841	1841	5935	7135	predict	
+# A half-day leave, not a grade: 午後級 and 午前級 led.
+ごごきゅう	午後休	1909	1851	6344	-		
+ごぜんきゅう	午前休	1909	1851	6459	-		
+# A whole word that also reads as a number: 万回, 千 + 零.
+まんかい	満開	1851	1851	4619	5819	predict	
+せんれい	洗礼	1841	1841	4766	5966	predict	
+せんれい	先例	1851	1851	4970	6170	predict	
+# The duration is everyday; 参事官 is a job title.
+さんじかん	三時間	2046	2011	4042	5242	predict	
+# The IT sense 店舗 is cheap enough to take テンポ out of its own phrases. The
+# second class is the adverb よく before a verb (テンポよく進める).
+てんぽよく	テンポよく	1851	2456	7048	-		
+てんぽよく	テンポよく	1851	14	6545	-		
+てんぽあっぷ	テンポアップ	1851	1841	7126	-		
+# Short glossary loanwords carried a bonus of about 3,000 meant for long ones, so
+# they broke native words apart: ワン力 for 腕力, ロウや for 牢屋, ラン氏 for 卵子,
+# 更新ヒント for 更新頻度. They still lead their own reading. ラン also
+# has to stay ahead of LAN in ワークフローラン (#282).
+わん	ワン	1851	1851	3590	4790	it,predict	
+ろう	ロウ	1851	1851	4632	5832	it,predict	
+らん	ラン	1922	1922	1900	3100	it,predict	
+ひんと	ヒント	1841	1841	3581	4781	it,predict	

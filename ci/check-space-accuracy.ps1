@@ -96,6 +96,9 @@ try {
         'issue_537_yesterday_needs_a_destination_or_visit_clue'
         'issue_282_it_compounds_still_lead_after_the_yield'
         'issue_337_ordinary_kana_writings_keep_leading'
+        'issue_94_kana_fragment_splices_leave_the_candidate_page'
+        'issue_495_a_word_that_owns_the_reading_leads_the_splice'
+        'issue_495_neighbouring_readings_keep_their_spelling'
     )
     Invoke-SpaceTestSuite 'space_accuracy' @('issue_507_space_and_commit_match_snapshot')
 }
