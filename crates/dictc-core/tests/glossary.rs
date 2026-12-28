@@ -417,6 +417,51 @@ fn ascii_term_gains_a_phonetic_surface_only_when_mozc_attests_it() {
 }
 
 #[test]
+fn issue_495_a_kanji_word_with_an_english_alias_gains_no_katakana_echo() {
+    // `廃止` is spelled in kanji and Mozc carries it at this reading, so the
+    // reading is a native word's. Its English alias must not add `ハイシ`,
+    // even though Mozc lists that echo too.
+    let imported = yield_fixture(
+        &[term("廃止", "はいし", &["Abolishment"])],
+        "はいし\t7\t8\t4201\t廃止\nはいし\t7\t8\t7101\tハイシ\n",
+        4_800,
+    );
+    let surfaces: Vec<&str> = imported
+        .entries
+        .iter()
+        .filter(|entry| entry.reading == "はいし")
+        .map(|entry| entry.surface.as_str())
+        .collect();
+    assert_eq!(surfaces, ["Abolishment", "廃止"]);
+}
+
+#[test]
+fn issue_495_loanword_readings_keep_their_katakana_spelling() {
+    // A kanji gloss on a loanword's reading: Mozc does not read `行` as `ろう`,
+    // so the reading is still the loanword's (row).
+    let gloss = yield_fixture(
+        &[term("行", "ろう", &["row"])],
+        "ろう\t7\t8\t5724\tロウ\n",
+        4_800,
+    );
+    assert_eq!(
+        overlay_entry(&gloss, "ろう", "ロウ").word_cost,
+        5_724 - 400 - 3_000
+    );
+
+    // A katakana spelling the glossary states itself is not an echo.
+    let stated = yield_fixture(
+        &[term("看板", "かんばん", &["カンバン", "Kanban"])],
+        "かんばん\t7\t8\t3714\t看板\nかんばん\t7\t8\t6714\tカンバン\n",
+        4_800,
+    );
+    assert_eq!(
+        overlay_entry(&stated, "かんばん", "カンバン").word_cost,
+        6_714 - 400 - 3_000
+    );
+}
+
+#[test]
 fn ascii_only_terms_get_shift_readings_without_becoming_import_gaps() {
     let terms = parse_part(
         "technical.json",
