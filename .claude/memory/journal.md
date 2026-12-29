@@ -4511,3 +4511,12 @@ Only phase 1 is to be integrated; phases 2 and 3 are stopped. With product learn
 - Candidate: sakura_setup.exe 81,342,339 bytes, SHA-256 ac9910e80c6db17062f3513f937d93deb9c727b8b25856607c9a1470e9b9c89e; manifest release_sequence=57, authenticode=unsigned; signing-status.txt unsigned-owner-approved. Bundle installer and manifest are byte-identical to the candidate, the bundle notes equal the docs file, and the bundled dictionary report lists system.dic SHA-256 e05a2947...d056, the dictionary the local gates used.
 - Publish: scripts/publish-release.ps1 -Publish with the active DPAPI key by path, stdin /dev/null: exit 0. Published 2026-12-29T09:22:23Z, Latest, not a draft; installer (GitHub digest equals the manifest), manifest 519, signature 348; 1 valid pinned signature locally and on read-back. The releases/latest manifest reports 2.0.50, sequence 57, and its signature verifies.
 - Not done: installation on the owner's PC, an on-screen typed-input check, and the automatic update from 2.0.49.
+
+## 2026-12-29 - Sakura Input 2.0.50 installed on the owner's PC (#495)
+
+- The owner asked to install after the publication report. The published assets were downloaded again: size 81,342,339 and SHA-256 ac9910e8...c9c89e match the manifest, which has 1 valid pinned signature.
+- Elevated `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=` over 2.0.49: 7.8 s including UAC, `Installation process succeeded.`, `Need to restart Windows? No`; RestartManager found no application using the files.
+- The uninstall entry reports 2.0.50; engine and renderer run from `versions\2.0.50-e78b7b995e7d9811\`. Of 38 installed files, 30 match the release build input, 5 match the tag (icon, two documents, two licenses), 1 is the second copy of that icon and 2 are the Inno uninstaller. system.dic SHA-256 e05a2947...d056. No application crash event for a Sakura process.
+- Installed engine on a private pipe and private LOCALAPPDATA (`ime-eval capture`, empty learning store): six authored readings put the expected spelling first; a seventh, a clock time, was checked for its first segment only, because the capture reads the active segment.
+- Not done: an on-screen typed-input check, a check with the owner's learned spellings, and the automatic update from 2.0.49.
+- Learning: `ime-eval capture --eval-root <dir>` runs authored readings outside the tracked corpus. It needs `corpus/semantic/manifest.json` with `schema_version` and `case_count`; the installed dictionary is in `dict/`.
