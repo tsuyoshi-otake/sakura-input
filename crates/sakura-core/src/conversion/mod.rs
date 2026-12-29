@@ -1303,7 +1303,11 @@ impl Converter {
                 }
             }
         }
-        if let Some(counter) = span.counter.filter(|counter| counter.is_calendar()) {
+        // After 製 or 制 the edge ends in that suffix, not in the date.
+        if let Some(counter) = span
+            .counter
+            .filter(|counter| counter.is_calendar() && suffix.is_empty())
+        {
             let edge = Self::calendar_edge(dictionary, &reading[start..end], span, counter)?;
             if let Some(entry) = edge.lexical {
                 left_id = entry.left_id;

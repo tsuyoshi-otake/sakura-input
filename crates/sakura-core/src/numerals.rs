@@ -98,6 +98,28 @@ fn starts_with_any(text: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|prefix| text.starts_with(prefix))
 }
 
+/// Whether 生 or 製 may end before `after`: a particle, the copula or a suffix.
+fn ends_year_noun(after: &str) -> bool {
+    has_temporal_counter_boundary(after)
+        || (after.starts_with('だ') && !after.starts_with("だい"))
+        || starts_with_any(
+            after,
+            &[
+                "なの",
+                "なら",
+                "らし",
+                "かもしれ",
+                "より",
+                "じゃ",
+                "ばかり",
+                "しかいな",
+                "むけ",
+                "たち",
+                "よう",
+            ],
+        )
+}
+
 impl NumericSpan {
     /// The unit counted by a composed spoken number (さんじゅっぷん,
     /// はっぴゃくえん). A bare 十, 百 or 千 stays with the dictionary, where
@@ -175,7 +197,7 @@ impl NumericSpan {
             let school = after.strip_prefix('の').unwrap_or(after);
             if !starts_with_any(school, &SCHOOLS)
                 && !after.starts_with("はん")
-                && (ends(after) || starts_with_any(after, &["むけ", "たち", "よう"]))
+                && ends_year_noun(after)
             {
                 let surface = if self.value < 1_000 { "生" } else { "製" };
                 return [unit("せい", surface, true), None];
@@ -231,13 +253,7 @@ impl NumericSpan {
             {
                 return Some(YearSuffix::CourseLength);
             }
-            if after.starts_with("はん")
-                || !(has_temporal_counter_boundary(after)
-                    || after == "だ"
-                    || after.starts_with("むけ")
-                    || after.starts_with("たち")
-                    || after.starts_with("よう"))
-            {
+            if after.starts_with("はん") || !ends_year_noun(after) {
                 return None;
             }
             return match self.value {
@@ -1134,6 +1150,9 @@ mod tests {
             ("じゅうがついこうは", vec![("以降", true)]),
             ("いちねんせいの", vec![("生", true)]),
             ("にせんねんせい", vec![("製", true)]),
+            ("にせんねんせいなので", vec![("製", true)]),
+            ("さんねんせいらしい", vec![("生", true)]),
+            ("さんねんせいだいひょう", vec![]),
             ("よねんせいだいがく", vec![]),
             ("さんねんせいはんたい", vec![]),
             ("じゅうがつかん", vec![]),
@@ -1146,8 +1165,14 @@ mod tests {
 
     #[test]
     fn typed_year_suffix_needs_both_boundaries() {
-        for reading in ["3ねんせいの", "１２ねんはん", "7ねんごに", "10ねんいない"]
-        {
+        for reading in [
+            "3ねんせいの",
+            "3ねんせいなので",
+            "3ねんせいらしい",
+            "１２ねんはん",
+            "7ねんごに",
+            "10ねんいない",
+        ] {
             assert_eq!(
                 span(reading).year_suffix(reading),
                 Some(YearSuffix::Lexical),
@@ -1173,6 +1198,7 @@ mod tests {
             "3ねんせいど",
             "3ねんせいはん",
             "2024ねんせいぞう",
+            "2024ねんせいだいに",
             "3ねんかんり",
             "3ねんかんせい",
             "3ねんかんけい",
@@ -1182,10 +1208,19 @@ mod tests {
         ] {
             assert_eq!(span(reading).year_suffix(reading), None, "{reading}");
         }
-        assert_eq!(
-            span("２０２４ねんせい").year_suffix("２０２４ねんせい"),
-            Some(YearSuffix::Manufacture)
-        );
+        for reading in [
+            "２０２４ねんせい",
+            "2024ねんせいだった",
+            "2024ねんせいなので",
+            "2024ねんせいより",
+            "2024ねんせいかもしれない",
+        ] {
+            assert_eq!(
+                span(reading).year_suffix(reading),
+                Some(YearSuffix::Manufacture),
+                "{reading}"
+            );
+        }
         assert_eq!(
             span("4ねんせいだいがく").year_suffix("4ねんせいだいがく"),
             Some(YearSuffix::CourseLength)

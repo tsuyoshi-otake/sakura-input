@@ -2395,6 +2395,43 @@ fn issue_495_a_counter_reading_known_only_as_a_word_keeps_the_word_first() {
 }
 
 #[test]
+fn issue_495_a_year_with_its_suffix_connects_as_the_suffix() {
+    use super::DIGIT_NOUN_ID;
+    const SUFFIX: u16 = 1_958;
+    let bytes = synthetic_image_with_classes(
+        &[
+            // Dear enough that only the generated 4年制 can lead.
+            fixture_entry("ねん", "年", 9_000, EntryFlags::NONE),
+            fixture_entry("せい", "制", 9_000, EntryFlags::NONE),
+            fixture_entry("だいがく", "大学", 100, EntryFlags::NONE),
+            fixture_entry("だいがく", "大額", 100, EntryFlags::NONE),
+        ],
+        Vec::new(),
+        |surface| match surface {
+            "年" => DIGIT_NOUN_ID,
+            "制" => SUFFIX,
+            "大学" => 1,
+            "大額" => 2,
+            _ => 0,
+        },
+        // Enough classes for the number rules to apply.
+        DIGIT_NOUN_ID + 100,
+        // 大学 follows the suffix, 大額 follows the bare year.
+        &[(SUFFIX, 2, 9_000), (DIGIT_NOUN_ID, 1, 9_000)],
+    );
+    let dictionary = Dictionary::parse(&bytes).expect("synthetic dictionary");
+    let mut converter = Converter::new();
+    let candidates = converter
+        .convert(
+            &dictionary,
+            "4ねんせいだいがく",
+            ConversionOptions::default(),
+        )
+        .expect("typed year with a suffix");
+    assert_eq!(candidates[0].text(), "4年制大学");
+}
+
+#[test]
 fn issue_495_a_whole_word_inherits_the_support_of_its_technical_compound() {
     let bytes = synthetic_dictionary(&[
         fixture_entry("かくにんがめん", "確認画面", 5_000, EntryFlags::NONE),

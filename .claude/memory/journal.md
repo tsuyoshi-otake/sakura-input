@@ -4493,3 +4493,14 @@ Only phase 1 is to be integrated; phases 2 and 3 are stopped. With product learn
 - Learning: when a context rule needs a second exception, list what it applies to and not what it skips. The exceptions for 質 kept growing (借りる, 広い, 使う, 暗い, 窓); the words that only follow 質 are few.
 - Learning: sweep what stands before a number as well as what follows it. Every list so far started at the number, so 午前二時 was never measured, and none joined two amounts (二時二十分).
 - Learning: adding a digit reading needs the counters after it checked one by one. よ was read before 時 only at first, so じゅうよにん and じゅうくじ still fell apart.
+
+## 2026-12-29 - A date rule overwrote the suffix of a typed year; 2.0.50 prepared (#495, PR #539)
+
+- Symptom: a review comment on PR #539 said that the calendar lookup replaced the right context of 製 and 制 after a typed year. Checked against 2.0.49 with each build's own dictionary, the PR was worse in ordinary sentences: 2024ねんせいなので gave 2024年制なので, and the same before なのに, なら, らしい and じゃない; 盛大に became 第二. 2.0.49 had these right.
+- Root cause: two. `add_numeric_forms` ran the calendar step although the edge already ended in 製 or 制. And dates now end in the counter class, which makes a following 制 cheap, while the rule that writes 生 or 製 listed too few words after it.
+- Fix: the calendar step is skipped once a suffix is appended (`conversion/mod.rs`), and one list of what may follow 生 or 製 serves typed and kana years (`ends_year_noun` in `numerals.rs`).
+- Verification: 570 readings of a year + せい + 57 endings, 936 typed dates and 2,062 corpus and price-row readings against 2.0.49 and the reviewed commit. The readings above are right again, 3年生 now leads before より, なので and ばかり, and nothing outside year + せい changed. The new core test fails without the guard.
+- Not fixed: a noun directly after the suffix (2024ねんせいくるま) gives 制; 2.0.49 gave 性.
+- Release preparation: workspace, lock file (28 packages), installer and workflow default at 2.0.50, update sequence 56 to 57, release notes. Pre-publication checks: 67 personal-data-like strings in the tracked tree, the same as in v2.0.49; owner identities only; repository PUBLIC with no v2.0.50 tag or release; LICENSE (MIT) present.
+- Learning: the date sweeps typed the numbers in kana only. Sweep typed digits too when a change moves the class a generated number ends in.
+- Learning: a synthetic dictionary with too few classes skips the number rules without an error, so a new test passed with and without the fix. Prove that a test fails first, also for a one-line guard.
