@@ -1189,6 +1189,8 @@ impl Converter {
         if span.counter.is_none() && end < reading.len() {
             if let Some(amount) = span.scaled_quantity(&reading[start..]) {
                 self.add_scaled_quantity(dictionary, reading, start, span, amount)?;
+            } else if let Some(quantity) = span.counted_quantity(&reading[start..]) {
+                self.add_counted_quantity(dictionary, reading, start, span, quantity)?;
             }
             // A bare number prefix must not split ordinary words. せんじつ is
             // 先日, not 1000 followed by 日.
@@ -1213,7 +1215,10 @@ impl Converter {
             span.counter = None;
         }
         let mut end = start + span.bytes;
+        let typed = reading[start..]
+            .starts_with(|ch: char| ch.is_ascii_digit() || ('０'..='９').contains(&ch));
         let lexical_predecessor = span.counter == Some(NumericCounter::Day)
+            && !typed
             && start > 0
             && self.has_lexical_predecessor(start);
         let form_cost = Self::generated_form_cost(dictionary, &reading[start..end], span)?
@@ -1226,6 +1231,9 @@ impl Converter {
         let mut right_id = synthetic_id;
         let mut form_cost = form_cost;
         let mut suffix = "";
+        // Typed digits and a date the dictionary writes with digits are as
+        // good as a word. Other dates stay a guess after a lexical edge (#446).
+        let mut is_word = typed;
         if let Some(kind @ (YearSuffix::Manufacture | YearSuffix::CourseLength)) = year {
             let spelling = if kind == YearSuffix::Manufacture {
                 "製"
@@ -1295,6 +1303,17 @@ impl Converter {
                 }
             }
         }
+        if let Some(counter) = span.counter.filter(|counter| counter.is_calendar()) {
+            let edge = Self::calendar_edge(dictionary, &reading[start..end], span, counter)?;
+            if let Some(entry) = edge.lexical {
+                left_id = entry.left_id;
+                right_id = entry.right_id;
+                form_cost = i64::from(entry.word_cost).saturating_add(1);
+                is_word = true;
+            } else if let Some(counter_id) = edge.counter_id {
+                right_id = counter_id;
+            }
+        }
         for (index, style) in Self::numeric_styles(dictionary, &reading[start..end], span)?
             .into_iter()
             .enumerate()
@@ -1329,7 +1348,7 @@ impl Converter {
             self.generated.push(GeneratedSurface {
                 text,
                 annotation,
-                counter: span.counter,
+                counter: span.counter.filter(|_| !is_word),
             });
             self.add_node(
                 dictionary,
@@ -1343,7 +1362,7 @@ impl Converter {
                 },
             )?;
         }
-        Ok(())
+        self.add_calendar_units(dictionary, reading, start, span, left_id, form_cost)
     }
 }
 

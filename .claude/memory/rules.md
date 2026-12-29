@@ -250,3 +250,9 @@ provenance; active work should load the smaller matching topic extracts above.
 - A file that one program writes and another reads needs one path definition
   and a test at the documented path: a missing file reads as empty, so a
   mismatch raises no error (#530).
+- Lowering a word's price in `data/conversion-priorities.tsv` moves three things
+  that a list of nouns does not show (#495): its prediction price (word + 1,200,
+  so 来月以降 came before 来月), every verb collocation that uses the same
+  reading, and longer words that start with it. Run `accuracy-gate`, compare all
+  rows of `verb-collocation-edges.tsv` before and after, and give the generator
+  200 candidates per probe; with 20 it drops unlisted forms without a message.

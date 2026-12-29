@@ -4820,23 +4820,25 @@ fn issue_372_short_readings_do_not_end_on_a_ta_connection_stem() {
 #[ignore = "needs the built system dictionary in artifacts/release"]
 fn issue_372_a_segment_before_more_preedit_keeps_its_stem() {
     // A segment the user shrank to あるい inside あるいて is followed by て,
-    // so it is open-ended and 歩い stays its first candidate; the same
-    // reading closing the input leads with something that can finish it.
+    // so it is open-ended and 歩い stays its first candidate. A reading that
+    // closes the input prefers a word that can finish it: にかい is 二階, and
+    // に書い only before て.
     let conversion = open_conversion();
-    let top = |open_end: bool| {
+    let top = |reading: &str, open_end: bool| {
         conversion
             .with_candidates(
-                "あるい",
+                reading,
                 ConversionOptions {
                     open_end,
                     ..ConversionOptions::default()
                 },
                 |candidates| candidates[0].text().to_owned(),
             )
-            .expect("あるい converts")
+            .expect("the reading converts")
     };
-    assert_eq!(top(true), "歩い");
-    assert_ne!(top(false), "歩い");
+    assert_eq!(top("あるい", true), "歩い");
+    assert_eq!(top("にかい", true), "に書い");
+    assert_eq!(top("にかい", false), "二階");
 }
 
 /// Issue #495: a word that owns the whole reading, against the splice that led
@@ -4902,6 +4904,136 @@ const ISSUE_495_CONTROLS: &[(&str, &str)] = &[
     ("ひんと", "ヒント"),
 ];
 
+/// Issue #495: composed numbers, dates and everyday phrases that 2.0.49 led with
+/// a phrase nobody writes (3年感, 室を上げる, 側をわたる, 期限が着れて).
+const ISSUE_495_PHRASES: &[(&str, &str)] = &[
+    ("さんじゅうにん", "三十人"),
+    ("ごじゅっぷん", "五十分"),
+    ("はっぴゃくえん", "八百円"),
+    ("ごひゃっけんのもうしこみ", "五百件の申し込み"),
+    ("にじゅうよじかん", "24時間"),
+    ("じゅうくじにおわる", "19時に終わる"),
+    ("じゅうよにんがさんかした", "十四人が参加した"),
+    ("しちがつなのかにでかける", "7月7日に出かける"),
+    ("ごがついつかはやすみ", "5月5日は休み"),
+    ("にじかんでおわる", "二時間で終わる"),
+    ("くじかんねむる", "九時間眠る"),
+    ("10ふんかんかく", "10分間隔"),
+    ("がらすをわるな", "ガラスを割るな"),
+    ("ごじかんでおわる", "五時間で終わる"),
+    ("さんねんかん", "3年間"),
+    ("さんねんかんつかった", "3年間使った"),
+    ("よっかかんのりょこう", "4日間の旅行"),
+    ("じゅうがついこうによてい", "10月以降に予定"),
+    ("みっかかんかくで", "3日間隔で"),
+    ("にねんはん", "2年半"),
+    ("じゅうにちかん", "10日間"),
+    ("さんじゅうにちいこう", "30日以降"),
+    ("いちねんせい", "1年生"),
+    ("ごじからかいぎ", "五時から会議"),
+    ("さんじにしゅうごう", "三時に集合"),
+    ("ごぜんにじ", "午前二時"),
+    ("ごごにじはん", "午後二時半"),
+    ("ごごろくじから", "午後六時から"),
+    ("ごごじゅうじまで", "午後十時まで"),
+    ("ごごじゅういちじ", "午後十一時"),
+    ("よるじゅうじ", "夜十時"),
+    ("ごじいこう", "五時以降"),
+    ("ごぜんにじにじゅっぷん", "午前二時二十分"),
+    ("はちじさんじゅっぷんから", "八時三十分から"),
+    ("じゅういちじよんじゅっぷん", "十一時四十分"),
+    ("さんじゅっぷんまつ", "三十分待つ"),
+    ("にじかんべんきょうした", "二時間勉強した"),
+    ("ごふんかんかく", "五分間隔"),
+    ("じゅうびょういない", "十秒以内"),
+    ("さんびょうかん", "三秒間"),
+    ("しすてむにいじょうがはっせい", "システムに異常が発生"),
+    ("こうせいなひょうか", "公正な評価"),
+    ("たいしょうなずけい", "対称な図形"),
+    (
+        "せっしょんがきれてしまいました",
+        "セッションが切れてしまいました",
+    ),
+    ("そうにちがいありません", "そうに違いありません"),
+    ("かわをわたる", "川を渡る"),
+    ("しつをあげる", "質を上げる"),
+    ("しつとりょう", "質と量"),
+    ("はがいたい", "歯が痛い"),
+    ("ちがでる", "血が出る"),
+    ("けがぬける", "毛が抜ける"),
+    ("うまくいきました", "うまくいきました"),
+    ("ねんのためかくにんします", "念のため確認します"),
+    ("せんぽうにれんらくする", "先方に連絡する"),
+    ("このひょうをみてください", "この表を見てください"),
+    ("しないかんこう", "市内観光"),
+    ("ほごしゃかい", "保護者会"),
+    ("そうはいってもむずかしい", "そうは言っても難しい"),
+    ("みちのはしをあるく", "道の端を歩く"),
+    ("おみやげをかいすぎた", "お土産を買いすぎた"),
+    ("くすりがきく", "薬が効く"),
+    ("さんぜんにん", "三千人"),
+    ("さんよう", "山陽"),
+    ("よねん", "四年"),
+    ("にゅうりょくらん", "入力欄"),
+    ("うちのねこ", "うちの猫"),
+];
+
+/// Issue #495: phrases next to those. Each keeps the noun, the time or the
+/// particle that the new rules must not touch.
+const ISSUE_495_PHRASE_CONTROLS: &[(&str, &str)] = &[
+    ("くじにあたる", "くじに当たる"),
+    ("にじがかかる", "虹がかかる"),
+    ("さんじにそなえる", "惨事に備える"),
+    ("ごごにじかんがある", "午後に時間がある"),
+    ("ごごにじしゅうする", "午後に自習する"),
+    ("そうじにじゅっぷんかかる", "掃除に十分かかる"),
+    ("ごごにじにんした", "午後に辞任した"),
+    ("だいひょうはちじから", "代表は知事から"),
+    ("じこによるさんじ", "事故による惨事"),
+    ("じゅうびょうのかんじゃ", "重病の患者"),
+    ("ごじにきづく", "誤字に気づく"),
+    ("ごじ", "誤字"),
+    ("こうせいなので", "構成なので"),
+    ("たいしょうなので", "対象なので"),
+    ("かだいなし", "課題なし"),
+    ("はながきれいです", "花がきれいです"),
+    ("いとがきれる", "糸が切れる"),
+    ("しつをかりる", "室を借りる"),
+    ("しつをつかう", "室を使う"),
+    ("しつがくらい", "室が暗い"),
+    ("じゅうにちゃく", "十二着"),
+    ("せんにちかん", "千日間"),
+    ("はちがつなのかをかくにんする", "8月なのかを確認する"),
+    ("じかんかんかくがくるう", "時間感覚が狂う"),
+    ("かれにじかんがない", "彼に時間がない"),
+    ("しちがつなのかな", "7月なのかな"),
+    ("そうにわけてせっけいする", "層に分けて設計する"),
+    ("しつがいき", "室外機"),
+    ("しつないであそぶ", "室内で遊ぶ"),
+    ("ひょうがふる", "雹が降る"),
+    ("ひょうをいれる", "票を入れる"),
+    ("にねんのためのじゅんび", "2年のための準備"),
+    ("ちがうみちをいく", "違う道を行く"),
+    ("けががなおる", "怪我が治る"),
+    ("ごけんいじょうがはっせい", "五件以上が発生"),
+    ("いじょうです", "以上です"),
+    ("よねんがない", "余念がない"),
+    ("いちじゅういっさい", "一汁一菜"),
+    ("じゅうだい", "重大"),
+    ("ひゃくえん", "百円"),
+    ("いっさい", "一切"),
+    ("せんだい", "仙台"),
+    ("どようび", "土曜日"),
+    ("ある", "ある"),
+    ("なし", "なし"),
+    ("らん", "ラン"),
+    ("うえのこうえん", "上野公園"),
+    ("ひょうか", "評価"),
+    ("ひょうしゃ", "評者"),
+    ("にじゅうまる", "二重丸"),
+    ("そしきか", "組織化"),
+];
+
 fn issue_495_wrong_tops(expected: &[(&str, &str)]) -> Vec<String> {
     expected
         .iter()
@@ -4922,6 +5054,20 @@ fn issue_495_a_word_that_owns_the_reading_leads_the_splice() {
 #[ignore = "needs the built system dictionary in artifacts/release"]
 fn issue_495_neighbouring_readings_keep_their_spelling() {
     let wrong = issue_495_wrong_tops(ISSUE_495_CONTROLS);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+#[ignore = "needs the built system dictionary in artifacts/release"]
+fn issue_495_numbers_and_everyday_phrases_lead() {
+    let wrong = issue_495_wrong_tops(ISSUE_495_PHRASES);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+#[ignore = "needs the built system dictionary in artifacts/release"]
+fn issue_495_phrases_next_to_the_rules_stay() {
+    let wrong = issue_495_wrong_tops(ISSUE_495_PHRASE_CONTROLS);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 

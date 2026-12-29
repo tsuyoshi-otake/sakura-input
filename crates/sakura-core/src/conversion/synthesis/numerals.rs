@@ -1,23 +1,71 @@
 use sakura_values::{FixedStr, FixedVec, MAX_PREEDIT_BYTES};
 
-use crate::dictionary::{Dictionary, EntryFlags};
+use crate::dictionary::{Dictionary, Entry, EntryFlags};
 use crate::numerals::{
-    is_decorative_numeral_char, parse_numeric_prefix, should_emit_numeric_span, NumericSpan,
-    NumericStyle, ScaledQuantity, NUMERIC_STYLES,
+    is_decorative_numeral_char, parse_numeric_prefix, should_emit_numeric_span, CountedQuantity,
+    NumericCounter, NumericSpan, NumericStyle, ScaledQuantity, NUMERIC_STYLES,
 };
 
+use super::super::ranking::homophone::ends_with_hour;
 use super::super::{
     dictionary_exact_surface_entry, numeric_form_cost, sort_by_cost, CandidateEvidence,
     CandidateOrigin, CommitBridgeTailStorage, ConversionCandidate, ConversionError,
     ConversionSegment, Converter, GeneratedSurface, NodeSpec, PathEvidence, Surface,
-    BARE_KANA_NUMBER_FORM_COST, MAX_GENERATED_SURFACES, NONE, NO_SYSTEM_ENTRY_INDEX,
+    BARE_KANA_NUMBER_FORM_COST, DIGIT_NOUN_ID, MAX_GENERATED_SURFACES, NONE, NO_SYSTEM_ENTRY_INDEX,
     NUMBER_FORM_COST,
 };
+
+/// 名詞,数,漢数字: the class of a kanji numeral.
+const NUMERAL_ID: u16 = 2_046;
+/// 名詞,接尾,助数詞: the class of a counter.
+const COUNTER_ID: u16 = 2_011;
+/// About the price of a dictionary word such as 三枚, so that a number with
+/// its unit beats a splice (さん住人) but not a word that reads the same.
+const COUNTED_QUANTITY_COST: i64 = 4_500;
+/// The unit may be the start of another word: 五十 + 回線, 十五 + 最後.
+const OPEN_QUANTITY_COST: i64 = 2_000;
+/// 間 after a date competes with 考える, 感 and 感覚.
+const UNCERTAIN_CALENDAR_UNIT_COST: i64 = 2_500;
+/// Nouns that begin like a number after the particle に: に重点, に繊細.
+const NOUNS_AFTER_NI: [&str; 9] = [
+    "じゅうてん",
+    "じゅうど",
+    "じゅうけん",
+    "せんかい",
+    "せんけん",
+    "せんさい",
+    "せんてん",
+    "せんど",
+    "せんめい",
+];
+
+/// How the dictionary connects a date.
+pub(in crate::conversion) struct CalendarEdge {
+    /// The dictionary's own spelling with digits (3日, 10月).
+    pub lexical: Option<Entry>,
+    /// The class of the counter after typed digits.
+    pub counter_id: Option<u16>,
+}
+
+/// Where a generated number goes in the lattice.
+struct NumberEdge {
+    start: usize,
+    end: usize,
+    left_id: u16,
+    right_id: u16,
+    cost: i64,
+}
 
 enum QuantityContext {
     Qualifier,
     ContentWord,
     Other,
+}
+
+/// Whether the dictionary has Mozc's number classes. Small test dictionaries
+/// do not, and a generated edge in an unknown class has no connection cost.
+fn has_number_classes(dictionary: &Dictionary<'_>) -> bool {
+    dictionary.class_count() > usize::from(NUMERAL_ID)
 }
 
 impl Converter {
@@ -88,6 +136,173 @@ impl Converter {
         Ok(cost.max(BARE_KANA_NUMBER_FORM_COST))
     }
 
+    /// A generated date must end like the dictionary's: as a common noun it
+    /// attached to 感, 語 and 版 before 間, 後 and 半 (Issue #495).
+    pub(in crate::conversion) fn calendar_edge(
+        dictionary: &Dictionary<'_>,
+        reading: &str,
+        span: NumericSpan,
+        counter: NumericCounter,
+    ) -> Result<CalendarEdge, ConversionError> {
+        let mut arabic = FixedStr::<MAX_PREEDIT_BYTES>::new();
+        let lexical = if NumericStyle::Arabic.write(span, &mut arabic).is_ok() {
+            dictionary_exact_surface_entry(dictionary, reading, arabic.as_str(), None)?
+        } else {
+            None
+        };
+        let counter_id = if lexical.is_none() && has_number_classes(dictionary) {
+            dictionary_exact_surface_entry(
+                dictionary,
+                counter.reading(),
+                counter.surface(),
+                Some(DIGIT_NOUN_ID),
+            )?
+            .map(|entry| entry.right_id)
+        } else {
+            None
+        };
+        Ok(CalendarEdge {
+            lexical,
+            counter_id,
+        })
+    }
+
+    /// Paths for a date with the unit that continues it: 3年間, 三年間.
+    pub(in crate::conversion) fn add_calendar_units(
+        &mut self,
+        dictionary: &Dictionary<'_>,
+        reading: &str,
+        start: usize,
+        span: NumericSpan,
+        left_id: u16,
+        date_cost: i64,
+    ) -> Result<(), ConversionError> {
+        if !has_number_classes(dictionary) {
+            return Ok(());
+        }
+        for unit in span.calendar_units(&reading[start..]).into_iter().flatten() {
+            let Some(entry) = dictionary_exact_surface_entry(
+                dictionary,
+                unit.reading,
+                unit.surface,
+                Some(COUNTER_ID),
+            )?
+            else {
+                continue;
+            };
+            let extra = if unit.certain {
+                0
+            } else {
+                UNCERTAIN_CALENDAR_UNIT_COST
+            };
+            self.add_number_styles(
+                dictionary,
+                span,
+                unit.surface,
+                NUMERIC_STYLES,
+                NumberEdge {
+                    start,
+                    end: start + span.bytes + unit.reading.len(),
+                    left_id,
+                    right_id: entry.right_id,
+                    cost: date_cost.saturating_add(extra),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Paths for a composed number with its unit: 三十分, 30分. Without them
+    /// the pieces さん, 十 and 人 lost to さん + 住人 (Issue #495).
+    pub(in crate::conversion) fn add_counted_quantity(
+        &mut self,
+        dictionary: &Dictionary<'_>,
+        reading: &str,
+        start: usize,
+        number: NumericSpan,
+        quantity: CountedQuantity,
+    ) -> Result<(), ConversionError> {
+        if !has_number_classes(dictionary) {
+            return Ok(());
+        }
+        let end = start + quantity.bytes;
+        // に after a word is a particle, except in 二時二十分.
+        let minutes = quantity.unit == "分" && ends_with_hour(&reading[..start]);
+        if !minutes
+            && reading[start..end].strip_prefix('に').is_some_and(|noun| {
+                NOUNS_AFTER_NI.contains(&noun)
+                    || matches!(
+                        self.quantity_context(reading, start),
+                        QuantityContext::ContentWord
+                    )
+            })
+        {
+            return Ok(());
+        }
+        let extra = if quantity.ends { 0 } else { OPEN_QUANTITY_COST };
+        self.add_number_styles(
+            dictionary,
+            number,
+            quantity.unit,
+            [
+                NumericStyle::Kanji,
+                NumericStyle::Arabic,
+                NumericStyle::FullWidth,
+            ],
+            NumberEdge {
+                start,
+                end,
+                left_id: NUMERAL_ID,
+                right_id: COUNTER_ID,
+                cost: COUNTED_QUANTITY_COST + extra,
+            },
+        )
+    }
+
+    /// One edge for each spelling of `number` with `unit`, in this order.
+    fn add_number_styles(
+        &mut self,
+        dictionary: &Dictionary<'_>,
+        number: NumericSpan,
+        unit: &str,
+        styles: [NumericStyle; 3],
+        edge: NumberEdge,
+    ) -> Result<(), ConversionError> {
+        for (style, local_cost) in styles.into_iter().zip(edge.cost..) {
+            if self.generated.len() >= MAX_GENERATED_SURFACES {
+                break;
+            }
+            let mut text = FixedStr::new();
+            let mut annotation = FixedStr::new();
+            if style.write(number, &mut text).is_err()
+                || text.push_str(unit).is_err()
+                || annotation.push_str(style.annotation()).is_err()
+            {
+                continue;
+            }
+            let Ok(index) = u16::try_from(self.generated.len()) else {
+                break;
+            };
+            self.generated.push(GeneratedSurface {
+                text,
+                annotation,
+                counter: None,
+            });
+            self.add_node(
+                dictionary,
+                NodeSpec {
+                    start: edge.start,
+                    end: edge.end,
+                    left_id: edge.left_id,
+                    right_id: edge.right_id,
+                    local_cost,
+                    surface: Surface::Generated(index),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     /// One additional path for the complete quantity. Leave dictionary and
     /// user paths in the lattice, including alternate numeric spellings.
     pub(in crate::conversion) fn add_scaled_quantity(
@@ -98,12 +313,7 @@ impl Converter {
         number: NumericSpan,
         amount: ScaledQuantity,
     ) -> Result<(), ConversionError> {
-        // The dictionary's kanji numeral and counter suffix classes.
-        const NUMERAL: u16 = 2046;
-        const COUNTER: u16 = 2011;
-        if self.generated.len() >= MAX_GENERATED_SURFACES
-            || dictionary.class_count() <= usize::from(NUMERAL)
-        {
+        if self.generated.len() >= MAX_GENERATED_SURFACES || !has_number_classes(dictionary) {
             return Ok(());
         }
         // A lexical recipient owns に (彼に十万円). A quantity
@@ -149,8 +359,8 @@ impl Converter {
             NodeSpec {
                 start,
                 end,
-                left_id: NUMERAL,
-                right_id: COUNTER,
+                left_id: NUMERAL_ID,
+                right_id: COUNTER_ID,
                 // に can still be a particle in 合計に十万円. Use the
                 // ambiguous spoken-number cost to retain that alternative.
                 local_cost: if starts_with_ni && matches!(context, QuantityContext::Qualifier) {

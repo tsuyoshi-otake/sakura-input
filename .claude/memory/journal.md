@@ -4474,3 +4474,22 @@ Only phase 1 is to be integrated; phases 2 and 3 are stopped. With product learn
 - Learning: a cost added to rank a path also moves it out of cost windows. The start cost silently removed と場 from a page although every top-1 number was better; `issue_94` caught it. Compare list membership, not only the first candidate.
 - Learning: `accuracy-gate --accept` writes nothing when it refuses. A script that reads the snapshots afterwards sees the old file and reports thousands of false changes; check the refusal first.
 - The other session's uncommitted documents (README, guide, CLAUDE/AGENTS, decision index, merging procedure, two rules, three journal entries) were reviewed and integrated here; its remaining files were already on main or older than main.
+
+## 2026-12-29 - Kana-typed numbers, dates and everyday phrases (#495; same branch, base e266e95)
+
+- Symptom: with learning off, a date + 間 gave 感, numbers from 11 with a counter fell apart, and everyday sentences led with 側 for 川, 着れ for 切れ, 室 for 質 or 以上 for 異常.
+- Method: six agents searched one area each (compound nouns, collocations, business and chat sentences, loanwords, grammar, root causes) with one shared converter and one shared guard list. The lead chose, combined and measured every change, and dropped the proposed rows that broke an ordinary word.
+- Fix: composed numbers take their counter with its sound change, and dates take 間, 間隔, 半, 以降, 生 and 製, in `numerals.rs`; context rules in `ranking/homophone.rs`; 109 more price rows; 80 verb collocations. Rules, rejected variants and limits: `docs/decisions/issue-495-numbers-and-phrases.md`.
+- Verification: composed numbers 382 to 2,046 of 2,090 right first, dates 942 to 1,307 of 1,311, public corpus 1,655 to 1,658 of 1,668 with 0 broken, 51,092 nouns 89 fixed and 14 lost to a commoner word, 17,031 phrases 43 fixed and 2 lost. Accuracy gate, Space check, 104 shipped-dictionary tests, workspace tests, clippy, fmt, dependency, facade and IRV checks exit 0.
+- Not verified: `issue_334_learning_made_on_the_old_te_form_right_id_still_applies` needs an older dictionary that is not on this machine. The installed product was not changed.
+- Found late, by the gates and not by the guard lists: two cheap 以降 rows were predicted before 来月 and 月曜; 選挙の票 became 選挙の表; a free archaic ある had been what kept 歩い off a closing あるい, so that test now uses にかい.
+- Independent grading failed 2 of 8 criteria first: the 質 rule took 室を借りる and the 切れ rule pushed 服が着れない down. Both were narrowed; the same pass showed two hours read as に + 時間, 7月なのか for a date and 感覚 after a measured amount, now also fixed.
+- A second pass failed 2 of 8 again: the narrowed 質 rule still took 室を使う and 室が暗い, and 8月なのかを確認する became a date. The 質 rule now lists the words it applies to, and a verb of asking or checking cancels the date. A sweep of the 10th to 31st then found じゅうにち read as 12 + ち; 92 to 220 of 220 right first.
+- A third pass, with new sentences, failed 1 of 3: 午前 and 午後 before an hour gave 午前虹 and ご51時, in the old build too. 五十一時 was generated at the lowest price although no clock has it, and one rule for an hour after a part of the day replaced 18 trial rows: 269 to 575 of 576 right first.
+- A fourth pass found an hour with minutes (二時二十分 as 二時にじゅっ分): 53 to 1,296 of 1,296 right first, and 148 to 277 of 279 of that grader's sentences. One word it lost stays lost: 御廟 to 五秒.
+- That sweep had missed せんにち: reading にち as days after any place turned 千日 into 1000日, and only the shipped-dictionary test found it. The rule now applies after じゅう only.
+- Learning: count a date fix with character width normalized. The old build mixed ７月 and 7日, and an exact comparison made the gain look twice as large.
+- Learning: a guard list of nouns and phrases misses prediction, committed context and collocations. Run `accuracy-gate` on a trial dictionary (23 s) before the official build (120 s).
+- Learning: when a context rule needs a second exception, list what it applies to and not what it skips. The exceptions for 質 kept growing (借りる, 広い, 使う, 暗い, 窓); the words that only follow 質 are few.
+- Learning: sweep what stands before a number as well as what follows it. Every list so far started at the number, so 午前二時 was never measured, and none joined two amounts (二時二十分).
+- Learning: adding a digit reading needs the counters after it checked one by one. よ was read before 時 only at first, so じゅうよにん and じゅうくじ still fell apart.
