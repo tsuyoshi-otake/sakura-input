@@ -4504,3 +4504,10 @@ Only phase 1 is to be integrated; phases 2 and 3 are stopped. With product learn
 - Release preparation: workspace, lock file (28 packages), installer and workflow default at 2.0.50, update sequence 56 to 57, release notes. Pre-publication checks: 67 personal-data-like strings in the tracked tree, the same as in v2.0.49; owner identities only; repository PUBLIC with no v2.0.50 tag or release; LICENSE (MIT) present.
 - Learning: the date sweeps typed the numbers in kana only. Sweep typed digits too when a change moves the class a generated number ends in.
 - Learning: a synthetic dictionary with too few classes skips the number rules without an error, so a new test passed with and without the fix. Prove that a test fails first, also for a one-line guard.
+
+## 2026-12-29 - Sakura Input 2.0.50 published (#495, PR #539)
+
+- PR #539 (head 0db5c07, 9 checks passing, 2 skipped by design) was squash-merged as 53ea7a813b5a884f5082d12f1306430bf15871ed, whose tree equals the tested head. #495 stays open. Tag v2.0.50 (lightweight) points to that main commit, and release.yml run 52486389002 (push event) succeeded with both jobs.
+- Candidate: sakura_setup.exe 81,342,339 bytes, SHA-256 ac9910e80c6db17062f3513f937d93deb9c727b8b25856607c9a1470e9b9c89e; manifest release_sequence=57, authenticode=unsigned; signing-status.txt unsigned-owner-approved. Bundle installer and manifest are byte-identical to the candidate, the bundle notes equal the docs file, and the bundled dictionary report lists system.dic SHA-256 e05a2947...d056, the dictionary the local gates used.
+- Publish: scripts/publish-release.ps1 -Publish with the active DPAPI key by path, stdin /dev/null: exit 0. Published 2026-12-29T09:22:23Z, Latest, not a draft; installer (GitHub digest equals the manifest), manifest 519, signature 348; 1 valid pinned signature locally and on read-back. The releases/latest manifest reports 2.0.50, sequence 57, and its signature verifies.
+- Not done: installation on the owner's PC, an on-screen typed-input check, and the automatic update from 2.0.49.
