@@ -18204,7 +18204,6 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 いでみつこうさん	出光興産株式会社	1851	1851	5080	5380	it,predict	
 いと	intent	1841	1841	7130	7430	it,predict	
 いと	intention	1841	1841	7235	7535	it,predict	
-いと	イト	1922	1922	2193	2493	it,predict	
 いと	意図	1841	1841	3610	3910	it,predict	
 いとをあらわすなまえ	Intention-revealing names	1851	1851	7620	-	it,no-predict	
 いとをあらわすなまえ	意図を表す名前	1851	1851	5045	5345	it,predict	
@@ -20261,12 +20260,10 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 かいけつほうしん	方針	1851	1851	5010	5310	it,predict	
 かいけつほうしん	解決方針	1851	1851	4940	5240	it,predict	
 かいこ	Dismissal	1841	1841	7235	7535	it,predict	
-かいこ	カイコ	1851	1851	3015	3315	it,predict	
 かいこ	解雇	1841	1841	4350	4650	it,predict	
 かいごきゅうぎょう	Nursing Care Leave	1841	1841	7550	-	it,no-predict	
 かいごきゅうぎょう	介護休業	1841	1841	6286	6586	it,predict	
 かいしゃ	Company	1851	1851	7165	7465	it,predict	
-かいしゃ	カイシャ	1851	1851	2335	2635	it,predict	
 かいしゃ	会社	1851	1851	2750	3050	it,predict	
 かいしゃがいよう	会社概要	1851	1851	5305	5605	it,predict	
 かいしゃほう	Companies Act	1851	1949	7375	-	it,no-predict	
@@ -20280,7 +20277,6 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 かいしゅうさいと	回収サイト	1851	1851	4975	5275	it,predict	
 かいしゅうそくど	改修速度	1851	1851	4940	5240	it,predict	
 かいじ	Disclosure	1841	1841	7270	7570	it,predict	
-かいじ	カイジ	1922	1922	1771	2071	it,predict	
 かいじ	開示	1841	1841	3300	3600	it,predict	
 かいじいはん	disclosure violation	1851	1851	7620	-	it,no-predict	
 かいじいはん	開示違反	1851	1851	4940	5240	it,predict	
@@ -20424,10 +20420,9 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 かくにんちょうせい	Confirmation and Adjustment	1851	1851	7620	-	it,no-predict	
 かくにんちょうせい	Review and Adjustment	1851	1851	7620	-	it,no-predict	
 かくにんちょうせい	確認・調整	1851	1851	4975	5275	it,predict	
-かくまる	Border Radius	1923	1923	7375	7675	it,predict	
-かくまる	Rounded Corners	1923	1923	7445	7745	it,predict	
-かくまる	border-radius	1923	1923	7375	7675	it,predict	
-かくまる	カクマル	1841	1841	4031	4331	it,predict	
+かくまる	Border Radius	1923	1923	7375	-	it,no-predict	
+かくまる	Rounded Corners	1923	1923	7445	-	it,no-predict	
+かくまる	border-radius	1923	1923	7375	-	it,no-predict	
 かくまる	丸角	1923	1923	6498	6798	it,predict	
 かくまる	角丸	1923	1923	6428	6728	it,predict	
 かくれくらす	Hidden Class	1851	1851	7340	-	it,no-predict	
@@ -20892,7 +20887,6 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 がいぶひんしつ	外部品質	1851	1851	4940	5240	it,predict	
 がいよう	Overview	1851	1851	7200	7500	it,predict	
 がいよう	Summary	1851	1851	7165	7465	it,predict	
-がいよう	ガイヨウ	1841	1841	5141	5441	it,predict	
 がいよう	サマリー	1851	1851	5060	5360	it,predict	
 がいよう	概要	1851	1851	3604	3904	it,predict	
 がくしゅう	学習	1841	1841	2869	3169	it,predict	
@@ -20957,7 +20951,6 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 がーどれーるいはんたいおう	ガードレール違反対応	1851	1851	5150	5450	it,predict	
 がーどれーるせっけい	ガードレール設計	1851	1851	5080	5380	it,predict	
 きあん	Drafting	1841	1841	7200	7500	it,predict	
-きあん	キアン	1841	1841	3317	3617	it,predict	
 きあん	起案	1841	1841	5546	5846	it,predict	
 きかくだんかい	企画段階	1841	1851	5966	6266	it,predict	
 きかくひんしつ	Planning Quality	1851	1851	7480	-	it,no-predict	
@@ -21006,8 +20999,7 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 きっすのげんそく	KISSの原則	1851	1851	5045	5345	it,predict	
 きてい	Company Regulations	1841	1841	7585	-	it,no-predict	
 きてい	規程	1841	1841	4220	4520	it,predict	
-きにん	Repatriation	1841	1841	7340	7640	it,predict	
-きにん	キニン	1841	1841	4015	4315	it,predict	
+きにん	Repatriation	1841	1841	7340	-	it,no-predict	
 きにん	帰任	1841	1841	6265	6565	it,predict	
 きねしすでーたあなりてぃくす	Amazon Kinesis Data Analytics	1851	1851	7620	7920	it,predict	
 きねしすでーたあなりてぃくす	Amazon Managed Service for Apache Flink	1851	1851	7620	7920	it,predict	
@@ -22148,8 +22140,7 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 けいざいてきじつげんかのうせい	Economic Feasibility	1851	1851	7620	-	it,no-predict	
 けいざいてきじつげんかのうせい	経済的実現可能性	1851	1851	5080	5380	it,predict	
 けいしょう	継承	1841	1841	3896	4196	it,predict	
-けいぞく	Continuation	1841	1841	7340	7640	it,predict	
-けいぞく	ケイゾク	1841	1841	3749	4049	it,predict	
+けいぞく	Continuation	1841	1841	7340	-	it,no-predict	
 けいぞく	継続	1841	1841	3085	3385	it,predict	
 けいぞくうんてんかのう	継続運転可能	1851	1851	5010	5310	it,predict	
 けいぞくかいぜん	Continuous Improvement	1851	1851	7620	-	it,no-predict	
@@ -22414,8 +22405,7 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 げんきんかんり	Petty Cash Administration	1851	1851	7620	-	it,no-predict	
 げんきんかんり	現金管理	1851	1851	4940	5240	it,predict	
 げんざいしんこうけい	現在進行形	1917	1969	6029	6329	it,predict	
-げんじつ	Reality	1851	1851	7165	7465	it,predict	
-げんじつ	ゲンジツ	1851	1851	4800	5100	it,predict	
+げんじつ	Reality	1851	1851	7165	-	it,no-predict	
 げんじつ	現実	1851	1851	3322	3622	it,predict	
 げんじつしゅぎ	Pragmatism	1851	1851	7270	-	it,no-predict	
 げんじつしゅぎ	現実主義	1851	1851	6535	6835	it,predict	
@@ -23114,7 +23104,6 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 ごかんばんいじ	Backward Compatibility Maintenance	1851	1851	7620	-	it,no-predict	
 ごかんばんいじ	互換版維持	1851	1851	4975	5275	it,predict	
 ごき	Typographical Error	1841	1841	7585	7885	it,predict	
-ごき	ゴキ	1851	1851	3041	3341	it,predict	
 ごき	誤記	1841	1841	5477	5777	it,predict	
 ごさどう	誤作動	2600	1841	3384	3684	it,predict	
 ごさどう	誤動作	2600	1841	5025	5325	it,predict	
@@ -23147,7 +23136,6 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 さいがいほしょう	Workplace Accident Compensation	1851	1851	7620	-	it,no-predict	
 さいがいほしょう	災害補償	1851	1851	4940	5240	it,predict	
 さいき	Recursion	1841	1841	7235	7535	it,predict	
-さいき	サイキ	1923	1923	2525	2825	it,predict	
 さいき	再帰	1841	1841	5264	5564	it,predict	
 さいき	再帰呼び出し	1841	1841	5334	5634	it,predict	
 さいき	再帰関数	1841	1841	5334	5634	it,predict	
@@ -23244,8 +23232,7 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 さいぶんぶんせき	差異分析	1851	1851	4940	5240	it,predict	
 さいみつもり	Re-estimation	1851	1851	7375	-	it,no-predict	
 さいみつもり	再見積	1851	1851	4905	5205	it,predict	
-さいむ	Payable	1851	1851	7165	7465	it,predict	
-さいむ	サイム	1851	1851	4847	5147	it,predict	
+さいむ	Payable	1851	1851	7165	-	it,no-predict	
 さいむ	債務	1851	1851	4220	4520	it,predict	
 さいりよう	reuse	2610	1841	7095	-	it,no-predict	
 さいりよう	コンポーネント再利用	2610	1841	5270	5570	it,predict	
@@ -23575,7 +23562,6 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 しぐにふぁいあ	シグニファイア	1851	1851	4693	4993	it,predict	
 しこうそくど	思考速度	1851	1851	4940	5240	it,predict	
 しごと	business task	1841	1841	7375	7675	it,predict	
-しごと	シゴト	1841	1841	2908	3208	it,predict	
 しごと	仕事	1841	1841	2372	2672	it,predict	
 しさんかんりだいちょう	Asset Management Ledger	1851	1851	7620	-	it,no-predict	
 しさんかんりだいちょう	資産管理台帳	1851	1851	5010	5310	it,predict	
@@ -25414,7 +25400,6 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 せぐりげーしょんおぶでゅーてぃー	SoD Control	1851	1851	7305	7605	it,predict	
 せぐりげーしょんおぶでゅーてぃー	セグリゲーションオブデューティー	1851	1851	2360	2660	it,predict	
 せっけい	Design	1841	1841	7130	7430	it,predict	
-せっけい	セッケイ	1841	1841	5054	5354	it,predict	
 せっけい	設計	1841	1841	2864	3164	it,predict	
 せっけいいと	設計意図	1841	1841	6725	7025	it,predict	
 せっけいしょ	design document	1841	1971	7445	-	it,no-predict	
@@ -26795,7 +26780,6 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 てんぽ	Branch	1851	1851	7130	7430	it,predict	
 てんぽ	Location	1851	1851	7200	7500	it,predict	
 てんぽ	Store	1851	1851	7095	7395	it,predict	
-てんぽ	テンポ	1851	1851	1297	1597	it,predict	
 てんぽ	店舗	1851	1851	2992	3292	it,predict	
 てんぽくかくけいやく	Retail Unit Lease	1851	1851	7515	-	it,no-predict	
 てんぽくかくけいやく	Store Unit Contract	1851	1851	7585	-	it,no-predict	
@@ -27332,9 +27316,8 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 とぅーむすとーん	Tombstone	1920	1920	7235	7535	it,predict	
 とぅーむすとーん	トゥームストーン	1920	1920	3111	3411	it,predict	
 とぅーむすとーん	削除マーカー	1920	1920	5130	5430	it,predict	
-とうき	Corporate Registration	1841	1841	7620	7920	it,predict	
-とうき	Legal Entity Filing	1841	1841	7585	7885	it,predict	
-とうき	トウキ	1841	1841	3750	4050	it,predict	
+とうき	Corporate Registration	1841	1841	7620	-	it,no-predict	
+とうき	Legal Entity Filing	1841	1841	7585	-	it,no-predict	
 とうき	登記	1841	1841	3917	4217	it,predict	
 とうきじっこう	Speculative Execution	1851	1851	7620	-	it,no-predict	
 とうきじっこう	投機実行	1851	1851	4940	5240	it,predict	
@@ -27360,8 +27343,7 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 とうごうてすと	統合テスト	1851	1851	4975	5275	it,predict	
 とうしはんだん	Investment Decision	1841	1841	7585	-	it,no-predict	
 とうしはんだん	投資判断	1841	1841	5307	5607	it,predict	
-とうしば	Toshiba	1851	1851	7165	7465	it,predict	
-とうしば	トウシバ	1923	1922	4037	4337	it,predict	
+とうしば	Toshiba	1851	1851	7165	-	it,no-predict	
 とうしば	東芝	1929	1929	2713	3013	it,predict	
 とうしば	株式会社東芝	1851	1851	5010	5310	it,predict	
 とうしゃのつよみ	当社の強み	1851	1851	4975	5275	it,predict	
@@ -27373,9 +27355,8 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 とうせいがいえーありよう	統制外AI利用	1851	1851	5045	5345	it,predict	
 とうせいせっけい	統制設計	1851	1851	4940	5240	it,predict	
 とうせいゆうこうせい	統制有効性	1851	1851	4975	5275	it,predict	
-とうほん	Certified Copy	1851	1851	7410	7710	it,predict	
-とうほん	Official Transcript	1851	1851	7585	7885	it,predict	
-とうほん	トウホン	1851	1851	6551	6851	it,predict	
+とうほん	Certified Copy	1851	1851	7410	-	it,no-predict	
+とうほん	Official Transcript	1851	1851	7585	-	it,no-predict	
 とうほん	登記謄本	1851	1851	5078	5378	it,predict	
 とうほん	謄本	1851	1851	5008	5308	it,predict	
 とうろく	作成	1841	1841	4990	5290	it,predict	
@@ -27960,10 +27941,9 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 はいき	廃棄	1841	1841	3714	4014	it,predict	
 はいきるーる	廃棄ルール	1851	1851	4975	5275	it,predict	
 はいけい	背景	1851	1851	3324	3624	it,predict	
-はいし	Abolishment	1841	1841	7305	7605	it,predict	
-はいし	Policy Abolition	1841	1841	7480	7780	it,predict	
-はいし	Regulation Termination	1841	1841	7620	7920	it,predict	
-はいし	ハイシ	1841	1841	3701	4001	it,predict	
+はいし	Abolishment	1841	1841	7305	-	it,no-predict	
+はいし	Policy Abolition	1841	1841	7480	-	it,no-predict	
+はいし	Regulation Termination	1841	1841	7620	-	it,no-predict	
 はいし	廃止	1841	1841	3801	4101	it,predict	
 はいしこくち	廃止告知	1851	1851	4940	5240	it,predict	
 はいしつうち	End-of-Life Notice	1851	1851	7550	-	it,no-predict	
@@ -29256,7 +29236,6 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 ふゅーちゃー	Future	1851	1851	7010	7310	it,predict	
 ふゅーちゃー	フューチャー	1920	1920	2418	2718	it,predict	
 ふよ	Grant	1841	1841	7095	7395	it,predict	
-ふよ	フヨ	1920	1920	2159	2459	it,predict	
 ふよ	付与	1841	1841	3562	3862	it,predict	
 ふよう	不要	1931	1931	2415	2715	it,predict	
 ふらいうぇいと	Flyweight	1851	1851	7235	7535	it,predict	
@@ -30055,8 +30034,7 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 ほうむ	Legal Affairs	1851	1851	7375	-	it,no-predict	
 ほうむ	法務	1851	1851	4627	4927	it,predict	
 ほうむれびゅー	法務レビュー	1851	1851	5010	5310	it,predict	
-ほうれい	Legislation	1851	1851	7305	7605	it,predict	
-ほうれい	ホウレイ	1851	1851	4527	4827	it,predict	
+ほうれい	Legislation	1851	1851	7305	-	it,no-predict	
 ほうれい	法令	1851	1851	3621	3921	it,predict	
 ほうれいじゅんしゅ	Legal Compliance	1851	1841	7480	-	it,no-predict	
 ほうれいじゅんしゅ	法令遵守	1851	1841	5851	6151	it,predict	
@@ -30571,7 +30549,6 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 めいぶんか	明文化	1841	1841	5390	5690	it,predict	
 めいめい	Naming	1841	1841	7130	7430	it,predict	
 めいめい	Naming Convention	1841	1841	7515	7815	it,predict	
-めいめい	メイメイ	1841	1841	3500	3800	it,predict	
 めいめい	命名	1841	1841	4446	4746	it,predict	
 めいめい	命名規則	1841	1841	5060	5360	it,predict	
 めいめいかくにん	命名確認	1851	1851	4940	5240	it,predict	
@@ -31079,7 +31056,6 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 よくせい	抑制	1841	1841	3745	4045	it,predict	
 よこてんかい	横展開	1851	1841	6583	6883	it,predict	
 よさん	Budget	1851	1851	7130	7430	it,predict	
-よさん	ヨサン	1851	1851	4245	4545	it,predict	
 よさん	予算	1851	1851	3605	3905	it,predict	
 よさんかん	予算感	1851	1949	6812	7112	it,predict	
 よさんかんりきてい	Annual Budget Control Policy	1851	1851	7620	-	it,no-predict	
@@ -31109,7 +31085,6 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 よはく	Whitespace	1851	1851	7270	7570	it,predict	
 よはく	パディング	1851	1851	5095	5395	it,predict	
 よはく	マージン	1851	1851	5060	5360	it,predict	
-よはく	ヨハク	1841	1841	4640	4940	it,predict	
 よはく	余白	1851	1851	4623	4923	it,predict	
 よびだしかんけいず	呼出関係図	1851	1851	4975	5275	it,predict	
 よびよせ	Family Joining Later	701	701	7620	-	it,no-predict	
@@ -31603,7 +31578,6 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 りんかーど	Linkerd	1851	1851	7045	7345	it,predict	
 りんぎ	Internal Approval Process	1841	1841	7620	7920	it,predict	
 りんぎ	Ringi	1841	1841	7095	7395	it,predict	
-りんぎ	リンギ	2011	2011	2261	2561	it,predict	
 りんぎ	稟議	1841	1841	5536	5836	it,predict	
 りんぎきてい	Internal Approval Procedure Rules	1851	1851	7620	-	it,no-predict	
 りんぎきてい	Ringi Process Regulations	1851	1851	7620	-	it,no-predict	
@@ -32091,8 +32065,7 @@ zypper	zypper	1851	1851	7010	7310	it,predict
 わふ	WAF	1851	1851	6905	7205	it,predict	
 わふ	ワフ	1851	1851	4053	4353	it,predict	
 わりこみ	IRQ	842	842	7025	7325	it,predict	
-わりこみ	Interrupt	842	842	7235	7535	it,predict	
-わりこみ	ワリコミ	1841	1841	4724	5024	it,predict	
+わりこみ	Interrupt	842	842	7235	-	it,no-predict	
 わりこみ	割り込み	842	842	4172	4472	it,predict	
 わりこみべくた	Interrupt Vector	1851	1851	7480	-	it,no-predict	
 わりこみべくた	割込みベクタ	1851	1851	5010	5310	it,predict	

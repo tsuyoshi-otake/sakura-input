@@ -108,10 +108,30 @@ fn every_row_keeps_the_prediction_status_its_own_cost_earns() {
                 | ("とよくない", "とよくない", 350, 2456)
                 | ("のとりあつかい", "の取り扱い", 433, 1841)
                 | ("さんがつまで", "三月まで", 1909, 314)
+                // #495. A unit after typed digits is not a word of its own,
+                // and a cheap time phrase must not precede 来月 or 十.
+                | ("がい", "階", 2018, 2018)
+                | ("じかんはん", "時間半", 2011, 1949)
+                | ("じかんおき", "時間おき", 2011, 1949)
+                | ("しゅうかんおき", "週間おき", 2011, 1949)
+                | ("びょうまつ", "秒待つ", 2011, 837)
+                | ("ふんまつ", "分待つ", 2011, 837)
+                | ("じごろ", "時ごろ", 2015, 2000)
+                | ("かげつかん", "ヶ月間", 2011, 1949)
+                | ("らいげついこう", "来月以降", 1909, 1909)
+                | ("げつよういこう", "月曜以降", 1909, 1909)
+                | ("じゅうよじごろ", "十四時ごろ", 2044, 2000)
+                | ("にじゅうよじごろ", "二十四時ごろ", 2044, 2000)
         ) {
             // These conversion-only identities must never become predictions.
             assert_eq!(entry.flags, EntryFlags::NONE);
             assert_eq!(entry.prediction_cost, i32::MAX);
+        } else if entry.flags.contains(EntryFlags::PREDICTION_EXCLUDED) {
+            // A phrase cut at its stem (うまくいっ + た) is not a suggestion.
+            // Only an unfinished form may opt out this way.
+            assert!(entry.flags.contains(EntryFlags::NON_FINAL), "{context}");
+            assert!(!entry.flags.contains(EntryFlags::PREDICTION), "{context}");
+            assert_eq!(entry.prediction_cost, i32::MAX, "{context}");
         } else if (
             entry.reading.as_str(),
             entry.surface.as_str(),

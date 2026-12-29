@@ -50,8 +50,8 @@
           },
           {
             "file": "curated-homophone-details.tsv",
-            "bytes": 124568,
-            "sha256": "c4789acacb967632c04860f4b790ba08b7452f434289958697a23e6cbf421e37"
+            "bytes": 123395,
+            "sha256": "41e5ec80a5d7b2d168b44935f6481bfa9bcb99eda3e7f014314b7e5df5cd6355"
           },
           {
             "file": "curated-symbol-details.tsv",
@@ -99,7 +99,7 @@
     "schema_version": 2,
     "detail_count": 14777,
     "unresolved": {
-      "surface_ambiguous": 8174,
+      "surface_ambiguous": 8175,
       "sense_ambiguous": 14282,
       "missing_definition": 569,
       "relation_ambiguous": 0,
@@ -194,8 +194,8 @@
     },
     "curated_homophone_details": {
       "file": "curated-homophone-details.tsv",
-      "bytes": 124568,
-      "sha256": "c4789acacb967632c04860f4b790ba08b7452f434289958697a23e6cbf421e37"
+      "bytes": 123395,
+      "sha256": "41e5ec80a5d7b2d168b44935f6481bfa9bcb99eda3e7f014314b7e5df5cd6355"
     },
     "curated_symbol_details": {
       "file": "curated-symbol-details.tsv",
@@ -224,13 +224,13 @@
     },
     "conversion_priorities": {
       "file": "conversion-priorities.tsv",
-      "bytes": 39069,
-      "sha256": "13d185bd37d35bfc8725d79462e382c1d3bdf03299ca2804eb4f41f3cbf3c25b"
+      "bytes": 50642,
+      "sha256": "2c13980fe69f2971e334d408b041b34212cf5bea16cbb7164f655aec7d5aaffa"
     },
     "verb_collocation_edges": {
       "file": "verb-collocation-edges.tsv",
-      "bytes": 230380,
-      "sha256": "9e2e10351bb7e7c0cfff5c9e0ce96a1eebe2797ded3957fac58735a245856e8b"
+      "bytes": 358712,
+      "sha256": "ce21338ac84d82df212d4e4b7882c22cdba1d0fc856256ec0d7b6a38a0921560"
     },
     "non_initial_boundary_policy": {
       "file": "non-initial-boundary-policy.tsv",
@@ -251,13 +251,13 @@
     },
     "overlay_tsv": {
       "file": "it-terms.tsv",
-      "bytes": 2232583,
-      "sha256": "cb4297bb4440d4433f30d9d5c34c64f4a982af8fdf1c4d49ceef97d3da652a25"
+      "bytes": 2231131,
+      "sha256": "172edf1983c38eba1c5db1264a4cccf27b838812e43d1ffa9a18f4c48cb1da73"
     },
     "overlay_report": {
       "file": "it-terms.report.json",
       "bytes": 6146,
-      "sha256": "c81c6f25440d4102487c1a809f0e8e66ddbf0ed17c2cc1ff185a49bbd0116a00"
+      "sha256": "b0b5d322862d0c7ccc369c927b521e033ebb45fc4358f987332716247051573a"
     },
     "inflection_tsv": {
       "file": "inflection.tsv",
@@ -271,13 +271,13 @@
     },
     "dictionary": {
       "file": "system.dic",
-      "bytes": 46608804,
-      "sha256": "7f26790a3fe9bffefd2bdcdbc7d75958e9bddf1b1b9ad5331b43cf85c07848bf"
+      "bytes": 46682628,
+      "sha256": "e05a294790d6fed7face4d22c4ec0d3d1daa9ffd7a5ca61dd2c272d39dc0d056"
     },
     "wordnet_report": {
       "file": "wordnet.report.json",
       "bytes": 530,
-      "sha256": "367d627eb0f62f0c137bd8fdf55e603ea87de537b31347a7cb9d79a8ff842bd5"
+      "sha256": "ed5e51124ff360728dd765f41c2bba1a82421bab37e02952ae3a473b6760ef1f"
     },
     "curated_detail_report": {
       "file": "curated-details.report.json",
@@ -302,18 +302,18 @@
     "category_dictionaries": [
       {
         "file": "01_文法・機能語.tsv",
-        "bytes": 1883710,
-        "sha256": "8628161279244cd9b0ecac8760cb7f70119c4c4d802a1498ae46bf4f03ade4da"
+        "bytes": 1893679,
+        "sha256": "c6a221b1715d7961b037003ff7a8e44a5d01a96e806ae6fddd67c06529a1aa3e"
       },
       {
         "file": "02_活用語.tsv",
-        "bytes": 16627427,
-        "sha256": "18333dd8721a0941136ec8e621ccb15998c1ae683655fa10ebfd36766b54defa"
+        "bytes": 16627754,
+        "sha256": "188dca2b23903f62f693794efaeeff92b8ada4d9e702be12fa4f1a4f5cdbaeaa"
       },
       {
         "file": "03_一般語.tsv",
-        "bytes": 6358380,
-        "sha256": "6f010eec57f646ddac274247f4b35d8cf0bdf3096057bc18e0cf192266f3c229"
+        "bytes": 6442745,
+        "sha256": "0ef21e25cd65411f8355a813c38822f74fc6fdd04c087cc4fd8ffa445712a907"
       },
       {
         "file": "04_慣用句・定型表現.tsv",
@@ -322,13 +322,13 @@
       },
       {
         "file": "05_数値・日付・単位.tsv",
-        "bytes": 343470,
-        "sha256": "0b7bcfb1c44b034e661b2aec89f43c51ac3f4b2c9011f2f97fb0dca695eaca3c"
+        "bytes": 350250,
+        "sha256": "9bde8ccd5be29ec78f4453688595e71d6144e557f33d05463196aff90a46f24d"
       },
       {
         "file": "06_人名.tsv",
-        "bytes": 4381714,
-        "sha256": "c6f798184be3eceef3bf50c07626228e10bd4c89bc653dde3a4918219795dc09"
+        "bytes": 4407592,
+        "sha256": "1880d1a91feb625dab628337c2bbb1c7abe8bb1d7d02247da9ba2c4b60a17e36"
       },
       {
         "file": "07_地名.tsv",
@@ -338,12 +338,12 @@
       {
         "file": "08_組織名・製品名.tsv",
         "bytes": 1328944,
-        "sha256": "b96723f6719f9822ad3117f7807b390865ea97b8e5932c242a87307a5c2be076"
+        "sha256": "7d0f02dc7ec7c635dc027a671cc8d10b39dbd29deef89ecc787a73a9212b91f9"
       },
       {
         "file": "09_外来語・カタカナ語.tsv",
-        "bytes": 2478411,
-        "sha256": "bc69fc30d2e67a45a8d3c9b09101296d581993dfce2dc466eed200c723310b03"
+        "bytes": 2478798,
+        "sha256": "e59dbebf6246ef7421f2da732510f45cb4457d1d0f6367db76a76066752954a4"
       },
       {
         "file": "10_略語・英数字.tsv",
@@ -352,8 +352,8 @@
       },
       {
         "file": "11_IT・技術用語.tsv",
-        "bytes": 2297274,
-        "sha256": "b42eed7e03b7afbdc68494dd1957748a84312d8146eae441ea75e73ab751c9e0"
+        "bytes": 2298668,
+        "sha256": "91c1aaee8aee418a6e1fffb0628de2fcb1939ba5efe9ac4c181b6b6ccdab7312"
       },
       {
         "file": "12_専門用語.tsv",

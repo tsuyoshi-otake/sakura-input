@@ -411,12 +411,13 @@ fn price_reading(
     report: &mut ImportReport,
 ) -> Vec<PricedEdge> {
     let mut priced = Vec::with_capacity(surfaces.len());
+    let native_reading = is_native_word_reading(&surfaces);
     for (surface, candidate) in surfaces {
         // A mechanical katakana rendering is only vocabulary evidence
-        // when the pinned language corpus independently contains it.
-        // Otherwise native Japanese readings such as `へんすう` would
-        // acquire misleading `ヘンスウ` overlay entries.
-        if candidate.synthetic_phonetic && candidate.matched.is_none() {
+        // when the pinned language corpus independently contains it and the
+        // reading is not a native word's. Otherwise native Japanese readings
+        // such as `へんすう` would acquire misleading `ヘンスウ` entries.
+        if candidate.synthetic_phonetic && (native_reading || candidate.matched.is_none()) {
             continue;
         }
         let (left_id, right_id, base_word_cost) = if let Some(matched) = candidate.matched {
@@ -467,6 +468,18 @@ fn price_reading(
         });
     }
     priced
+}
+
+/// Whether the glossary spells this reading with a kanji word that Mozc reads
+/// the same way (`廃止` for `はいし`). The reading then belongs to that native
+/// word, and Mozc's row for its katakana echo (`ハイシ`) is not evidence of a
+/// loanword: priced with [`PHONETIC_SURFACE_BONUS`], the echo would lead the
+/// word itself (Issue #495). A kanji gloss on a loanword's reading (`行` for
+/// `ろう`, row) has no such Mozc match.
+fn is_native_word_reading(surfaces: &BTreeMap<String, Pending>) -> bool {
+    surfaces
+        .iter()
+        .any(|(surface, candidate)| candidate.matched.is_some() && surface.chars().any(is_han))
 }
 
 /// Rule T (Issue #338): the ASCII surfaces of `reading` that are only an

@@ -335,10 +335,6 @@ reading	surface	left_id	right_id	word_cost	prediction_cost	flags	annotation
 # が はか 接頭の候補9枠から 測る を押し出さない帯 (測るは 4800 未満で脱落)。
 はかく	破格	1931	1931	3800	5000	predict	
 はかく	破格	1851	1851	3800	5000	predict	
-# かいしゃ: カタカナ表記の カイシャ (2335) が漢字の 会社 (2750) より安く、
-# かいしゃさん / かいしゃが でカタカナが top になった。常用の漢字形を上に
-# するためカタカナ側を同音のまれな表記の帯 (3200) へ。
-かいしゃ	カイシャ	1851	1851	3200	4400	predict	
 # いてれーしょん: 反復 (4990) は綴り修復系の誤マッピングで、辞書にある
 # イテレーション (2886) を上回っていた。語彙欠落ではなく価格の問題。
 いてれーしょん	反復	1851	1851	7500	-		
@@ -564,8 +560,8 @@ reading	surface	left_id	right_id	word_cost	prediction_cost	flags	annotation
 みっつめ	三つ目	1851	1851	5130	6330	predict	
 # Spoken time approximations and month deadlines only.
 よじごろ	四時ごろ	2044	2000	6001	-		
-じゅうよじごろ	十四時ごろ	2044	2000	7390	-		
-にじゅうよじごろ	二十四時ごろ	2044	2000	9325	-		
+じゅうよじごろ	十四時ごろ	2044	2000	1400	-		
+にじゅうよじごろ	二十四時ごろ	2044	2000	1400	-		
 さんがつまで	三月まで	1909	314	2670	-		
 # A lexical deadline can expose the cheaper 契約 + 機関 split.
 けいやくきかん	契約期間	1841	1878	4859	6059	predict	
@@ -598,3 +594,218 @@ reading	surface	left_id	right_id	word_cost	prediction_cost	flags	annotation
 # Keep the existing mixed-script alternative selectable after the compound
 # displaces the split null + ポインタ path. Do not spend another prediction slot.
 ぬるぽいんた	nullポインタ	1851	1851	6500	-	it	
+# Issue #495. Everyday words whose own entry lost to a phrase nobody writes.
+# Each price sits 60 below the path that led in 2.0.49, so an attached form
+# (識別します, 詐欺した) keeps its verb and a longer word keeps its own entry.
+# Readings with two current spellings (支援期間/支援機関, 決裁処理/決済処理)
+# are left as they were.
+# 誤 + noun lost to the honorific ご + the same noun. ご判定, ご表記 and ご情報 are
+# in polite use (ご判定をお願いします) and stay first.
+ごけんち	誤検知	2600	1841	3378	4578	predict	
+ごけんしゅつ	誤検出	2600	1841	3847	5047	predict	
+ごどうさ	誤動作	1841	1841	4801	6001	predict	
+ごぶんるい	誤分類	2600	1841	3664	4864	predict	
+ごけいほう	誤警報	2600	1841	4410	5610	predict	
+# A noun lost to the verb stem of its own first part, or to a homophone of it.
+かくちょうし	拡張子	1851	1851	5215	6415	predict	
+しきべつし	識別子	1851	1851	5441	6641	predict	
+さぎし	詐欺師	1841	1949	5095	6295	predict	
+ほいくし	保育士	1841	1949	4895	6095	predict	
+しんこくさ	深刻さ	1931	2033	4642	5842	predict	
+# A compound lost to two cheaper pieces that do not belong together.
+いちじょうほう	位置情報	1841	1851	4792	5992	predict	
+じどうせってい	自動設定	1851	1841	6187	-		
+じゅしんせってい	受信設定	1841	1841	6327	-		
+ぎょうむていけい	業務提携	1841	1841	5601	6801	predict	
+ぎょうむりょう	業務量	1841	1949	5169	6369	predict	
+しきんけいかく	資金計画	1851	1841	5840	7040	predict	
+ざいさんかんり	財産管理	1851	1841	6286	-		
+せいさんこうてい	生産工程	1841	1851	6205	-		
+きょういくきかん	教育機関	1841	1884	4713	5913	predict	
+にんしょうきかん	認証機関	1841	1884	5328	6528	predict	
+せいちょうきかい	成長機会	1841	1881	5929	7129	predict	
+がくしゅうきかい	学習機会	1841	1881	6062	-		
+きょういくかてい	教育課程	1841	1892	5810	7010	predict	
+こうえんしゃ	講演者	1841	1986	6334	-		
+とくべつしょう	特別賞	1931	1995	5014	6214	predict	
+だいしきゅう	大至急	2616	1851	4626	5826	predict	
+かくにんねがい	確認願い	1841	829	6791	-		
+こうしんりょう	香辛料	1851	1851	5286	6486	predict	
+こうしんりょう	更新料	1841	1949	5142	6342	predict	
+# 〜化 and 再〜 are productive, but 再文化, 利用化 and 選択化 are not words.
+さいぶんか	細分化	1841	1941	6402	-		
+りようか	利用可	1841	1949	5129	6329	predict	
+せんたくか	選択可	1841	1949	6225	-		
+へんこうか	変更可	1841	1949	6177	-		
+こうにゅうか	購入可	1841	1949	6029	-		
+# The adverbial 昨日 is priced to lead きのう (#537); after a noun it is 機能.
+ついかきのう	追加機能	1841	1841	5402	6602	predict	
+かんりきのう	管理機能	1841	1841	5158	6358	predict	
+つうちきのう	通知機能	1841	1841	5935	7135	predict	
+# A half-day leave, not a grade: 午後級 and 午前級 led.
+ごごきゅう	午後休	1909	1851	6344	-		
+ごぜんきゅう	午前休	1909	1851	6459	-		
+# A whole word that also reads as a number: 万回, 千 + 零.
+まんかい	満開	1851	1851	4619	5819	predict	
+せんれい	洗礼	1841	1841	4766	5966	predict	
+せんれい	先例	1851	1851	4970	6170	predict	
+# The duration is everyday; 参事官 is a job title. 九時間 was no entry (く時間), and
+# 七時間 lost to 質 + 時間.
+さんじかん	三時間	2046	2011	3800	5000	predict	
+しちじかん	七時間	2046	2011	6300	-		
+くじかん	九時間	2046	2011	4400	5600	predict	
+くじかんはん	九時間半	2046	2011	5000	6200	predict	
+# The IT sense 店舗 is cheap enough to take テンポ out of its own phrases. The
+# second class is the adverb よく before a verb (テンポよく進める).
+てんぽよく	テンポよく	1851	2456	7048	-		
+てんぽよく	テンポよく	1851	14	6545	-		
+てんぽあっぷ	テンポアップ	1851	1841	7126	-		
+# Short glossary loanwords carried a bonus of about 3,000 meant for long ones, so
+# they broke native words apart: ワン力 for 腕力, ロウや for 牢屋, ラン氏 for 卵子,
+# 更新ヒント for 更新頻度. They still lead their own reading. ラン also
+# has to stay ahead of LAN in ワークフローラン (#282).
+わん	ワン	1851	1851	3590	4790	it,predict	
+ろう	ロウ	1851	1851	4632	5832	it,predict	
+らん	ラン	1922	1922	1900	3100	it,predict	
+ひんと	ヒント	1841	1841	3581	4781	it,predict	
+# A date the dictionary writes with digits: 1日 to 20日 end in the counter class, so
+# 間, 後 and 以降 follow them instead of 感, 語 and 移行. 九年 and 四年 keep their
+# kanji beside the generated digits, away from 感 and 余念.
+ついたち	1日	1851	2011	3411	4611	predict	
+ふつか	2日	1851	2011	3848	5048	predict	
+みっか	3日	1851	2011	4014	5214	predict	
+よっか	4日	1851	2011	4300	5500	predict	
+いつか	5日	1851	2011	3938	5138	predict	
+むいか	6日	1851	2011	4371	5571	predict	
+なのか	7日	1851	2011	4600	5800	predict	
+ようか	8日	1851	2011	4392	5592	predict	
+ここのか	9日	1851	2011	4157	5357	predict	
+とおか	10日	1851	2011	4243	5443	predict	
+はつか	20日	1851	2011	4300	5500	predict	
+くねん	九年	2046	2011	3900	5100	predict	
+よねん	四年	2046	2011	3700	4900	predict	
+# One digit and its counter lost to a splice (さん分, ご娘) or to a rarer word
+# (胡粉, 述懐, 旧人). 誤解, 二階, 山菜 and 一切 stay ahead of their numbers.
+いっぷん	一分	2046	2011	5938	7138	predict	
+にふん	二分	2046	2011	4152	5352	predict	
+さんぷん	三分	2046	2011	3991	5191	predict	
+ごふん	五分	2046	2011	4407	5607	predict	
+じゅうじ	十時	2046	2015	5500	6700	predict	
+にびょう	二秒	2046	2011	4662	5862	predict	
+さんびょう	三秒	2046	2011	4804	6004	predict	
+ごびょう	五秒	2046	2011	4572	5772	predict	
+ななびょう	七秒	2046	2011	4900	6100	predict	
+はちびょう	八秒	2046	2011	4900	6100	predict	
+ごけん	五件	2046	2011	4501	5701	predict	
+じゅっけん	十件	2046	2011	6000	7200	predict	
+きゅうけん	九件	2046	2011	6000	7200	predict	
+ひゃっけん	百件	1923	1923	5700	6900	predict	
+さんこ	三個	2046	2011	4369	5569	predict	
+じゅっこ	十個	2046	2011	6000	7200	predict	
+ごにん	五人	2046	2011	3158	4358	predict	
+きゅうにん	九人	2046	2011	4594	5794	predict	
+じゅっかい	十回	2046	2014	3944	5144	predict	
+ごさい	五歳	2046	2011	3954	5154	predict	
+はっさい	八歳	2046	2011	3880	5080	predict	
+さんまい	三枚	2046	2011	3500	4700	predict	
+じゅうまい	十枚	2046	2011	4119	5319	predict	
+さんがい	三階	1923	1923	4300	5500	predict	
+さんめい	三名	2046	2011	4497	5697	predict	
+にめい	二名	2046	2011	4072	5272	predict	
+じゅうめい	十名	2046	2011	5871	7071	predict	
+いくにんか	幾人か	2046	2011	5812	7012	predict	
+# After typed digits: 3街 for 3階, 4時間版, 3時間起き, 5秒末, 5次頃, 10ヶ月感.
+# Suffixes only, so they are not offered as predictions (じご is 事後).
+がい	階	2018	2018	2000	-		
+じかんはん	時間半	2011	1949	5600	-		
+じかんおき	時間おき	2011	1949	4200	-		
+しゅうかんおき	週間おき	2011	1949	4400	-		
+びょうまつ	秒待つ	2011	837	4500	-		
+ふんまつ	分待つ	2011	837	4500	-		
+じごろ	時ごろ	2015	2000	1700	-		
+かげつかん	ヶ月間	2011	1949	5473	-		
+# Two entries that joined almost anything for free: the stem 無 (無無人 for 七人,
+# 切れ無が for 切れ長) and the archaic adnominal ある (ある帰宅 for 歩きたく).
+な	無	85	85	2500	3700	predict	
+ある	ある	640	640	3000	4200	predict	
+# A department is 課; the suffix 化 costs almost nothing. 組織化 must stay, so the
+# departments are whole words, like 人事課.
+えいぎょうか	営業課	1841	1949	6550	-		
+けいりか	経理課	1841	1949	7850	-		
+# A column of a form is 欄, not LAN. Below 3700 it also splits 撹乱 and 乱打.
+らん	欄	1851	1851	3700	4900	predict	
+にゅうりょくらん	入力欄	1841	1851	5301	6501	predict	
+# A date before 以降, as the weekday rows above. Conversion only: at this price
+# らいげつ would predict it before 来月.
+らいげついこう	来月以降	1909	1909	1500	-		
+げつよういこう	月曜以降	1909	1909	1500	-		
+# A table is 表; 票 is a ballot or a slip.
+しゅうけいひょう	集計表	1841	1949	6350	-		
+しんちょくひょう	進捗表	1841	1949	6350	-		
+よていひょう	予定表	1841	1949	6350	-		
+# Excess, as in 超過勤務; 釣果 is a day's catch.
+ちょうか	超過	1841	1841	5379	6579	it,predict	
+# The invoice spelling without okurigana was no candidate at all.
+しはらいがく	支払額	1841	1851	4950	6150	predict	
+# Loanwords and names that fell apart: あ + ポイント, ガス + と, に + 取り, くらい + テリア.
+あぽいんと	アポイント	1851	1851	4380	5580	predict	
+がすと	ガスト	1920	1920	3750	4950	predict	
+にとり	ニトリ	1929	1929	2800	4000	predict	
+くらいてりあ	クライテリア	1851	1851	9000	-	it	
+# The IT readings of WAL led 割る and split 終わる and 悪者: 二時間でおワル.
+わる	先行書き込みログ	1851	1851	7000	-		
+わる	ワル	1851	1851	4700	5900	predict	
+# うちの猫 is about us, not about a house. いえ keeps 家.
+うち	家	1871	1871	420	1620	predict	
+# The prefixes 諸, 社内 and 社外 lost to 所持上, 処刑費 and 者内容.
+しょじじょう	諸事情	1851	1851	6000	7200	predict	
+しょけいひ	諸経費	1851	1851	6000	7200	predict	
+しゃないよう	社内用	1851	1949	6000	7200	predict	
+しゃがいよう	社外用	1851	1949	6000	7200	predict	
+# タグ took its first two kana.
+たぐい	類い	829	829	3027	4227	predict	
+# 以外 took 胃が in front of 痛い.
+いがいたい	胃が痛い	1851	2425	7400	-		
+# Set phrases and compounds that broke at the wrong word: 年のため, 投稿版, 保護社会,
+# 疑似進行, しない観光, 兄弟原価.
+ねんのため	念のため	1851	2140	5933	7133	predict	
+とうこうはん	登校班	1841	1841	7171	-		
+れんらくちょう	連絡帳	1841	1949	5278	6478	predict	
+ほごしゃかい	保護者会	1841	1937	7461	-		
+ぎじしんこう	議事進行	1851	1841	9900	-		
+しないかんこう	市内観光	1851	1841	8240	-		
+きょうだいげんか	兄弟喧嘩	1851	1841	7900	-		
+おやこげんか	親子喧嘩	1851	1841	8960	-		
+# The common word of a homophone pair that a rarer one led: 守護, 戦法, 方地.
+しゅご	主語	1851	1851	4809	6009	predict	
+せんぽう	先方	1851	1851	5167	6367	predict	
+ほうじ	法事	1841	1841	4845	6045	predict	
+きゃっしゅふろー	キャッシュフロー	1841	1851	1849	3049	predict	
+# A table is 表 at the start of a phrase and after この. The ballot is 票 with its verbs
+# (verb-collocations.tsv). 評者 must not split into 表 + 者.
+ひょう	表	1851	1851	3250	4450	predict	
+ひょうしゃ	評者	1851	1851	6700	-		
+# 重病 is the only word here; the duration rule prefers 十秒 before 待つ or 以内.
+じゅうびょう	十秒	2046	2011	6900	-		
+# The pieces 時間 + 割 + 票 are cheaper than the word.
+じかんわりひょう	時間割表	1851	1851	6600	-		
+# A set phrase that broke into 質 + 塗料.
+しつとりょう	質と量	1851	1851	6600	-		
+# うまくいく is written in kana in every form, as the dictionary form already was.
+うまくいっ	うまくいっ	2454	734	3712	-	no-predict,non-final	
+うまくいき	うまくいき	2454	735	3912	5112	predict	
+うまくいか	うまくいか	2454	733	3729	-	no-predict,non-final	
+うまくいけ	うまくいけ	2454	728	5250	-	no-predict,non-final	
+# そう入っても and 走行しているうちに are not what these phrases say.
+そうはいっ	そうは言っ	21	828	4236	-	no-predict,non-final	
+そうこうしているうちに	そうこうしているうちに	21	372	6939	-		
+# The noun after a demonstrative or a place: 上の湖の宿題, したのこ, 道の橋, 近衛は美しい.
+うえのこ	上の子	1856	1870	3805	5005	predict	
+したのこ	下の子	1857	1870	3916	5116	predict	
+みちのはし	道の端	1851	1851	9760	-		
+このえ	この絵	2662	1851	3921	5121	predict	
+# 買い joins すぎ; 書い is the stem before て and た only.
+かいすぎ	買いすぎ	829	1212	4705	5905	predict	
+# A subject that names the event: 自体が深刻化, 側が雑炊.
+じたいがしんこくか	事態が深刻化	1851	1841	11840	-		
+かわがぞうすい	川が増水	1851	1841	12205	-		

@@ -3,6 +3,8 @@
 //! merging a verb, its arguments and a conditional into one dictionary
 //! entry would lose the boundaries used to edit the conversion.
 
+use crate::numerals::starts_with_minutes;
+
 #[derive(Clone, Copy)]
 pub(in crate::conversion) struct HomophoneHint {
     reading: &'static str,
@@ -23,7 +25,85 @@ impl HomophoneHint {
     /// Adjustments cover the observed split-path differences. They do
     /// not add an entry or remove an alternative.
     pub(in crate::conversion) fn at(before: &str, rest: &str) -> Option<Self> {
+        if let Some(hint) = clock_hour(before, rest)
+            .or_else(|| short_duration(before, rest))
+            .or_else(|| day_after_month(before, rest))
+            .or_else(|| adjectival_noun(rest))
+            .or_else(|| stray_suffix(before, rest))
+        {
+            return Some(hint);
+        }
         let (reading, surface, discount) = match rest.chars().next()? {
+            'き' if before.ends_with('が')
+                && !after_garment(before)
+                && rest.strip_prefix("きれ").is_some_and(expiry) =>
+            {
+                // Raise the wrong stem: a discount on 切れ would also beat the
+                // collocation 糸が切れる with 意図.
+                return Some(Self {
+                    reading: "き",
+                    surface: "着",
+                    cost_delta: 1_900,
+                });
+            }
+            'し' if before.is_empty() && rest.strip_prefix("しつ").is_some_and(quality_context) => {
+                ("しつ", "質", 900)
+            }
+            'う' if before.is_empty()
+                && rest
+                    .strip_prefix("うまれ")
+                    .is_some_and(|tail| starts(tail, &["が", "は", "の", "も"])) =>
+            {
+                ("うまれ", "生まれ", 300)
+            }
+            'は' if starts(
+                rest,
+                &[
+                    "はがいたい",
+                    "はがいたく",
+                    "はがいたか",
+                    "はがいたみ",
+                    "はがいたむ",
+                ],
+            ) =>
+            {
+                ("は", "歯", 400)
+            }
+            'か' if rest.starts_with("かんかく")
+                && (after_measure(before) || follows(before, &["ひろい", "せまい", "ぶんの"])) =>
+            {
+                ("かんかく", "間隔", 1_000)
+            }
+            // 五秒間, not 感.
+            'か' if before.ends_with("びょう")
+                && (rest == "かん" || starts(rest, SPAN_TAILS))
+                && after_measure(before) =>
+            {
+                ("かん", "間", 1_500)
+            }
+            // 夜十時. After に it is the verb of 事故による.
+            'よ' if !before.ends_with('に')
+                && rest.strip_prefix("よる").is_some_and(|hour| {
+                    hour.starts_with(is_digit)
+                        || starts(hour, &["じゅういちじ", "じゅうにじ"])
+                        || HOURS.iter().any(|(reading, _)| {
+                            hour.strip_prefix(reading)
+                                .is_some_and(|tail| after_a_time(tail) || tail.starts_with("はん"))
+                        })
+                }) =>
+            {
+                ("よる", "夜", 3_000)
+            }
+            'ま' if rest.starts_with("まつ") && after_measure(before) => ("まつ", "待つ", 1_500),
+            'い' if rest.strip_prefix("いこう").is_some_and(|tail| {
+                !starts(
+                    tail,
+                    &["さぎょう", "けいかく", "する", "し", "さ", "を", "が"],
+                )
+            }) && after_hour(before) =>
+            {
+                ("いこう", "以降", 2_000)
+            }
             'け' if rest
                 .strip_prefix("けんしゅう")
                 .is_some_and(|tail| acceptance_context(before, tail)) =>
@@ -110,6 +190,19 @@ impl HomophoneHint {
                     .is_some_and(|lead| follows(lead, &["つづけず", "むりせず", "むりをせず"])) =>
             {
                 ("やめ", "やめ", 1_590)
+            }
+            'い' if rest
+                .strip_prefix("いじょう")
+                .is_some_and(|event| fault_context(before, event)) =>
+            {
+                ("いじょう", "異常", 2_200)
+            }
+            'ひ' if rest.strip_prefix("ひょう").is_some_and(|tail| {
+                follows(before, &["せんきょの", "とうひょうの", "こうほしゃの"])
+                    && (tail.is_empty() || starts(tail, &["が", "を", "は", "も", "の", "で"]))
+            }) =>
+            {
+                ("ひょう", "票", 700)
             }
             'い' if rest.strip_prefix("いっかい").is_some_and(|action| {
                 starts(
@@ -206,6 +299,526 @@ impl HomophoneHint {
     }
 }
 
+const HOURS: [(&str, &str); 10] = [
+    ("いちじ", "一時"),
+    ("にじ", "二時"),
+    ("さんじ", "三時"),
+    ("よじ", "四時"),
+    ("ごじ", "五時"),
+    ("ろくじ", "六時"),
+    ("しちじ", "七時"),
+    ("はちじ", "八時"),
+    ("くじ", "九時"),
+    ("じゅうじ", "十時"),
+];
+
+/// A clock hour before a word that only follows a point in time. 五時 loses to
+/// 誤字, 三時 to 惨事 and 二時 to 虹 otherwise. Bare hours keep their ranking.
+/// に also marks an object (くじに当たる, 惨事に備える), so it proves less.
+fn clock_hour(before: &str, rest: &str) -> Option<HomophoneHint> {
+    if let Some(hint) = hour_and_a_half(before, rest) {
+        return Some(hint);
+    }
+    let (reading, surface) = HOURS
+        .into_iter()
+        .find(|(reading, _)| rest.starts_with(reading))?;
+    let tail = &rest[reading.len()..];
+    // ろくじ ends in くじ, and じゅういちじ in いちじ.
+    if (reading == "くじ" && before.ends_with('ろ'))
+        || (matches!(reading, "いちじ" | "にじ") && before.ends_with("じゅう"))
+    {
+        return None;
+    }
+    // 二時二十分: minutes prove the hour, whatever stands before it.
+    if (ends_with_part_of_day(before) && after_a_time(tail)) || starts_with_minutes(tail) {
+        return Some(HomophoneHint {
+            reading,
+            surface,
+            cost_delta: -4_600,
+        });
+    }
+    let object = [
+        "きづ",
+        "きがつ",
+        "ちゅうい",
+        "そなえ",
+        "まきこ",
+        "かか",
+        "あた",
+        // 午後に辞任.
+        "ん",
+    ];
+    let point = starts(tail, &["から", "まで", "ごろ", "すぎ", "まえ", "いこう"]);
+    let clock = match reading {
+        // 代表は知事から: は is a particle unless a day comes before it.
+        "はちじ" => {
+            point && (before.is_empty() || follows(before, &["あした", "あす", "きょう", "ようび"]))
+        }
+        "くじ" => point,
+        _ => {
+            point
+                || tail
+                    .strip_prefix('に')
+                    .is_some_and(|action| !starts(action, &object))
+        }
+    };
+    clock.then_some(HomophoneHint {
+        reading,
+        surface,
+        cost_delta: -2_600,
+    })
+}
+
+/// Whether the text ends in an hour, so that にじゅっぷん after it is 二十分.
+pub(in crate::conversion) fn ends_with_hour(before: &str) -> bool {
+    HOURS.iter().any(|(reading, _)| before.ends_with(reading))
+        || before
+            .strip_suffix('じ')
+            .is_some_and(|hour| hour.ends_with(is_digit))
+}
+
+/// 午後二時半 against 午後に自販, 八時半 against は + 事犯, and 深夜九時半 against 新薬.
+fn hour_and_a_half(before: &str, rest: &str) -> Option<HomophoneHint> {
+    let (reading, surface) = [
+        ("にじはん", "二時半"),
+        ("はちじはん", "八時半"),
+        ("くじはん", "九時半"),
+    ]
+    .into_iter()
+    .find(|(reading, _)| rest.starts_with(reading))?;
+    let machine = starts(&rest[reading.len()..], &["き", "ばい"]);
+    (ends_with_part_of_day(before) && !machine).then_some(HomophoneHint {
+        reading,
+        surface,
+        cost_delta: -4_600,
+    })
+}
+
+/// 午前, 午後 and the like: an hour follows them more often than anything else.
+/// 事故による惨事 ends in the verb よる.
+fn ends_with_part_of_day(before: &str) -> bool {
+    follows(
+        before,
+        &[
+            "ごぜん",
+            "ごご",
+            "あさ",
+            "けさ",
+            "よる",
+            "ゆうがた",
+            "しんや",
+            "そうちょう",
+        ],
+    ) && !before.ends_with("による")
+}
+
+/// What follows 午後二時, and not 午後に時間, 午後に自習, 午後に辞任 or 午後に自販機.
+fn after_a_time(tail: &str) -> bool {
+    tail.is_empty()
+        || (starts(
+            tail,
+            &[
+                "に",
+                "の",
+                "を",
+                "は",
+                "が",
+                "と",
+                "で",
+                "から",
+                "まで",
+                "ごろ",
+                "すぎ",
+                "まえ",
+                "いこう",
+                "しゅうごう",
+                "かいし",
+            ],
+        ) && !starts(tail, &["にん", "はん", "はつ", "どう"]))
+}
+
+/// 間 after an amount, and not 患者, 完了 or 感覚.
+const SPAN_TAILS: &[&str] = &["かんの", "かんで", "かんに", "かんだけ", "かんは", "かんも"];
+
+/// A short length of time whose reading is also a splice or a rare word: に時間,
+/// 胡粉, に秒, 重病. These tails say how long something takes. に cannot open a
+/// sentence or follow は, が or を, so only there can it be the number.
+fn short_duration(before: &str, rest: &str) -> Option<HomophoneHint> {
+    let (reading, surface, discount) = [
+        ("にじかん", "二時間", 2_600),
+        ("ごふん", "五分", 2_600),
+        ("さんぷん", "三分", 2_600),
+        ("にびょう", "二秒", 2_600),
+        ("さんびょう", "三秒", 2_600),
+        ("ごびょう", "五秒", 2_600),
+        ("じゅうびょう", "十秒", 3_200),
+    ]
+    .into_iter()
+    .find(|(reading, ..)| rest.starts_with(reading))?;
+    let tail = &rest[reading.len()..];
+    let hours = reading == "にじかん";
+    let duration = starts(
+        tail,
+        &[
+            "かか",
+            "いない",
+            "いじょう",
+            "まえ",
+            "おき",
+            "ほど",
+            "くらい",
+            "ぐらい",
+            "かんかく",
+            "まつ",
+            "まっ",
+            "まち",
+            "ごと",
+            "たっ",
+            "たつ",
+            "おくれ",
+        ],
+    ) || (!hours && (tail == "かん" || starts(tail, SPAN_TAILS)))
+        || (tail.starts_with('で') && reading != "じゅうびょう")
+        || (hours
+            && starts(
+                tail,
+                &[
+                    "の",
+                    "ご",
+                    "はん",
+                    "べんきょう",
+                    "れんしゅう",
+                    "さぎょう",
+                    "はし",
+                    "ねむ",
+                    "ねた",
+                    "ねる",
+                    "はたら",
+                    "あるい",
+                    "はなし",
+                    "つづ",
+                ],
+            ));
+    let number = match reading {
+        // 母に ends in the noun はは, not in the particle.
+        "にじかん" | "にびょう" => {
+            before.is_empty()
+                || (follows(before, &["は", "が", "を", "あと", "やく"])
+                    && !before.ends_with("はは"))
+        }
+        // 二十秒 is one number.
+        "じゅうびょう" => !before.ends_with('に'),
+        _ => true,
+    };
+    (duration && number).then_some(HomophoneHint {
+        reading,
+        surface,
+        cost_delta: -discount,
+    })
+}
+
+/// 一月七日: after a month, なのか and いつか are days, unless the sentence goes on
+/// as a question (七月なのかな, 七月なのかどうか). 七日ごろ needs no month.
+fn day_after_month(before: &str, rest: &str) -> Option<HomophoneHint> {
+    if !(before.is_empty() && rest.starts_with("なのかごろ")) {
+        let month = before.strip_suffix("がつ")?;
+        if month.is_empty() || follows(month, &["しょう", "なん"]) {
+            return None;
+        }
+    }
+    let (reading, surface, discount) = [("なのか", "7日", 1_000), ("いつか", "5日", 1_500)]
+        .into_iter()
+        .find(|(reading, ..)| rest.starts_with(reading))?;
+    let tail = &rest[reading.len()..];
+    let day = tail.is_empty()
+        || starts(
+            tail,
+            &[
+                "に",
+                "の",
+                "から",
+                "まで",
+                "は",
+                "が",
+                "を",
+                "ご",
+                "いこう",
+                "いぜん",
+                "いない",
+                "いがい",
+                "で",
+                "と",
+            ],
+        );
+    (day && !asks(tail)).then_some(HomophoneHint {
+        reading,
+        surface,
+        cost_delta: -discount,
+    })
+}
+
+/// 三時間間隔, 10分間隔: a measured amount before かんかく is a distance. Without
+/// a number 時間感覚 stays, and に or く may end the word before (彼に時間感覚).
+fn after_measure(before: &str) -> bool {
+    const UNITS: [&str; 11] = [
+        "じかん",
+        "ふん",
+        "ぷん",
+        "びょう",
+        "しゅうかん",
+        "かげつ",
+        "めーとる",
+        "せんち",
+        "みり",
+        "きろ",
+        "ぎょう",
+    ];
+    UNITS
+        .into_iter()
+        .filter_map(|unit| before.strip_suffix(unit))
+        .any(|number| {
+            number.ends_with(is_digit)
+                || matches!(number, "に" | "く")
+                || follows(number, &["はに", "がに", "をに"])
+                || follows(
+                    number,
+                    &[
+                        "いち",
+                        "いっ",
+                        "さん",
+                        "よん",
+                        "よ",
+                        "ご",
+                        "ろく",
+                        "ろっ",
+                        "なな",
+                        "しち",
+                        "はち",
+                        "はっ",
+                        "じゅう",
+                        "じゅうに",
+                        "じゅうく",
+                        "じゅっ",
+                        "じっ",
+                        "すう",
+                    ],
+                )
+        })
+}
+
+/// 五時以降, not 移行. 第三次移行 counts stages, and 漢字移行 has no number.
+fn after_hour(before: &str) -> bool {
+    before.strip_suffix('じ').is_some_and(|hour| {
+        hour.ends_with(is_digit)
+            || [
+                "いち",
+                "に",
+                "さん",
+                "よ",
+                "ご",
+                "ろく",
+                "しち",
+                "はち",
+                "く",
+                "じゅう",
+            ]
+            .into_iter()
+            .filter_map(|digit| hour.strip_suffix(digit))
+            .any(|head| {
+                head.is_empty() || follows(head, &["じゅう", "は"]) || ends_with_part_of_day(head)
+            })
+    })
+}
+
+/// 七月なのかを確認する: the clause before the particle is a question.
+fn asks(tail: &str) -> bool {
+    tail.strip_prefix(['を', 'で', 'は', 'が', 'と'])
+        .is_some_and(|verb| {
+            starts(
+                verb,
+                &[
+                    "かくにん",
+                    "しら",
+                    "しり",
+                    "しる",
+                    "きい",
+                    "きき",
+                    "きく",
+                    "きかれ",
+                    "おしえ",
+                    "はんだん",
+                    "きめ",
+                    "かんが",
+                    "おも",
+                    "わか",
+                    "ふめい",
+                    "みてい",
+                    "まよ",
+                    "もめ",
+                    "いけん",
+                    "とわ",
+                    "ぎもん",
+                    "きにな",
+                    "はっきり",
+                    "あいまい",
+                    "たずね",
+                ],
+            )
+        })
+}
+
+// 質 is good, high, kept or asked for. 室 alone is a room (室を借りる).
+fn quality_context(tail: &str) -> bool {
+    if starts(tail, &["よりりょう", "とりょう", "もりょうも"]) {
+        return true;
+    }
+    tail.strip_prefix(['を', 'が', 'の', 'は', 'も'])
+        .is_some_and(|predicate| {
+            starts(
+                predicate,
+                &[
+                    "あげ",
+                    "あが",
+                    "たか",
+                    "ひく",
+                    "さげ",
+                    "さが",
+                    "おと",
+                    "おち",
+                    "たも",
+                    "いい",
+                    "いじ",
+                    "よい",
+                    "よく",
+                    "よか",
+                    "わる",
+                    "こうじょう",
+                    "かいぜん",
+                    "ていか",
+                    "ひょうか",
+                    "ほしょう",
+                    "じゅうし",
+                    "もとめ",
+                    "とう",
+                    "とわ",
+                    "ちが",
+                    "ことな",
+                    "もんだい",
+                ],
+            )
+        })
+}
+
+// 服が着れない is a common colloquial form, so the subject may be something worn.
+fn after_garment(before: &str) -> bool {
+    follows(
+        before,
+        &[
+            "ふくが",
+            "ずぼんが",
+            "しゃつが",
+            "すーつが",
+            "こーとが",
+            "どれすが",
+            "すかーとが",
+            "せーたーが",
+            "わんぴーすが",
+            "きものが",
+            "ゆかたが",
+            "みずぎが",
+        ],
+    )
+}
+
+/// 公正な評価: only an adjectival noun takes な before a noun, so 構成 and 対象
+/// cannot stand there. なの, なので, なら and など follow any noun.
+fn adjectival_noun(rest: &str) -> Option<HomophoneHint> {
+    [
+        ("こうせい", "公正", 700),
+        ("たいしょう", "対称", 2_100),
+        ("かだい", "過大", 1_500),
+    ]
+    .into_iter()
+    .find(|(reading, ..)| {
+        rest.strip_prefix(reading)
+            .and_then(|tail| tail.strip_prefix('な'))
+            .is_some_and(|noun| {
+                // 構成なし ends there or takes a particle; 公正な審査 goes on.
+                let none = noun.strip_prefix('し').is_some_and(|after| {
+                    after.is_empty()
+                        || starts(after, &["の", "で", "に", "と", "だ", "は", "が", "も"])
+                });
+                !noun.is_empty()
+                    && !none
+                    && !starts(noun, &["の", "ん", "ら", "ど", "く", "い", "かっ", "り"])
+            })
+    })
+    .map(|(reading, surface, discount)| HomophoneHint {
+        reading,
+        surface,
+        cost_delta: -discount,
+    })
+}
+
+// 期限が切れています. The path 着 + れ, a colloquial potential of 着る, is
+// otherwise cheaper than the verb. きれい is another word.
+fn expiry(tail: &str) -> bool {
+    starts(tail, &["て", "た", "る", "な", "ま", "そう", "ず", "ば"])
+}
+
+/// A suffix priced for its place after a noun must not open a phrase. 側 is
+/// がわ there (会社側), so かわ means a river or a skin wherever it stands.
+fn stray_suffix(before: &str, rest: &str) -> Option<HomophoneHint> {
+    let (reading, surface) = if starts(
+        rest,
+        &[
+            "かわを",
+            "かわが",
+            "かわに",
+            "かわで",
+            "かわの",
+            "かわは",
+            "かわも",
+        ],
+    ) {
+        ("かわ", "側")
+    } else if before.is_empty() && rest.strip_prefix("そう").is_some_and(demonstrative_context) {
+        ("そう", "層")
+    } else {
+        return None;
+    };
+    Some(HomophoneHint {
+        reading,
+        surface,
+        cost_delta: 1_300,
+    })
+}
+
+// そうに違いない opens a sentence with a demonstrative, never with a layer.
+fn demonstrative_context(tail: &str) -> bool {
+    starts(
+        tail,
+        &[
+            "にちがい",
+            "にきまって",
+            "としか",
+            "とはいえ",
+            "とはおも",
+            "とはかぎ",
+            "とはしら",
+            "ともいえ",
+            "ともかぎ",
+            "はいって",
+            "はいえ",
+            "はおも",
+            "はなら",
+            "はさせ",
+            "もいって",
+            "もいえ",
+        ],
+    )
+}
+
 // The payment is evidence for acceptance of goods, unless the preceding
 // noun identifies a training session. Never reprice bare けんしゅう.
 fn acceptance_context(before: &str, tail: &str) -> bool {
@@ -224,6 +837,26 @@ fn acceptance_context(before: &str, tail: &str) -> bool {
                 &["しはら", "だいきんを", "せいきゅうしょを", "そうきん"],
             )
         }))
+}
+
+// 五件以上が発生 counts; システムに異常が発生 reports a fault. A quantity
+// ends in its unit, so a particle or nothing before the word means a fault.
+fn fault_context(before: &str, event: &str) -> bool {
+    (before.is_empty() || follows(before, &["に", "で", "の", "が", "は", "も", "を"]))
+        && starts(
+            event,
+            &[
+                "をけんち",
+                "のけんち",
+                "がはっせい",
+                "のはっせい",
+                "がみつか",
+                "をみつけ",
+                "がおき",
+                "をつうち",
+                "のげんいん",
+            ],
+        )
 }
 
 fn proofreading_context(before: &str, tail: &str) -> bool {
@@ -459,6 +1092,354 @@ mod tests {
                 "{before} + {rest}"
             );
         }
+    }
+
+    #[test]
+    fn a_clock_hour_needs_a_word_that_follows_a_point_in_time() {
+        for (reading, tail, word) in [
+            ("ごじ", "からかいぎ", "五時"),
+            ("さんじ", "までに", "三時"),
+            ("にじ", "すぎ", "二時"),
+            ("くじ", "いこう", "九時"),
+            ("じゅうじ", "にしゅうごう", "十時"),
+        ] {
+            let hint = HomophoneHint::at("", &format!("{reading}{tail}")).unwrap();
+            assert_eq!(hint.adjust(reading, word, 5_000), 2_400, "{reading}{tail}");
+        }
+        for rest in [
+            "ごじ",
+            "ごじをなおす",
+            "ごじにきづく",
+            "くじにあたる",
+            "にじにかかる",
+            "さんじにそなえる",
+            "にじのいろ",
+        ] {
+            assert!(HomophoneHint::at("", rest).is_none(), "{rest}");
+        }
+    }
+
+    #[test]
+    fn an_hour_follows_a_part_of_the_day() {
+        for (before, rest, reading, word) in [
+            ("ごぜん", "にじ", "にじ", "二時"),
+            ("かいぎはごご", "にじはん", "にじはん", "二時半"),
+            ("ごご", "はちじにあう", "はちじ", "八時"),
+            ("ごご", "ろくじの", "ろくじ", "六時"),
+            ("よる", "じゅうじごろ", "じゅうじ", "十時"),
+            ("あさ", "ごじ", "ごじ", "五時"),
+            ("かいぎは", "はちじさんじゅっぷん", "はちじ", "八時"),
+            ("", "にじにじゅうごふん", "にじ", "二時"),
+        ] {
+            let hint = HomophoneHint::at(before, rest).unwrap();
+            assert_eq!(hint.adjust(reading, word, 5_000), 400, "{before} + {rest}");
+        }
+        for rest in ["よるじゅうじ", "よる10じ", "よるじゅういちじに"] {
+            let hint = HomophoneHint::at("", rest).unwrap();
+            assert!(hint.adjust("よる", "夜", 5_000) < 5_000, "{rest}");
+        }
+        for (before, rest) in [("", "はちじから"), ("あした", "はちじまで")] {
+            let hint = HomophoneHint::at(before, rest).unwrap();
+            assert_eq!(hint.adjust("はちじ", "八時", 5_000), 2_400, "{before}");
+        }
+        for (before, rest) in [
+            ("ごご", "にじかんがある"),
+            ("ごご", "にじしゅうする"),
+            ("ごご", "にじにんした"),
+            ("ごご", "にじぶんで"),
+            ("ごご", "にじしんがあった"),
+            ("ごご", "にじはんきで"),
+            ("じこによる", "さんじ"),
+            ("じこに", "よるさんじ"),
+            ("", "よるにじかんがある"),
+            ("そら", "にじがでた"),
+            ("だいひょう", "はちじから"),
+            ("ろ", "くじから"),
+            ("ろ", "くじじゅっぷん"),
+            ("じゅう", "いちじじゅっぷん"),
+            ("", "にじじゅうぶん"),
+        ] {
+            assert!(
+                HomophoneHint::at(before, rest).is_none(),
+                "{before} + {rest}"
+            );
+        }
+    }
+
+    #[test]
+    fn after_an_hour_iko_is_a_point_in_time() {
+        for before in [
+            "ごじ",
+            "19じ",
+            "ごごろくじ",
+            "あさにじ",
+            "じゅうにじ",
+            "かいぎははちじ",
+        ] {
+            let hint = HomophoneHint::at(before, "いこうに").unwrap();
+            assert_eq!(hint.adjust("いこう", "以降", 5_000), 3_000, "{before}");
+        }
+        for (before, rest) in [
+            ("かんじ", "いこう"),
+            ("だいさんじ", "いこう"),
+            ("ごじ", "いこうさぎょう"),
+            ("くらうど", "いこう"),
+        ] {
+            assert!(
+                HomophoneHint::at(before, rest).is_none(),
+                "{before} + {rest}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_length_of_time_needs_a_tail_that_measures_it() {
+        for (rest, reading, word) in [
+            ("にじかんべんきょうした", "にじかん", "二時間"),
+            ("にじかんまった", "にじかん", "二時間"),
+            ("ごふんかんかく", "ごふん", "五分"),
+            ("にびょうで", "にびょう", "二秒"),
+            ("じゅうびょうまつ", "じゅうびょう", "十秒"),
+            ("ごびょうかん", "ごびょう", "五秒"),
+        ] {
+            let hint = HomophoneHint::at("", rest).unwrap();
+            assert!(hint.adjust(reading, word, 5_000) < 5_000, "{rest}");
+        }
+        for (before, rest) in [
+            ("", "じゅうびょうで"),
+            ("", "じゅうびょうの"),
+            ("", "ごびょう"),
+            ("すぐ", "にびょうで"),
+            ("", "ごふんかんじゃ"),
+            ("に", "じゅうびょういない"),
+            ("かれ", "にじかんかかる"),
+        ] {
+            assert!(
+                HomophoneHint::at(before, rest).is_none(),
+                "{before} + {rest}"
+            );
+        }
+        let hint = HomophoneHint::at("さんじゅっぷん", "まつ").unwrap();
+        assert!(hint.adjust("まつ", "待つ", 5_000) < 5_000);
+        assert!(HomophoneHint::at("ねん", "まつ").is_none());
+        let hint = HomophoneHint::at("さんびょう", "かんで").unwrap();
+        assert!(hint.adjust("かん", "間", 5_000) < 5_000);
+        assert!(HomophoneHint::at("さんびょう", "かんじゃ").is_none());
+    }
+
+    #[test]
+    fn a_fault_needs_a_particle_or_nothing_before_it() {
+        for before in ["", "しすてむに", "さーばーの"] {
+            let hint = HomophoneHint::at(before, "いじょうがはっせい").unwrap();
+            assert!(hint.adjust("いじょう", "異常", 5_000) < 5_000);
+        }
+        for (before, rest) in [
+            ("100けん", "いじょうがはっせい"),
+            ("さんにん", "いじょうをみつけ"),
+            ("", "いじょうです"),
+            ("", "いじょうのとおり"),
+        ] {
+            assert!(
+                HomophoneHint::at(before, rest).is_none(),
+                "{before} + {rest}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_adjectival_noun_leads_only_before_a_noun() {
+        for (rest, reading, word, other) in [
+            ("こうせいなひょうか", "こうせい", "公正", "構成"),
+            ("こうせいなしんさ", "こうせい", "公正", "構成"),
+            ("たいしょうなかたち", "たいしょう", "対称", "対象"),
+            ("かだいなきたい", "かだい", "過大", "課題"),
+        ] {
+            let hint = HomophoneHint::at("", rest).unwrap();
+            assert!(hint.adjust(reading, word, 5_000) < 5_000, "{rest}");
+            assert_eq!(hint.adjust(reading, other, 5_000), 5_000, "{rest}");
+        }
+        for rest in [
+            "こうせい",
+            "こうせいな",
+            "こうせいなので",
+            "たいしょうなら",
+            "たいしょうなんです",
+            "かだいなし",
+            "こうせいなしで",
+            "かだいなど",
+            "かだいなかった",
+        ] {
+            assert!(HomophoneHint::at("", rest).is_none(), "{rest}");
+        }
+    }
+
+    #[test]
+    fn an_expiry_raises_the_stem_of_wearing() {
+        for rest in ["きれています", "きれた", "きれそう", "きれない"] {
+            let hint = HomophoneHint::at("きげんが", rest).unwrap();
+            assert_eq!(hint.adjust("き", "着", 15), 1_915, "{rest}");
+            // 切れ keeps its price, so 糸が切れる still beats 意図.
+            assert_eq!(hint.adjust("きれ", "切れ", 5_000), 5_000, "{rest}");
+        }
+        for (before, rest) in [
+            ("はなが", "きれいです"),
+            ("ふくを", "きれた"),
+            ("このふくが", "きれない"),
+            ("", "きれた"),
+        ] {
+            assert!(
+                HomophoneHint::at(before, rest).is_none(),
+                "{before} + {rest}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_suffix_does_not_open_a_phrase() {
+        for (before, rest, reading, suffix, word) in [
+            ("", "かわをわたる", "かわ", "側", "川"),
+            ("きのう", "かわであそぶ", "かわ", "側", "川"),
+            ("", "そうにちがいない", "そう", "層", "そう"),
+            ("", "そうはいえない", "そう", "層", "そう"),
+        ] {
+            let hint = HomophoneHint::at(before, rest).unwrap();
+            assert_eq!(hint.adjust(reading, suffix, 2_000), 3_300, "{rest}");
+            assert_eq!(hint.adjust(reading, word, 2_000), 2_000, "{rest}");
+        }
+        for (before, rest) in [
+            // 層 is a thing here, or follows the noun it belongs to.
+            ("", "そうにわける"),
+            ("", "そうをかさねる"),
+            ("ひんこん", "そうにちがいない"),
+            // Words that only begin with the same kana.
+            ("", "かわいい"),
+            ("", "かわせ"),
+        ] {
+            assert!(
+                HomophoneHint::at(before, rest).is_none(),
+                "{before} + {rest}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_hours_need_a_duration_and_no_particle() {
+        for (before, rest) in [
+            ("", "にじかんで"),
+            ("", "にじかんかかる"),
+            ("かいぎは", "にじかんの"),
+            ("あと", "にじかんいない"),
+        ] {
+            let hint = HomophoneHint::at(before, rest).unwrap();
+            assert!(
+                hint.adjust("にじかん", "二時間", 5_000) < 5_000,
+                "{before}{rest}"
+            );
+        }
+        for (before, rest) in [
+            ("かれ", "にじかんの"),
+            ("はは", "にじかんの"),
+            ("", "にじかんが"),
+            ("", "にじかんを"),
+        ] {
+            assert!(HomophoneHint::at(before, rest).is_none(), "{before}{rest}");
+        }
+    }
+
+    #[test]
+    fn a_month_is_followed_by_its_day() {
+        for (before, rest, reading, day) in [
+            ("しちがつ", "なのか", "なのか", "7日"),
+            ("7がつ", "なのかに", "なのか", "7日"),
+            ("らいねんのごがつ", "いつかまで", "いつか", "5日"),
+            ("", "なのかごろに", "なのか", "7日"),
+        ] {
+            let hint = HomophoneHint::at(before, rest).unwrap();
+            assert!(hint.adjust(reading, day, 5_000) < 5_000, "{before}{rest}");
+        }
+        for (before, rest) in [
+            ("しちがつ", "なのかな"),
+            ("しちがつ", "なのかどうか"),
+            ("しちがつ", "なのかをかくにんする"),
+            ("しちがつ", "なのかがわからない"),
+            ("なんがつ", "なのか"),
+            ("しょうがつ", "いつか"),
+            ("", "いつかいく"),
+            ("げんいんはこれ", "なのか"),
+        ] {
+            assert!(HomophoneHint::at(before, rest).is_none(), "{before}{rest}");
+        }
+    }
+
+    #[test]
+    fn an_interval_follows_a_measured_amount() {
+        for before in [
+            "さんじかん",
+            "にじかん",
+            "10ふん",
+            "じゅっぷん",
+            "いっしゅうかん",
+            "5めーとる",
+        ] {
+            let hint = HomophoneHint::at(before, "かんかくで").unwrap();
+            assert!(hint.adjust("かんかく", "間隔", 5_000) < 5_000, "{before}");
+        }
+        for before in ["", "じかん", "かれにじかん", "はやくじかん", "きんせん"]
+        {
+            assert!(
+                HomophoneHint::at(before, "かんかくが").is_none(),
+                "{before}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_election_counts_ballots() {
+        for (before, rest) in [
+            ("せんきょの", "ひょう"),
+            ("とうひょうの", "ひょうをかぞえる"),
+            ("こんかいのこうほしゃの", "ひょうが"),
+        ] {
+            let hint = HomophoneHint::at(before, rest).unwrap();
+            assert!(hint.adjust("ひょう", "票", 5_000) < 5_000, "{before}{rest}");
+        }
+        for (before, rest) in [
+            ("でーたの", "ひょう"),
+            ("せんきょの", "ひょうじ"),
+            ("せんきょの", "ひょうほん"),
+            ("", "ひょう"),
+        ] {
+            assert!(HomophoneHint::at(before, rest).is_none(), "{before}{rest}");
+        }
+    }
+
+    #[test]
+    fn everyday_nouns_lead_their_suffix_at_the_start() {
+        for (rest, reading, word) in [
+            ("しつをあげる", "しつ", "質"),
+            ("しつのたかいさーびす", "しつ", "質"),
+            ("しつよりりょう", "しつ", "質"),
+            ("うまれはきたです", "うまれ", "生まれ"),
+            ("はがいたい", "は", "歯"),
+            ("はがいたくて", "は", "歯"),
+        ] {
+            let hint = HomophoneHint::at("", rest).unwrap();
+            assert!(hint.adjust(reading, word, 5_000) < 5_000, "{rest}");
+        }
+        for rest in [
+            "しつがいき",
+            "しつない",
+            "しつをかりる",
+            "しつをそうじする",
+            "しつのまどをあける",
+            "しつがひろい",
+            "うまれる",
+            "はがいたにかく",
+            "はがき",
+        ] {
+            assert!(HomophoneHint::at("", rest).is_none(), "{rest}");
+        }
+        assert!(HomophoneHint::at("きょう", "しつをあける").is_none());
     }
 
     #[test]

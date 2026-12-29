@@ -4393,6 +4393,35 @@ Only phase 1 is to be integrated; phases 2 and 3 are stopped. With product learn
 - Not done: installation on the owner's PC and an on-screen typed-input check.
 - Open: #488 stays open for noun and adverb endings; #498 stays open because this release did not raise measured real-usage accuracy.
 
+## 2026-12-03 - Sakura Input 2.0.37 installed on the owner's PC (#488)
+
+- The owner asked to install after the publication report. The published assets were downloaded again: size 25,890,043 and SHA-256 54a3fbf4...510307b match the manifest, which has 1 valid pinned signature.
+- Elevated `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`: 3.5 s including UAC, `Installation process succeeded.`, `Need to restart Windows? No`; RestartManager found no application using the files.
+- The uninstall entry reports 2.0.37; engine and renderer run from `versions\2.0.37-9c47bb4b5e45deb5\`; all 16 payload files match the release bundle (0 differ, 0 missing); system.dic SHA-256 0cf3ecbf...5c37.
+- Installed engine on a private pipe and private LOCALAPPDATA (`ime-eval capture`): the six authored case-particle readings put the kana ending first and the control reading is unchanged. For the two readings the owner first reported, row 1 is right and the reported junk spellings are still in rows 2-6.
+- Not done: an on-screen typed-input check.
+- Learning: after an install the older version directories keep only `sakura_tsf.dll`, so a before/after capture needs the old engine from its release bundle.
+
+## 2026-12-03 - The reported conversion was never fixed: a learned spelling traps the hiragana one (#488; investigation, no code change)
+
+- Symptom: after installing 2.0.37 the owner said it was not fixed. The capture in the entry above used an empty learning store, so its "row 1 is right" does not describe the owner's PC, where Space on one reported reading showed a learned non-kana spelling.
+- Root cause (history and learning export, read locally and deleted): the owner had picked low rows from the list once each while quoting them in the original report. With two distinct non-kana spellings learned for the reading and left context, the latest wins regardless of position gate and strength. The kana spelling is excluded from preference (`learning.rs` `best_candidate`; known property in `docs/decisions/input-behavior.md`), so choosing or committing it does not cancel the override. Escape records nothing.
+- Reproduced with a temporary engine test, shipped dictionary and a fresh store (restored afterwards): clean profile shows kana; one low-row pick still shows kana; a second distinct pick makes Space show it as two segments, and the list then holds only first-segment candidates, so the kana whole is not offered.
+- 2.0.37 changes none of this. The 2026-12-02 investigation of these readings was learning-free and missed it.
+- Not decided: whether a newer kana commit should cancel an older learned override (needs a replay on real history before code). Not verified: that this candidate rule fixes the reproduction without breaking other history rows.
+- Learning: promoted to rules.md (read the owner's history and learning export before answering a conversion complaint).
+- Follow-up the same day: the owner committed the kana spelling with Enter, Space still showed the learned spelling, and a further pick moved the override to another low row. Rehearsed on a copy of the learning log (deleted afterwards): Ctrl+Delete cannot remove a learned spelling that is absent from prediction history, so key operations alone dead-end; `forget_prediction_exact` for each of the five learned non-kana spellings of that reading restores the kana on Space and leaves the other reported reading unchanged. Not applied to the owner's data: it needs the owner's consent.
+
+## 2026-12-04 - Measured the kana trap before changing it; the earlier recommendation is withdrawn (#488, #498; no code change, base 0b9d389)
+
+- Symptom: a hiragana commit never displaces an older learned spelling.
+- Method: temporary environment switch in the learning code and `learning-replay`, run on real history (10 days, 8,451 conversions; shipped choice correct on 7,965), compared per conversion. Code restored and private exports deleted afterwards.
+- Fixed / broken per variant: newest kana commit supersedes older learning 2/40 (same left context only 1/19); after two kana commits in a row 1/16; only when two or more spellings are learned 2/10; supersede and show kana 3/146 and 4/209; reject only the shown surface, or supersede on an override, 0/0; no exact-conflict exception 6/6; learn only from the second pick 10/34; after a conversion was shown and the kana was committed instead, show the kana until a non-kana commit of that reading 2/0.
+- Target pattern: 13 override events; 2 were followed by another conversion of the same reading, both committed as kana, and the shipped choice missed both.
+- Rehearsal on a copy of the learning log with the mark set directly: Space gives the kana for both reported readings. The signal that sets the mark in the product is not built. The prediction popup is unchanged; its first row carries no history label, so deleting learned pairs would not change it either.
+- Not done: product code. It needs the session signal, a persisted mark in the learning log, and a change to the #448 note that a re-selected hiragana is not remembered. Awaiting the owner. The evidence is only 2 evaluable cases.
+- Learning: I recommended "kana commit cancels older learning" before measuring it; it breaks 20 rows for each row it fixes. Promoted to rules.md.
+
 ## 2026-12-23 - Words registered in settings never reached a conversion (#530)
 
 - Symptom: a word added to the user dictionary was stored and listed by settings, but Space kept showing the old first row.
@@ -4433,3 +4462,45 @@ Only phase 1 is to be integrated; phases 2 and 3 are stopped. With product learn
 - Verification: with a 300 ms wait before the read the old assertion fails every time; the new test passed 150 of 150 runs. On the combined tree before this test change: workspace tests 2,902 passed, 0 failed, 199 ignored; clippy, fmt, dependency rules, facade, dep-policy and IRV exit 0 (IRV warnings as on main).
 - Not verified: no request was sent with the three new AI text models; the release notes say so.
 - Learning: a store check right after a service opens must first stop or drain the writer, or compare the prefix only.
+
+## 2026-12-29 - Words that cover the reading lost to splices (#372, #495, #343, #306; branch fix/495-history-conversion-errors, base 21cd467)
+
+- Request: read the owner's input history and improve what goes wrong. The private exports were used for counts only and deleted afterwards.
+- Symptom: with learning off, 2.0.49 led some readings with a joined phrase nobody writes although the dictionary holds the word.
+- Root causes, each fixed in its owner: a particle, an auxiliary or the ordinal 第 is a cheap start of a sentence; the がわ→川 alias was admitted inside any word that exists, not only one spelled with 川; a generated number with a counter was cheap even where the lexicon knows only an ordinary word; search dropped the two-word path of a spelling together with its IT compound support; the glossary gave native kanji words a cheap katakana echo; 50 rows were priced above the splice they must beat.
+- Verification against 2.0.49 on public word lists: 31,068 nouns 29,367 to 29,868 right first, none lost, no wanted spelling left the list; 32,000 particle + word readings 30,426 to 30,425; 3,198 number + counter readings changed 27 tops, none for the worse. Accuracy gate: 0 broken, 0 predictions worsened. Owner history without learning (4,521 readings, 8,726 commits): 7,884 to 7,904 right first, 23 fixed, 3 broken. Workspace tests, clippy, fmt, the required Space tests (19 + 1) and IRV exit 0.
+- Cost: a batch of 31,068 conversions takes about 6% longer (4.97 s to 5.27 s).
+- Not fixed: kana-typed year, day and month numbers take a common-noun class (さんねんかん gives 3年感). Older learned spellings that keep leading were not studied. The installed product was not changed.
+- Learning: a cost added to rank a path also moves it out of cost windows. The start cost silently removed と場 from a page although every top-1 number was better; `issue_94` caught it. Compare list membership, not only the first candidate.
+- Learning: `accuracy-gate --accept` writes nothing when it refuses. A script that reads the snapshots afterwards sees the old file and reports thousands of false changes; check the refusal first.
+- The other session's uncommitted documents (README, guide, CLAUDE/AGENTS, decision index, merging procedure, two rules, three journal entries) were reviewed and integrated here; its remaining files were already on main or older than main.
+
+## 2026-12-29 - Kana-typed numbers, dates and everyday phrases (#495; same branch, base e266e95)
+
+- Symptom: with learning off, a date + 間 gave 感, numbers from 11 with a counter fell apart, and everyday sentences led with 側 for 川, 着れ for 切れ, 室 for 質 or 以上 for 異常.
+- Method: six agents searched one area each (compound nouns, collocations, business and chat sentences, loanwords, grammar, root causes) with one shared converter and one shared guard list. The lead chose, combined and measured every change, and dropped the proposed rows that broke an ordinary word.
+- Fix: composed numbers take their counter with its sound change, and dates take 間, 間隔, 半, 以降, 生 and 製, in `numerals.rs`; context rules in `ranking/homophone.rs`; 109 more price rows; 80 verb collocations. Rules, rejected variants and limits: `docs/decisions/issue-495-numbers-and-phrases.md`.
+- Verification: composed numbers 382 to 2,046 of 2,090 right first, dates 942 to 1,307 of 1,311, public corpus 1,655 to 1,658 of 1,668 with 0 broken, 51,092 nouns 89 fixed and 14 lost to a commoner word, 17,031 phrases 43 fixed and 2 lost. Accuracy gate, Space check, 104 shipped-dictionary tests, workspace tests, clippy, fmt, dependency, facade and IRV checks exit 0.
+- Not verified: `issue_334_learning_made_on_the_old_te_form_right_id_still_applies` needs an older dictionary that is not on this machine. The installed product was not changed.
+- Found late, by the gates and not by the guard lists: two cheap 以降 rows were predicted before 来月 and 月曜; 選挙の票 became 選挙の表; a free archaic ある had been what kept 歩い off a closing あるい, so that test now uses にかい.
+- Independent grading failed 2 of 8 criteria first: the 質 rule took 室を借りる and the 切れ rule pushed 服が着れない down. Both were narrowed; the same pass showed two hours read as に + 時間, 7月なのか for a date and 感覚 after a measured amount, now also fixed.
+- A second pass failed 2 of 8 again: the narrowed 質 rule still took 室を使う and 室が暗い, and 8月なのかを確認する became a date. The 質 rule now lists the words it applies to, and a verb of asking or checking cancels the date. A sweep of the 10th to 31st then found じゅうにち read as 12 + ち; 92 to 220 of 220 right first.
+- A third pass, with new sentences, failed 1 of 3: 午前 and 午後 before an hour gave 午前虹 and ご51時, in the old build too. 五十一時 was generated at the lowest price although no clock has it, and one rule for an hour after a part of the day replaced 18 trial rows: 269 to 575 of 576 right first.
+- A fourth pass found an hour with minutes (二時二十分 as 二時にじゅっ分): 53 to 1,296 of 1,296 right first, and 148 to 277 of 279 of that grader's sentences. One word it lost stays lost: 御廟 to 五秒.
+- That sweep had missed せんにち: reading にち as days after any place turned 千日 into 1000日, and only the shipped-dictionary test found it. The rule now applies after じゅう only.
+- Learning: count a date fix with character width normalized. The old build mixed ７月 and 7日, and an exact comparison made the gain look twice as large.
+- Learning: a guard list of nouns and phrases misses prediction, committed context and collocations. Run `accuracy-gate` on a trial dictionary (23 s) before the official build (120 s).
+- Learning: when a context rule needs a second exception, list what it applies to and not what it skips. The exceptions for 質 kept growing (借りる, 広い, 使う, 暗い, 窓); the words that only follow 質 are few.
+- Learning: sweep what stands before a number as well as what follows it. Every list so far started at the number, so 午前二時 was never measured, and none joined two amounts (二時二十分).
+- Learning: adding a digit reading needs the counters after it checked one by one. よ was read before 時 only at first, so じゅうよにん and じゅうくじ still fell apart.
+
+## 2026-12-29 - A date rule overwrote the suffix of a typed year; 2.0.50 prepared (#495, PR #539)
+
+- Symptom: a review comment on PR #539 said that the calendar lookup replaced the right context of 製 and 制 after a typed year. Checked against 2.0.49 with each build's own dictionary, the PR was worse in ordinary sentences: 2024ねんせいなので gave 2024年制なので, and the same before なのに, なら, らしい and じゃない; 盛大に became 第二. 2.0.49 had these right.
+- Root cause: two. `add_numeric_forms` ran the calendar step although the edge already ended in 製 or 制. And dates now end in the counter class, which makes a following 制 cheap, while the rule that writes 生 or 製 listed too few words after it.
+- Fix: the calendar step is skipped once a suffix is appended (`conversion/mod.rs`), and one list of what may follow 生 or 製 serves typed and kana years (`ends_year_noun` in `numerals.rs`).
+- Verification: 570 readings of a year + せい + 57 endings, 936 typed dates and 2,062 corpus and price-row readings against 2.0.49 and the reviewed commit. The readings above are right again, 3年生 now leads before より, なので and ばかり, and nothing outside year + せい changed. The new core test fails without the guard.
+- Not fixed: a noun directly after the suffix (2024ねんせいくるま) gives 制; 2.0.49 gave 性.
+- Release preparation: workspace, lock file (28 packages), installer and workflow default at 2.0.50, update sequence 56 to 57, release notes. Pre-publication checks: 67 personal-data-like strings in the tracked tree, the same as in v2.0.49; owner identities only; repository PUBLIC with no v2.0.50 tag or release; LICENSE (MIT) present.
+- Learning: the date sweeps typed the numbers in kana only. Sweep typed digits too when a change moves the class a generated number ends in.
+- Learning: a synthetic dictionary with too few classes skips the number rules without an error, so a new test passed with and without the fix. Prove that a test fails first, also for a one-line guard.

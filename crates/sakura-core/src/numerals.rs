@@ -35,7 +35,177 @@ pub(crate) enum YearSuffix {
     CourseLength,
 }
 
+/// A composed spoken number together with the unit it counts.
+pub(crate) struct CountedQuantity {
+    pub bytes: usize,
+    pub unit: &'static str,
+    /// The unit ends at a word boundary, so it does not start another word.
+    pub ends: bool,
+}
+
+/// A unit that continues a date as one word (三年 + 間, 十月 + 以降).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CalendarUnit {
+    pub reading: &'static str,
+    pub surface: &'static str,
+    /// Whether the kana alone prove the unit. かん and はん also begin
+    /// ordinary words (三日 + 考える), so they have to earn their place.
+    pub certain: bool,
+}
+
+/// Units after a composed spoken number, longest first.
+const SPOKEN_UNITS: [(&str, &str); 21] = [
+    ("ふんかん", "分間"),
+    ("ぷんかん", "分間"),
+    ("びょうかん", "秒間"),
+    ("ぱーせんと", "%"),
+    ("ぺーじ", "ページ"),
+    ("えん", "円"),
+    ("にん", "人"),
+    ("めい", "名"),
+    ("ふん", "分"),
+    ("ぷん", "分"),
+    ("びょう", "秒"),
+    ("かい", "回"),
+    ("けん", "件"),
+    ("さい", "歳"),
+    ("まい", "枚"),
+    ("さつ", "冊"),
+    ("ほん", "本"),
+    ("ぽん", "本"),
+    ("てん", "点"),
+    ("ど", "度"),
+    ("こ", "個"),
+];
+
+/// Units that contract the number before them (にじゅっ + ぷん, じゅうはっ + さい).
+const CONTRACTING_UNITS: [&str; 9] = [
+    "ぷん",
+    "ぽん",
+    "かい",
+    "けん",
+    "さい",
+    "さつ",
+    "こ",
+    "ぱーせんと",
+    "ぺーじ",
+];
+
+/// A course length describes a school, unlike a student's grade.
+const SCHOOLS: [&str; 4] = ["だいがく", "たんだい", "せんもんがっこう", "こうこう"];
+
+fn starts_with_any(text: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| text.starts_with(prefix))
+}
+
+/// Whether 生 or 製 may end before `after`: a particle, the copula or a suffix.
+fn ends_year_noun(after: &str) -> bool {
+    has_temporal_counter_boundary(after)
+        || (after.starts_with('だ') && !after.starts_with("だい"))
+        || starts_with_any(
+            after,
+            &[
+                "なの",
+                "なら",
+                "らし",
+                "かもしれ",
+                "より",
+                "じゃ",
+                "ばかり",
+                "しかいな",
+                "むけ",
+                "たち",
+                "よう",
+            ],
+        )
+}
+
 impl NumericSpan {
+    /// The unit counted by a composed spoken number (さんじゅっぷん,
+    /// はっぴゃくえん). A bare 十, 百 or 千 stays with the dictionary, where
+    /// じゅうだい is 重大 and せんさい is 繊細 before it is a number.
+    pub(crate) fn counted_quantity(self, reading: &str) -> Option<CountedQuantity> {
+        if self.counter.is_some()
+            || self.value < 11
+            || matches!(self.value, 100 | 1_000)
+            // Nobody counts 一十 or 一百; 一汁一菜 begins like that.
+            || starts_with_any(reading, &["いちじゅう", "いちひゃく"])
+            || !reading.starts_with(|ch: char| ('ぁ'..='ゖ').contains(&ch))
+        {
+            return None;
+        }
+        let rest = reading.get(self.bytes..)?;
+        let (kana, unit) = SPOKEN_UNITS.into_iter().find(|(kana, _)| {
+            // 十五分間隔 is 十五分 + 間隔.
+            rest.strip_prefix(kana)
+                .is_some_and(|after| !(kana.ends_with("かん") && after.starts_with("かく")))
+        })?;
+        let after = &rest[kana.len()..];
+        let ends = if after.starts_with('ご') {
+            // 分後 and 回後 exist; 歳後 is 歳 + 最後 read apart.
+            matches!(unit, "分" | "分間" | "秒" | "秒間" | "回")
+                || starts_with_any(after, &["ごと", "ごろ"])
+        } else {
+            has_temporal_counter_boundary(after)
+                || starts_with_any(after, &["ずつ", "ぶん", "め", "ある", "あり", "ない"])
+                || (after.starts_with('だ') && !after.starts_with("だい"))
+        };
+        Some(CountedQuantity {
+            bytes: self.bytes + kana.len(),
+            unit,
+            ends,
+        })
+    }
+
+    /// The units that may continue this date at the end of its span.
+    pub(crate) fn calendar_units(self, reading: &str) -> [Option<CalendarUnit>; 2] {
+        let unit = |reading, surface, certain| {
+            Some(CalendarUnit {
+                reading,
+                surface,
+                certain,
+            })
+        };
+        let Some(counter) = self.counter.filter(|counter| counter.is_calendar()) else {
+            return [None, None];
+        };
+        let rest = &reading[self.bytes..];
+        let ends = |after: &str| has_temporal_counter_boundary(after) || after.starts_with('だ');
+        if rest.strip_prefix("いこう").is_some_and(ends) {
+            return [unit("いこう", "以降", true), None];
+        }
+        if counter == NumericCounter::Month {
+            return [None, None];
+        }
+        if let Some(after) = rest.strip_prefix("かん") {
+            let interval = rest
+                .starts_with("かんかく")
+                .then(|| unit("かんかく", "間隔", false))
+                .flatten();
+            // を, の and で end the word, except in 官能, 感電 and 噛んで いる.
+            let certain = starts_with_any(after, &["を", "の", "で"])
+                && !starts_with_any(after, &["のう", "でん", "でい"]);
+            return [interval, unit("かん", "間", certain)];
+        }
+        if counter == NumericCounter::Day {
+            return [None, None];
+        }
+        if rest.starts_with("はん") {
+            return [unit("はん", "半", false), None];
+        }
+        if let Some(after) = rest.strip_prefix("せい") {
+            let school = after.strip_prefix('の').unwrap_or(after);
+            if !starts_with_any(school, &SCHOOLS)
+                && !after.starts_with("はん")
+                && ends_year_noun(after)
+            {
+                let surface = if self.value < 1_000 { "生" } else { "製" };
+                return [unit("せい", surface, true), None];
+            }
+        }
+        [None, None]
+    }
+
     pub(crate) fn scaled_quantity(self, reading: &str) -> Option<ScaledQuantity> {
         if self.counter.is_some()
             || self.value < 10
@@ -73,26 +243,17 @@ impl NumericSpan {
         }
         let rest = &reading[self.bytes..];
         if let Some(after) = rest.strip_prefix("せい") {
-            // A course length describes a school, unlike a student's grade.
             let school = after.strip_prefix('の').unwrap_or(after);
             if (1..=12).contains(&self.value)
-                && ["だいがく", "たんだい", "せんもんがっこう", "こうこう"]
-                    .iter()
-                    .any(|name| {
-                        school
-                            .strip_prefix(name)
-                            .is_some_and(|tail| has_temporal_counter_boundary(tail) || tail == "だ")
-                    })
+                && SCHOOLS.iter().any(|name| {
+                    school
+                        .strip_prefix(name)
+                        .is_some_and(|tail| has_temporal_counter_boundary(tail) || tail == "だ")
+                })
             {
                 return Some(YearSuffix::CourseLength);
             }
-            if after.starts_with("はん")
-                || !(has_temporal_counter_boundary(after)
-                    || after == "だ"
-                    || after.starts_with("むけ")
-                    || after.starts_with("たち")
-                    || after.starts_with("よう"))
-            {
+            if after.starts_with("はん") || !ends_year_noun(after) {
                 return None;
             }
             return match self.value {
@@ -334,11 +495,47 @@ fn parse_counter(reading: &str) -> Option<(NumericCounter, usize)> {
         let Some(rest) = reading.strip_prefix(token) else {
             continue;
         };
-        if counter.is_calendar() || has_temporal_counter_boundary(rest) {
+        if counter.is_calendar()
+            || has_temporal_counter_boundary(rest)
+            || (counter == NumericCounter::Hour && starts_with_minutes(rest))
+        {
             return Some((counter, token.len()));
         }
     }
     None
+}
+
+/// 三十分 and 五分 after an hour: up to three digit words (四, 十 and 五) and 分.
+pub(crate) fn starts_with_minutes(reading: &str) -> bool {
+    const DIGITS: [&str; 16] = [
+        "じゅう",
+        "じゅっ",
+        "じっ",
+        "いち",
+        "いっ",
+        "に",
+        "さん",
+        "よん",
+        "ご",
+        "ろく",
+        "ろっ",
+        "なな",
+        "しち",
+        "はち",
+        "はっ",
+        "きゅう",
+    ];
+    let mut rest = reading;
+    for _ in 0..3 {
+        let Some(after) = DIGITS.iter().find_map(|digit| rest.strip_prefix(digit)) else {
+            return false;
+        };
+        if starts_with_any(after, &["ふん", "ぷん"]) {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 /// New temporal units must end before a particle, a time qualifier or a
@@ -374,11 +571,15 @@ fn has_temporal_counter_boundary(rest: &str) -> bool {
             "ほど",
             "ぐらい",
             "くらい",
+            "すぎ",
+            "いこう",
             "たつ",
             "たった",
             "まつ",
             "じゅう",
             "かく",
+            "かか",
+            "かんかく",
         ]
         .iter()
         .any(|ending| rest.starts_with(ending))
@@ -458,7 +659,11 @@ fn parse_japanese_number(reading: &str) -> Option<(u32, usize)> {
         consumed += bytes;
         progressed = true;
     }
-    if let Some((value, bytes)) = take_place(rest, &["ひゃく", "びゃく", "ぴゃく"], 100) {
+    if let Some((value, bytes)) = take_place(
+        rest,
+        &["ひゃく", "びゃく", "ぴゃく", "ひゃっ", "びゃっ", "ぴゃっ"],
+        100,
+    ) {
         total = total.saturating_add(value);
         rest = rest.get(bytes..)?;
         consumed += bytes;
@@ -469,8 +674,19 @@ fn parse_japanese_number(reading: &str) -> Option<(u32, usize)> {
         rest = rest.get(bytes..)?;
         consumed += bytes;
         progressed = true;
+        // 十日間 is 10 + 日間, not 12 followed by ち. 十二着 and 十二丁 keep に,
+        // and 千日 and 百日 stay words of their own.
+        if rest
+            .strip_prefix("にち")
+            .is_some_and(|after| !after.starts_with(['ゃ', 'ゅ', 'ょ']))
+        {
+            return (total <= MAX_VALUE).then_some((total, consumed));
+        }
     }
-    if let Some((digit, bytes)) = take_ones(rest, false) {
+    if let Some((digit, bytes)) = take_ones(rest, false).or_else(|| {
+        // Only after a higher place: alone the same kana begin ordinary words.
+        (consumed > 0).then(|| take_final_digit(rest)).flatten()
+    }) {
         total = total.saturating_add(digit);
         consumed += bytes;
         progressed = true;
@@ -489,9 +705,17 @@ fn take_place(reading: &str, markers: &[&str], place: u32) -> Option<(u32, usize
             continue;
         }
         // Contracted tens are licensed by the following weekly counter, not
-        // by arbitrary words such as 実験 or 十中八九.
-        if matches!(*marker, "じゅっ" | "じっ") && !followed_by_week_counter(&rest[marker.len()..])
-        {
+        // by arbitrary words such as 実験 or 十中八九. A digit before them
+        // (にじゅっ, ごひゃっ) also licenses the units that contract.
+        let after = &rest[marker.len()..];
+        let counted = digit_bytes > 0 && starts_with_any(after, &CONTRACTING_UNITS);
+        let licensed = match *marker {
+            "じゅっ" => counted || followed_by_week_counter(after),
+            "じっ" => followed_by_week_counter(after),
+            "ひゃっ" | "びゃっ" | "ぴゃっ" => counted,
+            _ => true,
+        };
+        if !licensed {
             continue;
         }
         let value = digit.checked_mul(place)?;
@@ -506,19 +730,20 @@ fn take_place(reading: &str, markers: &[&str], place: u32) -> Option<(u32, usize
 /// lexical phrase like `しぜんに` (自然に) parses as 4*1000+2 = 4002 (#380).
 fn marker_allowed_after(marker: &str, prefix: &str) -> bool {
     match marker {
-        "ぜん" | "びゃく" => matches!(prefix, "さん" | "なん"),
-        "ぴゃく" => matches!(prefix, "ろっ" | "はっ"),
+        "ぜん" | "びゃく" | "びゃっ" => matches!(prefix, "さん" | "なん"),
+        "ぴゃく" | "ぴゃっ" => matches!(prefix, "ろっ" | "はっ"),
         _ => true,
     }
 }
 
 fn take_ones(reading: &str, in_place: bool) -> Option<(u32, usize)> {
-    const DIGITS: [(&str, u32); 17] = [
+    const DIGITS: [(&str, u32); 18] = [
         ("きゅう", 9),
         ("いち", 1),
         ("いっ", 1),
         ("さん", 3),
         ("よん", 4),
+        ("よ", 4),
         ("なな", 7),
         ("しち", 7),
         ("はち", 8),
@@ -534,6 +759,19 @@ fn take_ones(reading: &str, in_place: bool) -> Option<(u32, usize)> {
     ];
     for (token, value) in DIGITS {
         if !reading.starts_with(token) {
+            continue;
+        }
+        // Four is よ before 年. 余念 lives only in 余念がない and 余念なく.
+        if token == "よ"
+            && (in_place
+                || reading[token.len()..]
+                    .strip_prefix("ねん")
+                    .is_none_or(|after| starts_with_any(after, &["な", "がな", "のな", "もな"])))
+        {
+            continue;
+        }
+        // 三千人 is 3000 + 人, not 3002 followed by ん.
+        if token == "に" && reading[token.len()..].starts_with('ん') {
             continue;
         }
         if token == "し" || token == "く" {
@@ -552,6 +790,34 @@ fn take_ones(reading: &str, in_place: bool) -> Option<(u32, usize)> {
         return Some((value, token.len()));
     }
     None
+}
+
+/// The last digit as it sounds between a higher place and a unit: 十四時,
+/// 二十四時間, 十九時, 十四人, 十一回, 十六個, 十八歳.
+fn take_final_digit(reading: &str) -> Option<(u32, usize)> {
+    let is_time =
+        |after: &str| parse_counter(after).is_some_and(|(counter, _)| !counter.is_calendar());
+    if reading
+        .strip_prefix("よ")
+        .is_some_and(|after| starts_with_any(after, &["にん", "えん"]) || is_time(after))
+    {
+        return Some((4, "よ".len()));
+    }
+    // 九 is く only before the clock: 十九時, 十九時間.
+    if reading
+        .strip_prefix("く")
+        .is_some_and(|after| after.starts_with('じ') && is_time(after))
+    {
+        return Some((9, "く".len()));
+    }
+    [("いっ", 1), ("ろっ", 6), ("はっ", 8)]
+        .into_iter()
+        .find(|(token, _)| {
+            reading
+                .strip_prefix(token)
+                .is_some_and(|after| starts_with_any(after, &CONTRACTING_UNITS))
+        })
+        .map(|(token, value)| (value, token.len()))
 }
 
 fn followed_by_counter_or_place(rest: &str) -> bool {
@@ -778,9 +1044,135 @@ mod tests {
     }
 
     #[test]
-    fn typed_year_suffix_needs_both_boundaries() {
-        for reading in ["3ねんせいの", "１２ねんはん", "7ねんごに", "10ねんいない"]
+    fn composed_numbers_take_their_unit_with_its_sound_change() {
+        for (reading, value, unit, ends, rest) in [
+            ("さんじゅうにん", 30, "人", true, ""),
+            ("さんぜんにんの", 3_000, "人", true, "の"),
+            ("にじゅっぷんまえ", 20, "分", true, "まえ"),
+            ("さんじゅっぷんかん", 30, "分間", true, ""),
+            ("じゅうごふんごに", 15, "分", true, "ごに"),
+            ("ごひゃっけんいじょう", 500, "件", true, "いじょう"),
+            ("さんびゃっかい", 300, "回", true, ""),
+            ("はっぴゃくえん", 800, "円", true, ""),
+            ("じゅうはっさい", 18, "歳", true, ""),
+            ("じゅういっかいめ", 11, "回", true, "め"),
+            ("にじゅうろっこ", 26, "個", true, ""),
+            ("じゅうよにんで", 14, "人", true, "で"),
+            ("じゅうごふんかんかく", 15, "分", true, "かんかく"),
+            ("にじゅうよえん", 24, "円", true, ""),
+            // The unit may begin 回線 and 最後 instead.
+            ("ごじゅうかいせん", 50, "回", false, "せん"),
+            ("じゅうごさいご", 15, "歳", false, "ご"),
+            ("ごじゅうさいだい", 50, "歳", false, "だい"),
+        ] {
+            let number = span(reading);
+            let quantity = number.counted_quantity(reading).expect(reading);
+            assert_eq!(
+                (
+                    number.value,
+                    quantity.unit,
+                    quantity.ends,
+                    &reading[quantity.bytes..]
+                ),
+                (value, unit, ends, rest),
+                "{reading}"
+            );
+        }
+        for reading in [
+            // 重大, 仙台, 百回 and 出庫 belong to the dictionary.
+            "じゅうだい",
+            "じゅうにん",
+            "ひゃくえん",
+            "せんさい",
+            "いちじゅういっさい",
+            "30ぷん",
+            "３０にん",
+            "さんじゅうねん",
+        ] {
+            assert!(
+                parse_numeric_prefix(reading)
+                    .is_none_or(|number| number.counted_quantity(reading).is_none()),
+                "{reading}"
+            );
+        }
+        for reading in ["じゅっこ", "じっけん", "ひゃっかい", "はっけん", "いっかい"]
         {
+            assert!(parse_numeric_prefix(reading).is_none(), "{reading}");
+        }
+    }
+
+    #[test]
+    fn four_is_yo_before_a_year_and_nine_is_ku_before_the_clock() {
+        for (reading, surface) in [
+            ("よねん", "4年"),
+            ("よねんかん", "4年"),
+            ("じゅうよねん", "14年"),
+            ("じゅうよじ", "14時"),
+            ("にじゅうよじかん", "24時間"),
+            ("じゅうくじ", "19時"),
+            ("じゅういちじさんじゅっぷん", "11時"),
+            ("じゅうにちかん", "10日"),
+            ("じゅうににち", "12日"),
+            ("じゅうにちゃく", "12"),
+            ("じゅうくじかん", "19時間"),
+        ] {
+            assert_eq!(render(span(reading), NumericStyle::Arabic), surface);
+        }
+        for reading in [
+            "よねんがない",
+            "よねんなく",
+            "よじ",
+            "よじかん",
+            "よにん",
+            "よむ",
+            "くじ",
+        ] {
+            assert!(parse_numeric_prefix(reading).is_none(), "{reading}");
+        }
+    }
+
+    #[test]
+    fn a_date_names_the_units_that_may_continue_it() {
+        let units = |reading: &str| {
+            span(reading)
+                .calendar_units(reading)
+                .into_iter()
+                .flatten()
+                .map(|unit| (unit.surface, unit.certain))
+                .collect::<Vec<_>>()
+        };
+        for (reading, expected) in [
+            ("さんねんかん", vec![("間", false)]),
+            ("ここのかかんの", vec![("間", true)]),
+            ("みっかかんのう", vec![("間", false)]),
+            ("みっかかんかくで", vec![("間隔", false), ("間", false)]),
+            ("にねんはん", vec![("半", false)]),
+            ("じゅうがついこうは", vec![("以降", true)]),
+            ("いちねんせいの", vec![("生", true)]),
+            ("にせんねんせい", vec![("製", true)]),
+            ("にせんねんせいなので", vec![("製", true)]),
+            ("さんねんせいらしい", vec![("生", true)]),
+            ("さんねんせいだいひょう", vec![]),
+            ("よねんせいだいがく", vec![]),
+            ("さんねんせいはんたい", vec![]),
+            ("じゅうがつかん", vec![]),
+            ("みっかはん", vec![]),
+            ("にじかん", vec![]),
+        ] {
+            assert_eq!(units(reading), expected, "{reading}");
+        }
+    }
+
+    #[test]
+    fn typed_year_suffix_needs_both_boundaries() {
+        for reading in [
+            "3ねんせいの",
+            "3ねんせいなので",
+            "3ねんせいらしい",
+            "１２ねんはん",
+            "7ねんごに",
+            "10ねんいない",
+        ] {
             assert_eq!(
                 span(reading).year_suffix(reading),
                 Some(YearSuffix::Lexical),
@@ -806,6 +1198,7 @@ mod tests {
             "3ねんせいど",
             "3ねんせいはん",
             "2024ねんせいぞう",
+            "2024ねんせいだいに",
             "3ねんかんり",
             "3ねんかんせい",
             "3ねんかんけい",
@@ -815,10 +1208,19 @@ mod tests {
         ] {
             assert_eq!(span(reading).year_suffix(reading), None, "{reading}");
         }
-        assert_eq!(
-            span("２０２４ねんせい").year_suffix("２０２４ねんせい"),
-            Some(YearSuffix::Manufacture)
-        );
+        for reading in [
+            "２０２４ねんせい",
+            "2024ねんせいだった",
+            "2024ねんせいなので",
+            "2024ねんせいより",
+            "2024ねんせいかもしれない",
+        ] {
+            assert_eq!(
+                span(reading).year_suffix(reading),
+                Some(YearSuffix::Manufacture),
+                "{reading}"
+            );
+        }
         assert_eq!(
             span("4ねんせいだいがく").year_suffix("4ねんせいだいがく"),
             Some(YearSuffix::CourseLength)

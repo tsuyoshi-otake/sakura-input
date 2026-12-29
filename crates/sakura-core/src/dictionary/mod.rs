@@ -62,7 +62,8 @@ impl EntryFlags {
     /// a longer query it is an ordinary dictionary word.
     pub const READING_YIELD: Self = Self(1 << 4);
     /// A boundary-preferred alias: available initially, but inside a query
-    /// only with exact whole-reading system evidence (#306).
+    /// only when a system word covers the whole reading and is spelled with
+    /// the alias (#306, #495).
     pub const BOUNDARY_ALIAS: Self = Self(1 << 5);
     /// A row the build removed from prediction by rule rather than by cost: a
     /// conjugation fragment, or a translation alias of a Japanese word (Issue

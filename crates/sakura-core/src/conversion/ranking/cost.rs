@@ -1,5 +1,5 @@
 use crate::dictionary::Dictionary;
-use crate::numerals::NumericSpan;
+use crate::numerals::{NumericCounter, NumericSpan};
 
 use super::super::{LeftContextId, RightContextId, BARE_KANA_NUMBER_FORM_COST, NUMBER_FORM_COST};
 
@@ -19,7 +19,13 @@ pub(in crate::conversion) fn numeric_form_cost(source: &str, span: NumericSpan) 
     let has_explicit_digit = source
         .chars()
         .any(|character| character.is_ascii_digit() || ('０'..='９').contains(&character));
-    if span.counter.is_some() || has_explicit_digit {
+    // ごごじゅういちじ is 午後 + 十一時: no clock says 五十一時.
+    let no_such_hour = span.value > 30
+        && matches!(
+            span.counter,
+            Some(NumericCounter::Hour | NumericCounter::HourHalf)
+        );
+    if has_explicit_digit || (span.counter.is_some() && !no_such_hour) {
         NUMBER_FORM_COST
     } else {
         BARE_KANA_NUMBER_FORM_COST
