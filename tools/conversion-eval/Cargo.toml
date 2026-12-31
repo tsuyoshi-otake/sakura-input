@@ -31,6 +31,10 @@ name = "compound-homophone-scan"
 path = "src/bin/compound_homophone_scan.rs"
 
 [[bin]]
+name = "space-nouns"
+path = "src/bin/space_nouns.rs"
+
+[[bin]]
 name = "learning-replay"
 path = "src/bin/learning_replay.rs"
 required-features = ["learning-replay"]

@@ -175,6 +175,121 @@ pub(crate) struct CorrectionTrail {
 }
 
 impl CorrectionTrail {
+    /// Only a local, partial edit. Never use this to reject a conversion,
+    /// learn a spelling, or infer adjacency beyond the last tracked commit.
+    fn partial_edit(&self) -> Option<(&TrailEntry, &str, &str)> {
+        if self.erase_overflow == 0 || self.len != self.standing {
+            return None;
+        }
+        let entry = self.entries[..usize::from(self.standing)].last()?;
+        if !entry.tracked {
+            return None;
+        }
+        let text = entry.surface.as_str();
+        let (cut, _) = text.char_indices().nth_back(self.erase_overflow - 1)?;
+        let (kept, erased) = text.split_at(cut);
+        (!kept.is_empty()).then_some((entry, kept, erased))
+    }
+
+    /// A number left in place after removing a separator or unit.
+    pub(crate) fn edited_number(&self) -> bool {
+        self.partial_edit().is_some_and(|(_, kept, erased)| {
+            let digit = |c: char| matches!(c, '0'..='9' | '０'..='９');
+            kept.chars().all(digit) && self.erase_overflow == 1 && !erased.chars().any(digit)
+        })
+    }
+
+    /// Replacing the beginning of the removed part of a compound is
+    /// different from replacing its last character. Require a unique
+    /// interior reading and a kanji on both sides of the edit.
+    pub(crate) fn edited_compound_start(
+        &self,
+        reading: &str,
+        matches_stem: impl FnOnce(&str, &str) -> bool,
+    ) -> Option<char> {
+        let (entry, kept, erased) = self.partial_edit()?;
+        if self.erase_overflow < 2
+            || reading.len() != 'あ'.len_utf8()
+            || !entry
+                .surface
+                .as_str()
+                .chars()
+                .all(|c| matches!(c, '一'..='鿿'))
+        {
+            return None;
+        }
+        let (prefix, suffix) = entry.reading.as_str().split_once(reading)?;
+        if prefix.len() < kept.len()
+            || suffix.contains(reading)
+            || suffix.len() < erased.len() - '字'.len_utf8()
+        {
+            return None;
+        }
+        if !matches_stem(prefix, kept) {
+            return None;
+        }
+        erased.chars().next()
+    }
+
+    /// Local pattern such as "3階〜5" followed by the counter's reading.
+    /// Only a number with its unit, an optional separator, and another
+    /// bare number are valid. Never search back through arbitrary text.
+    pub(crate) fn repeated_unit(&self) -> Option<char> {
+        if self.erase_overflow != 0 || self.len != self.standing {
+            return None;
+        }
+        let entries = &self.entries[..usize::from(self.len)];
+        let (last, before) = entries.split_last()?;
+        let digits =
+            |s: &str| !s.is_empty() && s.chars().all(|c| matches!(c, '0'..='9' | '０'..='９'));
+        if !last.tracked || !digits(last.surface.as_str()) {
+            return None;
+        }
+        let (previous, older) = before.split_last()?;
+        let amount = match previous.surface.as_str() {
+            "-" | "－" | "~" | "〜" | "～" | "/" | "／" | "、" | "," | "と" | "から"
+                if previous.tracked =>
+            {
+                older.last()?
+            }
+            _ => previous,
+        };
+        let text = amount.surface.as_str();
+        let unit = text.chars().next_back()?;
+        (amount.tracked && matches!(unit, '一'..='鿿') && digits(text.strip_suffix(unit)?))
+            .then_some(unit)
+    }
+
+    /// For a spelling hint only. A partial erase can never reject a
+    /// conversion or create a correction record. Require one erased
+    /// character and an exact suffix of the most recent reading.
+    pub(crate) fn edited_ending(&self, reading: &str) -> Option<char> {
+        if self.erase_overflow != 1 || self.len != self.standing || reading.is_empty() {
+            return None;
+        }
+        let entry = self.entries[..usize::from(self.len)].last()?;
+        let text = entry.surface.as_str();
+        if !entry.tracked
+            || entry.chars < 3
+            || entry.reading.as_str() == reading
+            || !entry.reading.as_str().ends_with(reading)
+        {
+            return None;
+        }
+        let end = text.chars().next_back()?;
+        if matches!(entry.right_context, 1949..=1998)
+            && text.chars().all(|c| matches!(c, '一'..='鿿'))
+        {
+            return Some(end);
+        }
+        (entry.right_context == 0
+            && text.chars().all(|c| matches!(c, 'ァ'..='ヺ' | 'ー'))
+            && matches!(end, 'ァ'..='ヶ')
+            && reading.chars().count() == 1
+            && reading.chars().next()? as u32 + 0x60 == end as u32)
+            .then_some(end)
+    }
+
     /// Forgets everything: the caret or the text left of it may have changed
     /// in a way the trail cannot follow.
     pub(crate) fn clear(&mut self) {
@@ -251,6 +366,56 @@ impl CorrectionTrail {
         if self.len.checked_sub(self.standing) != Some(1) {
             return None;
         }
+        self.erased_spellings(reading)
+    }
+
+    /// The word next to the caret was followed by a separately confirmed
+    /// short kana ending. Only a complete erasure of both commits is evidence
+    /// against the spelling of the word. Keep ordinary multi-word edits out.
+    pub(crate) fn retype_before_kana(&self, reading: &str) -> Option<RetypeRejections<'_>> {
+        if self.len.checked_sub(self.standing) != Some(2) {
+            return None;
+        }
+        let tail = &self.entries[usize::from(self.standing)];
+        let word = self.pending_top(reading)?;
+        if tail.tracked
+            && tail.right_context == 0
+            && (1..=3).contains(&tail.chars)
+            && tail.reading == tail.surface
+            && tail
+                .surface
+                .as_str()
+                .chars()
+                .all(|c| matches!(c, 'ぁ'..='ゖ'))
+            && word.right_context != 0
+            && word
+                .surface
+                .as_str()
+                .chars()
+                .all(|c| matches!(c, '一'..='鿿' | '々'))
+        {
+            self.erased_spellings(reading)
+        } else {
+            None
+        }
+    }
+
+    /// Unconverted Latin and katakana commits have no connection ID, but
+    /// can still be the stem of a compound. Do not expose their contents.
+    pub(crate) fn follows_literal_stem(&self) -> bool {
+        if self.erase_overflow != 0 || self.len == 0 || self.len != self.standing {
+            return false;
+        }
+        let entry = &self.entries[usize::from(self.len) - 1];
+        let text = entry.surface.as_str();
+        entry.tracked
+            && entry.right_context == 0
+            && (text.bytes().all(|b| b.is_ascii_alphabetic())
+                || (matches!(text.chars().next(), Some('ァ'..='ヺ'))
+                    && text.chars().all(|c| matches!(c, 'ァ'..='ヺ' | 'ー'))))
+    }
+
+    fn erased_spellings(&self, reading: &str) -> Option<RetypeRejections<'_>> {
         let top = self.pending_top(reading)?;
         Some(RetypeRejections {
             erased: top.surface.as_str(),

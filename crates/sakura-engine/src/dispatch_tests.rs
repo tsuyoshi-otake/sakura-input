@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::correction::CorrectionTrail;
+use crate::initial_selection::{protect_final_particle, InitialPreference};
 use crate::input_history::{HistoryScope, InputHistoryRecord, InputHistoryService};
+use crate::learning::LearningPreference;
+use crate::session::text_hash;
 use sakura_core::keymap::{KeyMap, State};
 use sakura_core::width::{
     BracketStyle, CommaMark, PeriodMark, PunctuationStyle, Width, WidthPolicy,
@@ -348,7 +351,18 @@ fn issue_498_keeps_particle_on_space_but_noun_selectable_on_down() {
             ] {
                 let learned = LearningPreference { exact, general };
                 assert_eq!(
-                    preferred_candidate_index(rows, "はれね", 0, cache, learned, rows.len(), None),
+                    preferred_candidate_index(
+                        rows,
+                        "はれね",
+                        0,
+                        cache,
+                        InitialPreference {
+                            learned,
+                            dictionary_choice: None
+                        },
+                        rows.len(),
+                        None
+                    ),
                     0
                 );
             }
@@ -365,9 +379,12 @@ fn issue_498_keeps_particle_on_space_but_noun_selectable_on_down() {
                     "はれね",
                     0,
                     None,
-                    LearningPreference {
-                        exact: Some(noun),
-                        general: None
+                    InitialPreference {
+                        learned: LearningPreference {
+                            exact: Some(noun),
+                            general: None
+                        },
+                        dictionary_choice: None
                     },
                     rows.len(),
                     rejected
@@ -2969,6 +2986,35 @@ fn prediction_conversion_from_source(file_name: &str, source: &str) -> Arc<Conve
             .into_boxed_slice(),
     );
     Arc::new(ConversionService::from_static_bytes(image).expect("conversion service"))
+}
+
+#[test]
+fn first_space_collocation_requires_unambiguous_matching_system_text() {
+    let service = prediction_conversion_from_source(
+        "collocation.tsv",
+        concat!(
+            "# license: MIT\nreading\tsurface\tleft_id\tright_id\tword_cost\tprediction_cost\tflags\tannotation\n",
+            "とる\t取る\t0\t0\t100\t-\t\t\n",
+            "とる\t撮る\t0\t0\t200\t-\t\t\n",
+            "えをとる\t絵を撮る\t0\t0\t100\t-\t\t\n",
+            "えをとる\t柄を取る\t0\t0\t100\t-\t\t\n",
+            "あれをとる\tあれを撮る\t0\t0\t100\t-\t\t\n",
+            "あれをとる\tあれを取る\t0\t0\t200\t-\t\t\n",
+        ),
+    );
+    service
+        .with_candidates("とる", ConversionOptions::default(), |rows| {
+            let choose = |prefix| {
+                space_collocation::selection(&service.dictionary(), prefix, "とる", rows, 0)
+                    .map(|index| rows[index].text())
+            };
+            assert_eq!(choose(("えを", "絵を")), Some("撮る"));
+            assert_eq!(choose(("えを", "柄を")), Some("取る"));
+            assert_eq!(choose(("えを", "江を")), None);
+            assert_eq!(choose(("あれを", "あれを")), None);
+            assert_eq!(choose(("ほかを", "他を")), None);
+        })
+        .unwrap();
 }
 
 fn equal_reading_prediction_conversion() -> Arc<ConversionService> {

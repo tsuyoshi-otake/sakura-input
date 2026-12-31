@@ -436,10 +436,10 @@ fn replay(
         .map(|row| row.day)
         .collect::<std::collections::BTreeSet<_>>()
         .len();
-    let before = ReplayLearning::new(false);
-    let after = ReplayLearning::new(true);
-    let previous = ReplayLearning::new(true);
-    let alternative_b = ReplayLearning::new(true);
+    let before = ReplayLearning::new(false, dictionary);
+    let after = ReplayLearning::new(true, dictionary);
+    let previous = ReplayLearning::new(true, dictionary);
+    let alternative_b = ReplayLearning::new(true, dictionary);
     let replays = [&before, &after, &previous, &alternative_b];
     for record in learning.iter().filter(|record| record.day < first_day) {
         for replay in replays {
@@ -469,7 +469,7 @@ fn replay(
 
     let mut converter = Converter::new();
     let mut sessions = BTreeMap::<u64, SessionReplay>::new();
-    let unlearned = ReplayLearning::new(false);
+    let unlearned = ReplayLearning::new(false, dictionary);
     // Owners whose staged record is an auto commit's correction (2.0.35).
     let mut staged_auto_corrections = BTreeSet::<u64>::new();
     let mut engine = initial_engine;
@@ -558,7 +558,7 @@ fn replay(
                         && session.trail.r1_active(&commit.reading, candidates)
                 });
                 if let (Some(pending), false) = (pending, candidates.is_empty()) {
-                    let choose = |replay: &ReplayLearning| {
+                    let choose = |replay: &ReplayLearning<'_>| {
                         let choice = replay.first_candidate(
                             &commit.reading,
                             commit.left_context,
@@ -577,7 +577,13 @@ fn replay(
                     let (previous_choice, _) = choose(&previous);
                     let (alternative_b_choice, _) = choose(&alternative_b);
                     let r1_choice = if pending.r1_eligible {
-                        let choice = after.first_candidate_with_trail(
+                        let select = if space_conversion {
+                            ReplayLearning::first_candidate_with_trail
+                        } else {
+                            ReplayLearning::retype_candidate
+                        };
+                        let choice = select(
+                            &after,
                             &commit.reading,
                             commit.left_context,
                             candidates,
@@ -591,6 +597,14 @@ fn replay(
                         after_choice.clone()
                     };
                     if space_conversion {
+                        result.space.cold_selection(
+                            dictionary,
+                            &unlearned,
+                            &session.trail,
+                            commit,
+                            &pending.first_candidate,
+                            candidates,
+                        );
                         result.space.selection(
                             &r1_choice.surface,
                             &pending.first_candidate,
@@ -693,7 +707,7 @@ fn replay_key(
     session: &mut SessionReplay,
     owner: u64,
     engine: Option<(u32, u32, u32)>,
-    replays: [&ReplayLearning; 4],
+    replays: [&ReplayLearning<'_>; 4],
 ) -> Option<StagedOutcome> {
     let mut settled = None;
     if key.action.starts_with("transform_") {
@@ -1366,8 +1380,88 @@ mod tests {
             "space-replayed\t1",
             "space-reproduced\t1",
             "space-match-commit\t0",
+            "space-cold-all-match\t0",
+            "space-cold-readings\t1",
+            "space-cold-readings-match\t0",
+            "space-cold-words\t1",
+            "space-cold-match\t0",
+            "space-cold-changed\t1",
+            "space-cold-match-changed\t0",
+            "space-cold-changed-top15\t1",
+            "space-cold-match-changed-top15\t0",
+            "space-cold-miss-rank-2\t1",
+            "space-cold-miss-used-elsewhere\t0",
         ] {
             assert!(report.lines().any(|l| l == line), "{line}");
+        }
+    }
+
+    #[test]
+    fn conflicting_spelling_is_counted_even_if_committed_later() {
+        let mut h = History::new();
+        h.convert(1, "かな", "仮名");
+        h.commit(1, "かな", "加奈", 0, 2);
+        h.convert(2, "かな", "仮名");
+        h.commit(2, "かな", "仮名", 0, 1);
+        let report = run(&h, "").report();
+        for expected in [
+            "space-cold-words\t2",
+            "space-cold-match\t1",
+            "space-cold-miss-rank-2\t1",
+            "space-cold-miss-used-elsewhere\t1",
+        ] {
+            assert!(report.lines().any(|line| line == expected), "{expected}");
+        }
+    }
+
+    #[test]
+    fn untrained_space_uses_the_erased_word_without_learning_from_it() {
+        for interrupted in [false, true] {
+            let mut h = History::new();
+            h.commit(1, "かな", "仮名", 0, 1);
+            h.commit(1, "を", "を", 1, 0);
+            for _ in 0..3 {
+                h.backspace(1);
+            }
+            if interrupted {
+                h.arrow(1);
+            }
+            h.convert(1, "かな", "仮名");
+            h.commit(1, "かな", "加奈", 0, 2);
+            let report = run(&h, "").report();
+            let hits = usize::from(!interrupted);
+            for metric in ["all-match", "match", "match-changed"] {
+                assert!(report.contains(&format!("space-cold-{metric}\t0\n")));
+                assert!(
+                    report.contains(&format!("space-untrained-{metric}\t{hits}\n")),
+                    "{metric}"
+                );
+            }
+            assert!(report.contains("space-cold-changed\t1\n"));
+        }
+    }
+
+    #[test]
+    fn cold_word_audit_ignores_learning_and_nonzero_left_context() {
+        let mut h = History::new();
+        h.convert(1, "かな", "加奈");
+        h.commit(1, "かな", "加奈", 0, 2);
+        h.convert(1, "かな", "加奈");
+        h.commit(1, "かな", "仮名", 2, 1);
+        h.convert(2, "かな", "加奈");
+        h.commit(2, "かな", "仮名", 0, 1);
+        let report = run(&h, "").report();
+        for expected in [
+            "space-cold-readings\t1",
+            "space-cold-readings-match\t0",
+            "space-cold-word-readings\t1",
+            "space-cold-word-readings-match\t0",
+            "space-cold-words\t2",
+            "space-cold-match\t1",
+            "space-cold-changed\t1",
+            "space-cold-match-changed\t1",
+        ] {
+            assert!(report.lines().any(|line| line == expected), "{expected}");
         }
     }
 

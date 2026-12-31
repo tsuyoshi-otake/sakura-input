@@ -258,6 +258,12 @@ impl Default for UndoRecord {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoSelection {
+    Retype,
+    Collocation,
+}
+
 /// Volatile lexical tail retained only until the next document-context
 /// boundary. It is fixed-size so Probe can clone a session without allocating
 /// or sharing mutable history with the live Apply path.
@@ -265,8 +271,18 @@ impl Default for UndoRecord {
 pub(crate) struct SessionCrossCommitBridge {
     tail_reading: FixedStr<MAX_CROSS_COMMIT_TAIL_BYTES>,
     tail_surface: FixedStr<MAX_CROSS_COMMIT_TAIL_SURFACE_BYTES>,
-    prefix_right_id: u16,
-    prefix_cost: i64,
+    evidence: BridgeEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BridgeEvidence {
+    Edge {
+        prefix_right_id: u16,
+        prefix_cost: i64,
+    },
+    // A noun and its particle have no single-edge cost. Only an exact
+    // dictionary continuation can use them, never the lattice cost bridge.
+    Collocation,
 }
 
 impl SessionCrossCommitBridge {
@@ -284,25 +300,71 @@ impl SessionCrossCommitBridge {
         {
             return None;
         }
-        let mut reading = FixedStr::new();
-        let mut surface = FixedStr::new();
-        reading.push_str(tail_reading).ok()?;
-        surface.push_str(tail_surface).ok()?;
-        Some(Self {
-            tail_reading: reading,
-            tail_surface: surface,
-            prefix_right_id,
-            prefix_cost,
-        })
+        let mut bridge = Self {
+            tail_reading: FixedStr::new(),
+            tail_surface: FixedStr::new(),
+            evidence: BridgeEvidence::Edge {
+                prefix_right_id,
+                prefix_cost,
+            },
+        };
+        bridge.tail_reading.push_str(tail_reading).ok()?;
+        bridge.tail_surface.push_str(tail_surface).ok()?;
+        Some(bridge)
     }
 
-    pub(crate) fn as_core(&self) -> CrossCommitBridge<'_> {
-        CrossCommitBridge {
+    // Particle classes of the pinned system dictionary, including 係助詞
+    // and the adnominal の. No class by itself justifies changing a row.
+    pub(crate) fn is_particle(right_id: u16) -> bool {
+        matches!(right_id, 268..=433)
+    }
+
+    /// Keep at most one system-dictionary phrase in the existing slot.
+    /// The particle may have been committed together with the noun or
+    /// immediately after it. A particle by itself is never evidence.
+    pub(crate) fn with_particle(
+        reading: &str,
+        surface: &str,
+        particle: &str,
+        right_id: u16,
+    ) -> Option<Self> {
+        if !Self::is_particle(right_id)
+            || !matches!(particle.chars().next(), Some('ぁ'..='ゖ'))
+            || particle.len() != 'あ'.len_utf8()
+            || reading.is_empty()
+            || !reading.chars().all(|c| matches!(c, 'ぁ'..='ゖ' | 'ー'))
+            || !surface
+                .chars()
+                .any(|c| matches!(c, '一'..='鿿' | 'ァ'..='ヺ'))
+        {
+            return None;
+        }
+        let mut bridge = Self {
+            tail_reading: FixedStr::new(),
+            tail_surface: FixedStr::new(),
+            evidence: BridgeEvidence::Collocation,
+        };
+        bridge.tail_reading.push_str(reading).ok()?;
+        bridge.tail_reading.push_str(particle).ok()?;
+        bridge.tail_surface.push_str(surface).ok()?;
+        bridge.tail_surface.push_str(particle).ok()?;
+        Some(bridge)
+    }
+
+    fn as_core(&self) -> Option<CrossCommitBridge<'_>> {
+        let BridgeEvidence::Edge {
+            prefix_right_id,
+            prefix_cost,
+        } = self.evidence
+        else {
+            return None;
+        };
+        Some(CrossCommitBridge {
             tail_reading: self.tail_reading.as_str(),
             tail_surface: self.tail_surface.as_str(),
-            prefix_right_id: RightContextId::new(self.prefix_right_id),
-            prefix_cost: self.prefix_cost,
-        }
+            prefix_right_id: RightContextId::new(prefix_right_id),
+            prefix_cost,
+        })
     }
 }
 
@@ -509,11 +571,9 @@ pub struct Session {
     /// Recent commits and erasures, to notice a commit the user erased and
     /// retyped with another spelling (#305).
     correction_trail: CorrectionTrail,
-    /// Hash and byte length of the surface #481 selected first for this
-    /// conversion, while the user has not changed the conversion since
-    /// (#487). Committing it accepts the engine's choice rather than making
-    /// one, so the commit records no correction.
-    retype_auto_selection: Option<(u64, usize)>,
+    /// A retype (#487) or phrase chosen by the engine. Only a real change
+    /// of selection, segments or transforms cancels this marker.
+    auto_selection: Option<(u64, usize, AutoSelection)>,
     /// Which request variant is currently being dispatched (Issue #465). The
     /// dispatcher stamps it before every session-scoped request so a commit
     /// record can name the path that produced it — a commit whose origin is
@@ -603,7 +663,7 @@ impl Session {
             undo_armed: false,
             undo_pending: false,
             correction_trail: CorrectionTrail::default(),
-            retype_auto_selection: None,
+            auto_selection: None,
             commit_origin: 0,
         }
     }
@@ -1097,7 +1157,7 @@ impl Session {
         self.space_rows = None;
         self.prediction_order = PredictionOrder::default();
         self.conversion_rows = 0;
-        self.retype_auto_selection = None;
+        self.auto_selection = None;
         self.suppress_raw_provenance();
         self.conversion_repair_suppressed = true;
         if let Some(ConversionSnapshot::Segments { rows, .. }) = &mut self.conversion_snapshot {
@@ -1181,7 +1241,7 @@ impl Session {
         user_dictionary: Option<Arc<UserDictionary>>,
     ) {
         self.prediction_order = PredictionOrder::default();
-        self.retype_auto_selection = None;
+        self.auto_selection = None;
         self.converting = true;
         self.conversion_user_dictionary = user_dictionary.map(PinnedUserDictionary);
         self.conversion_repair_suppressed = suppress_repair;
@@ -1260,7 +1320,7 @@ impl Session {
         self.space_rows = None;
         self.prediction_order = PredictionOrder::default();
         self.conversion_rows = 0;
-        self.retype_auto_selection = None;
+        self.auto_selection = None;
         self.conversion_snapshot = None;
         self.focused_left_context = 0;
         self.segment_ends.clear();
@@ -1398,7 +1458,7 @@ impl Session {
             // Rendering writes the selection it showed back unchanged; only
             // a different selection is a change to the conversion (#487).
             if *stored != selection {
-                self.retype_auto_selection = None;
+                self.auto_selection = None;
             }
             *stored = selection;
         }
@@ -1422,7 +1482,7 @@ impl Session {
 
     pub(crate) fn apply_segment_transform(&mut self, transform: SegmentTransform) {
         self.discard_space_rows();
-        self.retype_auto_selection = None;
+        self.auto_selection = None;
         let index = self.focused_segment();
         let Some(stored) = self.segment_transforms.get_mut(index) else {
             return;
@@ -1439,7 +1499,7 @@ impl Session {
     }
 
     pub(crate) fn clear_segment_transform(&mut self, index: usize) {
-        self.retype_auto_selection = None;
+        self.auto_selection = None;
         if let Some(stored) = self.segment_transforms.get_mut(index) {
             *stored = SegmentTransform::None;
         }
@@ -1458,7 +1518,7 @@ impl Session {
         transform: SegmentTransform,
         cycle: u8,
     ) {
-        self.retype_auto_selection = None;
+        self.auto_selection = None;
         if let Some(stored) = self.segment_transforms.get_mut(index) {
             *stored = transform;
         }
@@ -1527,10 +1587,20 @@ impl Session {
         if self.association_enabled && self.scope_classified && self.scope == InputScope::Normal {
             self.cross_commit_bridge
                 .as_ref()
-                .map(SessionCrossCommitBridge::as_core)
+                .and_then(SessionCrossCommitBridge::as_core)
         } else {
             None
         }
+    }
+
+    pub(crate) fn collocation_prefix(&self) -> Option<(&str, &str)> {
+        let bridge = self.cross_commit_bridge.as_ref()?;
+        (self.has_carry
+            && self.association_enabled
+            && self.scope_classified
+            && self.scope == InputScope::Normal
+            && matches!(bridge.evidence, BridgeEvidence::Collocation))
+        .then_some((bridge.tail_reading.as_str(), bridge.tail_surface.as_str()))
     }
 
     pub(crate) fn clear_cross_commit_bridge(&mut self) {
@@ -1711,8 +1781,12 @@ impl Session {
             && self.scope == InputScope::Normal
             && !is_cross_commit_boundary(surface)
         {
-            self.cross_commit_bridge =
-                bridge.filter(|bridge| surface.ends_with(bridge.tail_surface.as_str()));
+            self.cross_commit_bridge = bridge.filter(|bridge| {
+                surface.ends_with(bridge.tail_surface.as_str())
+                    || (matches!(bridge.evidence, BridgeEvidence::Collocation)
+                        && bridge.tail_surface.as_str().ends_with(surface)
+                        && surface.chars().count() == 1)
+            });
         }
     }
 
@@ -1847,17 +1921,14 @@ impl Session {
             .commit(self.preedit.as_str(), surface, left_context, right_id)
     }
 
-    /// Remembers that #481 selected `surface` first for the conversion just
-    /// begun (#487). Every later change to the conversion's selection,
-    /// segments or transforms forgets it, and so does the end of the
-    /// conversion.
-    pub(crate) fn mark_retype_auto_selection(&mut self, surface: &str) {
-        self.retype_auto_selection = Some((text_hash(surface), surface.len()));
+    pub(crate) fn mark_auto_selection(&mut self, surface: &str, source: AutoSelection) {
+        self.auto_selection = Some((text_hash(surface), surface.len(), source));
     }
 
-    /// Whether committing `surface` now accepts #481's selection unchanged.
-    pub(crate) fn commits_retype_auto_selection(&self, surface: &str) -> bool {
-        self.retype_auto_selection == Some((text_hash(surface), surface.len()))
+    /// A click can commit a different surface without moving the highlight.
+    pub(crate) fn auto_selection_for(&self, surface: &str) -> Option<AutoSelection> {
+        let (hash, len, source) = self.auto_selection?;
+        (surface.len() == len && text_hash(surface) == hash).then_some(source)
     }
 
     pub(crate) fn correction_trail_mut(&mut self) -> &mut CorrectionTrail {
@@ -2313,6 +2384,9 @@ impl SessionTable {
             slot.1.prediction_enabled = resolved.prediction_enabled;
             slot.1.suggest_accept = resolved.suggest_accept;
             slot.1.association_enabled = resolved.association_enabled;
+            if !resolved.association_enabled {
+                slot.1.clear_cross_commit_bridge();
+            }
             if !resolved.association_enabled
                 || preferences.neural_reranker_scope == sakura_core::NeuralRerankerScope::Off
             {

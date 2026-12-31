@@ -350,6 +350,41 @@ fn test_cross_commit_bridge() -> SessionCrossCommitBridge {
 }
 
 #[test]
+fn collocation_context_is_bounded_and_retires_with_its_commit() {
+    let prefix = || SessionCrossCommitBridge::with_particle("まど", "窓", "を", 379);
+    let mut session = Session::new("editor.exe");
+    session.apply_input_scope(InputScope::Normal);
+    session.record_current_commit_with_bridge("窓を", 379, 0, 2, prefix());
+    session.reset();
+    assert_eq!(session.collocation_prefix(), Some(("まどを", "窓を")));
+    assert!(session.cross_commit_bridge().is_none(), "no raw edge cost");
+    session.apply_input_scope(InputScope::Unclassified);
+    session.apply_input_scope(InputScope::Normal);
+    assert!(session.collocation_prefix().is_none());
+
+    session.record_current_commit_with_bridge("窓を", 379, 0, 2, prefix());
+    session.record_current_commit("別", 1851, 0, 1);
+    assert!(session.collocation_prefix().is_none());
+    session.record_current_commit_with_bridge("窓を", 379, 0, 2, prefix());
+    session.reset_carryover();
+    assert!(session.collocation_prefix().is_none());
+    session.association_enabled = false;
+    session.record_current_commit_with_bridge("窓を", 379, 0, 2, prefix());
+    session.association_enabled = true;
+    assert!(session.collocation_prefix().is_none());
+
+    for (reading, surface, particle, id) in [
+        ("", "", "を", 379),
+        ("まど", "まど", "を", 379),
+        ("まど", "窓", "を", 1851),
+        ("まど", "窓", "には", 372),
+        ("あいうえおかきくけこさしすせそた", "窓", "を", 379),
+    ] {
+        assert!(SessionCrossCommitBridge::with_particle(reading, surface, particle, id).is_none());
+    }
+}
+
+#[test]
 fn cross_commit_bridge_is_volatile_normal_scope_state() {
     let mut session = Session::new("editor.exe");
     session.apply_input_scope(InputScope::Normal);

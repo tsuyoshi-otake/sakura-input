@@ -2432,6 +2432,57 @@ fn issue_495_a_year_with_its_suffix_connects_as_the_suffix() {
 }
 
 #[test]
+fn issue_495_initial_compound_moves_only_within_the_first_page() {
+    let reading = "でもさいと";
+    let mut converter = Converter::new();
+    for (rank, gap, open_end, left, promote) in [
+        (9, 2_400, false, 0, true),
+        (10, 2_400, false, 0, false),
+        (2, 2_401, false, 0, false),
+        (2, 2_400, true, 0, false),
+        (2, 2_400, false, 372, false),
+    ] {
+        let mut entries = vec![fixture_entry(reading, "でもサイト", 100, EntryFlags::NONE)];
+        for i in 2..rank {
+            entries.push(fixture_entry(
+                reading,
+                &format!("別表記{i}"),
+                100 + i,
+                EntryFlags::NONE,
+            ));
+        }
+        entries.push(fixture_entry(
+            reading,
+            "デモサイト",
+            100 + gap,
+            EntryFlags::NONE,
+        ));
+        let bytes = synthetic_dictionary(&entries);
+        let dictionary = Dictionary::parse(&bytes).unwrap();
+        let options = ConversionOptions {
+            open_end,
+            initial_right_id: left,
+            ..ConversionOptions::default()
+        };
+        let rows = converter.convert(&dictionary, reading, options).unwrap();
+        if promote {
+            entries.rotate_right(1);
+        }
+        let actual: Vec<_> = rows
+            .iter()
+            .take(entries.len())
+            .map(|row| row.text())
+            .collect();
+        let expected: Vec<_> = entries.iter().map(|entry| entry.surface.as_str()).collect();
+        assert_eq!(
+            actual, expected,
+            "rank={rank} gap={gap} open={open_end} left={left}"
+        );
+        assert!(rows.windows(2).all(|pair| pair[0].cost <= pair[1].cost));
+    }
+}
+
+#[test]
 fn issue_495_a_whole_word_inherits_the_support_of_its_technical_compound() {
     let bytes = synthetic_dictionary(&[
         fixture_entry("かくにんがめん", "確認画面", 5_000, EntryFlags::NONE),

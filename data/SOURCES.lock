@@ -57,6 +57,22 @@ license_file = "LICENSE"
 output_license = "MIT"
 purpose = "Canonical casing and Shift+ASCII terms absent from the generated glossary"
 
+[space_noun_vocabulary]
+source = "https://huggingface.co/tohoku-nlp/bert-base-japanese-v3"
+revision = "65243d6e5629b969c77309f217bd7b1a79d43c7e"
+url = "https://huggingface.co/tohoku-nlp/bert-base-japanese-v3/resolve/65243d6e5629b969c77309f217bd7b1a79d43c7e/vocab.txt"
+sha256 = "5e9a696b0191b833cfdf8eefada01f41f23ccbd7e7746946864260b1cdd0a784"
+license = "Apache-2.0"
+transform = "Quantized whole-token positions for existing dictionary nouns only, no embeddings or model weights"
+
+[space_noun_training]
+source = "https://github.com/UniversalDependencies/UD_Japanese-GSD"
+revision = "r2.16"
+url = "https://raw.githubusercontent.com/UniversalDependencies/UD_Japanese-GSD/r2.16/ja_gsd-ud-train.conllu"
+sha256 = "7a64ebfde23f48c334157682ad9bdbbd2d12b3a95d5976dff24788a38b90f734"
+license = "CC-BY-SA-4.0"
+transform = "Six scalar pairwise ranking coefficients, noun instances in train only. No source text or individual labels distributed."
+
 [sakura_inflection]
 generator = "crates/dictc/src/inflection.rs"
 pos_ids = "src/data/dictionary_oss/id.def"

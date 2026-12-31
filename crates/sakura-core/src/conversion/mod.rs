@@ -499,6 +499,7 @@ impl Converter {
         let lossless_fallback_inserted =
             self.ensure_lossless_fallback(fallback, options.max_candidates);
         sort_by_cost(&mut self.candidates);
+        self.prefer_initial_compound(reading);
         self.append_single_kanji(dictionary, reading, display_limit)?;
         self.append_punctuation_family(reading, options.punctuation, options.max_candidates)?;
         debug_assert!(!self.candidates.is_empty());
