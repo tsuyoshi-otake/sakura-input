@@ -39,6 +39,7 @@ pub mod event_log;
 pub mod fault_injection;
 mod file_watch;
 mod history_runtime;
+mod initial_selection;
 pub mod input_history;
 pub mod learning;
 pub mod long_conversion;

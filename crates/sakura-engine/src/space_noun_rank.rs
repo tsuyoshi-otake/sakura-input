@@ -67,7 +67,7 @@ impl Noun {
     }
 }
 
-pub(in crate::dispatch) fn isolated_noun(
+pub(in crate::initial_selection) fn isolated_noun(
     dictionary: &Dictionary<'_>,
     reading: &str,
     direct: &[ConversionCandidate],

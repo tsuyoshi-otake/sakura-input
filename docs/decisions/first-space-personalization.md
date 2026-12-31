@@ -1,6 +1,6 @@
 # 初回 Space の同音異義語と、助詞を含むかな表記
 
-[初期選択](../../crates/sakura-engine/src/dispatch.rs)の `initial_preference` が、初回 Space に限って使える情報を決める。[履歴再生](../../crates/sakura-engine/src/replay_eval.rs)もこの判定と `preferred_candidate_index` を呼ぶ。候補を並べ替えず、選択する位置だけを変える。
+[初期選択](../../crates/sakura-engine/src/initial_selection.rs)の `initial_preference` が、初回 Space に限って使える情報を決める。[履歴再生](../../crates/sakura-engine/src/replay_eval.rs)もこの判定と `preferred_candidate_index` を呼ぶ。候補を並べ替えず、選択する位置だけを変える。
 
 ## 学習がない単語単独の同音異義語
 

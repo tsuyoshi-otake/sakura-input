@@ -216,7 +216,7 @@ fn character(
     ranked_character(dictionary, reading, &page[..2], gap, ranks, |_| true)
 }
 
-pub(in crate::dispatch) fn selection(
+pub(in crate::initial_selection) fn selection(
     dictionary: &Dictionary<'_>,
     reading: &str,
     page: &[ConversionCandidate],

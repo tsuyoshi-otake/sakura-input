@@ -1,9 +1,7 @@
 //! Space keeps the dictionary selection. Only selectable, distinct whole
 //! alternatives are pinned for the opening segment and its live page.
-use super::{
-    protect_final_particle, CandidateEvidence, ConversionCandidate, FixedStr, Mode, Session,
-    MAX_PREEDIT_BYTES,
-};
+use super::{CandidateEvidence, ConversionCandidate, FixedStr, Mode, Session, MAX_PREEDIT_BYTES};
+use crate::initial_selection::protect_final_particle;
 
 pub(super) fn admit(
     session: &Session,

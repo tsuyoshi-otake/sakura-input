@@ -11,7 +11,7 @@ use sakura_core::conversion::CandidateOrigin;
 use sakura_core::{ConversionCandidate, Dictionary};
 
 use crate::correction::{Correction, CorrectionTrail};
-use crate::dispatch::{
+use crate::initial_selection::{
     initial_preference, initial_rejections, preferred_candidate_index, usable_retype_rejections,
 };
 use crate::learning::{LearningService, StagedCorrection};
@@ -267,7 +267,7 @@ impl<'a> ReplayLearning<'a> {
             rejected,
             // History does not encode the live IT commit cache. Measure the
             // neutral case here and exercise the domain guard in dispatch tests.
-            space.then_some(crate::dispatch::FirstSpace {
+            space.then_some(crate::initial_selection::FirstSpace {
                 dictionary: self.dictionary,
                 recent_it: false,
             }),
@@ -290,7 +290,7 @@ impl<'a> ReplayLearning<'a> {
         {
             trail
                 .and_then(|t| {
-                    crate::dispatch::contextual_suffix(
+                    crate::initial_selection::contextual_suffix(
                         self.dictionary,
                         &t.0,
                         reading,

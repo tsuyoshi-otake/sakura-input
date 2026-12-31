@@ -9,6 +9,8 @@
 
 use super::*;
 use crate::correction::CorrectionTrail;
+use crate::initial_selection::{usable_retype_rejections, InitialPreference};
+use crate::learning::LearningPreference;
 
 const READING: &str = "かな";
 /// Right ID of 電気: the left context of a commit that follows it.

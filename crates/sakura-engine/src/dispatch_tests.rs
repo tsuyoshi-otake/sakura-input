@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::correction::CorrectionTrail;
+use crate::initial_selection::{protect_final_particle, InitialPreference};
 use crate::input_history::{HistoryScope, InputHistoryRecord, InputHistoryService};
+use crate::learning::LearningPreference;
+use crate::session::text_hash;
 use sakura_core::keymap::{KeyMap, State};
 use sakura_core::width::{
     BracketStyle, CommaMark, PeriodMark, PunctuationStyle, Width, WidthPolicy,
