@@ -21,6 +21,8 @@ repository URLs, revisions, source paths, and transformation policy.
 | Japanese WordNet 1.1 (NICT / Francis Bond and contributors) | Optional Japanese definitions and explicit WordNet relations in the generated dictionary detail table | `THIRD_PARTY_LICENSES/japanese-wordnet-1.1-NICT.txt` |
 | Microsoft ONNX Runtime 1.28.0 | Out-of-process execution of the bundled Sakura reranker | Installed as `licenses/onnxruntime-MIT.txt` and `licenses/onnxruntime-ThirdPartyNotices.txt` |
 | Japanese Wikipedia text (Wikipedia contributors) | Training text for the bundled Sakura reranker model; no Wikipedia text is shipped | CC BY-SA 4.0, see the attribution below |
+| Tohoku University NLP Group, [Japanese BERT v3](https://huggingface.co/tohoku-nlp/bert-base-japanese-v3) | Modified for first-Space ranking by quantizing whole-token vocabulary positions for matching dictionary nouns. No BERT inference or model weights are bundled. | Apache License 2.0, full text in the installed `mitsume/NOTICES.txt` |
+| Google and the [UD Japanese-GSD contributors](https://github.com/UniversalDependencies/UD_Japanese-GSD/tree/r2.16), release 2.16 | Training partition used to fit six numerical coefficients for comparing nouns. No sentences or per-word training counts are included. | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) |
 
 The Mozc dictionary is a mixed-license data set rather than a BSD-only work.
 The bundled notice preserves Google BSD-3-Clause terms, the IPAdic/ICOT

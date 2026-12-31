@@ -325,8 +325,52 @@ fn conversion_service() -> Arc<ConversionService> {
 /// not a permission to allocate because it happens less often than typing.
 #[test]
 fn conversion_into_reused_candidate_buffers_allocates_nothing() {
-    let mut dispatcher =
-        Dispatcher::new_with_conversion(conversion_service()).expect("shipped defaults");
+    let out = convert_without_allocating(conversion_service(), "kannsuu");
+    assert_eq!(out.candidate(0).map(|candidate| candidate.0), Some("関数"));
+}
+
+#[test]
+fn first_space_homophone_scan_selects_without_allocating_or_reordering() {
+    let entries = parse_entries(
+        "homophones.tsv",
+        "# license: MIT\n\
+         reading\tsurface\tleft_id\tright_id\tword_cost\tprediction_cost\tflags\tannotation\n\
+         こうか\t硬貨\t1851\t1851\t1000\t-\t\t\n\
+         こうか\t効果\t1851\t1851\t1400\t-\t\t\n\
+         こうかおん\t効果音\t1851\t1851\t1200\t-\t\t\n\
+         こうかてき\t効果的\t1851\t1851\t1200\t-\t\t\n\
+         こうかはんい\t効果範囲\t1851\t1851\t1200\t-\t\t\n\
+         こうかそくてい\t効果測定\t1851\t1851\t1200\t-\t\t\n\
+         おがみ\t拝み\t842\t842\t1100\t-\t\t\n\
+         おがみ\t尾上\t1923\t1923\t1200\t1200\tpredict\t\n\
+         かいふくやく\t回復役\t1851\t1851\t1200\t-\t\t\n\
+         かいふくやく\t回復薬\t1851\t1851\t1500\t-\t\t\n",
+    )
+    .unwrap();
+    let matrix = parse_connection(
+        "homophones-matrix.tsv",
+        "# license: MIT\nclasses\t1924\ndefault\t0\n",
+        false,
+    )
+    .unwrap();
+    let bytes = Box::leak(compile(&entries, &matrix).unwrap().into_boxed_slice());
+    let service = Arc::new(ConversionService::from_static_bytes(bytes).unwrap());
+    let out = convert_without_allocating(service.clone(), "kouka");
+    assert_eq!(out.candidate(0).map(|candidate| candidate.0), Some("硬貨"));
+    assert_eq!(out.preedit_text(), "効果");
+    let out = convert_without_allocating(service.clone(), "ogami");
+    assert_eq!(out.candidate(0).map(|candidate| candidate.0), Some("拝み"));
+    assert_eq!(out.preedit_text(), "尾上");
+    let out = convert_without_allocating(service, "kaifukuyaku");
+    assert_eq!(
+        out.candidate(0).map(|candidate| candidate.0),
+        Some("回復役")
+    );
+    assert_eq!(out.preedit_text(), "回復薬");
+}
+
+fn convert_without_allocating(service: Arc<ConversionService>, romaji: &str) -> OutputBuf {
+    let mut dispatcher = Dispatcher::new_with_conversion(service).expect("shipped defaults");
     let mut out = OutputBuf::new();
     let session = match dispatcher.dispatch(
         &Request::CreateSession {
@@ -337,7 +381,7 @@ fn conversion_into_reused_candidate_buffers_allocates_nothing() {
         Reply::Message(Response::SessionCreated { session, .. }) => session,
         other => panic!("expected SessionCreated, got {other:?}"),
     };
-    for character in "kannsuu".chars() {
+    for character in romaji.chars() {
         assert_eq!(
             dispatcher.dispatch(
                 &Request::SendKey {
@@ -370,7 +414,7 @@ fn conversion_into_reused_candidate_buffers_allocates_nothing() {
 
     assert_eq!(observed, 0, "conversion dispatch allocated");
     assert!(out.has_candidates());
-    assert_eq!(out.candidate(0).map(|candidate| candidate.0), Some("関数"));
+    out
 }
 
 #[test]

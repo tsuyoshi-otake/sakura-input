@@ -1741,6 +1741,719 @@ fn issue_335_commit_whole_text(
         .unwrap_or_default()
 }
 
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn first_space_uses_a_visible_unit_or_an_edited_stem_only_in_place() {
+    let service = open_conversion();
+    // Supply the initial amount as one commit. The counter reading
+    // itself has no registration and the new session has no learning.
+    service.replace_user_dictionary(
+        sakura_core::UserDictionary::parse_tsv(
+            "reading\tsurface\tpos\tcomment\nふろあ\t3階\tnoun\tfixture\n",
+        )
+        .unwrap(),
+    );
+    let mut dispatcher =
+        Dispatcher::new_with_services(service, Arc::new(LearningService::memory())).unwrap();
+    let range = create_normal_session(&mut dispatcher, "range.exe");
+    assert_eq!(
+        commit_named_converted_romaji(&mut dispatcher, range, "furoa", "3階"),
+        "3階"
+    );
+    for literal in ["/", "5"] {
+        type_romaji(&mut dispatcher, range, literal);
+        send_key(
+            &mut dispatcher,
+            range,
+            KeyInput {
+                code: KeyCode::F10,
+                ..enter_key()
+            },
+        );
+        assert_eq!(
+            send_key(&mut dispatcher, range, enter_key()).commit_text(),
+            Some(literal)
+        );
+    }
+    assert_eq!(commit_converted_romaji(&mut dispatcher, range, "kai"), "階");
+    send_key(&mut dispatcher, range, issue_335_right_key());
+    assert_eq!(issue_335_top_text(&mut dispatcher, range, "kai"), "回");
+
+    let edit = create_normal_session(&mut dispatcher, "edit.exe");
+    // Use a suffix with a different standalone default. The isolated
+    // reading ご now selects 語 itself, so it cannot detect a cache leak.
+    type_romaji(&mut dispatcher, edit, "raifu");
+    send_key(
+        &mut dispatcher,
+        edit,
+        KeyInput {
+            code: KeyCode::F7,
+            ..enter_key()
+        },
+    );
+    assert_eq!(
+        send_key(&mut dispatcher, edit, enter_key()).commit_text(),
+        Some("ライフ")
+    );
+    send_key(
+        &mut dispatcher,
+        edit,
+        KeyInput {
+            code: KeyCode::Backspace,
+            ..enter_key()
+        },
+    );
+    assert_eq!(commit_converted_romaji(&mut dispatcher, edit, "fu"), "付");
+    send_key(&mut dispatcher, edit, issue_335_right_key());
+    assert_eq!(issue_335_top_text(&mut dispatcher, edit, "fu"), "不");
+    let fresh = create_normal_session(&mut dispatcher, "fresh.exe");
+    type_romaji(&mut dispatcher, fresh, "eigo");
+    send_key(
+        &mut dispatcher,
+        fresh,
+        KeyInput {
+            code: KeyCode::F7,
+            ..enter_key()
+        },
+    );
+    assert_eq!(
+        send_key(&mut dispatcher, fresh, enter_key()).commit_text(),
+        Some("エイゴ")
+    );
+    send_key(
+        &mut dispatcher,
+        fresh,
+        KeyInput {
+            code: KeyCode::Backspace,
+            ..enter_key()
+        },
+    );
+    assert_eq!(commit_converted_romaji(&mut dispatcher, fresh, "go"), "語");
+    send_key(&mut dispatcher, fresh, issue_335_right_key());
+    assert_eq!(issue_335_top_text(&mut dispatcher, fresh, "go"), "語");
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn first_space_distinguishes_stems_names_and_independent_characters() {
+    let service = open_conversion();
+    for (reading, raw, chosen) in [
+        ("きたの", "きたの", "北野"),
+        ("やなせ", "やなせ", "柳瀬"),
+        ("おがみ", "拝み", "尾上"),
+        ("かかり", "かかり", "係"),
+        ("つき", "つき", "月"),
+        ("らん", "ラン", "欄"),
+        ("え", "得", "絵"),
+        ("ご", "ご", "語"),
+    ] {
+        let (mut dispatcher, session, shown) =
+            start_kana_conversion(&service, Arc::new(LearningService::memory()), reading);
+        let page = candidate_surfaces(&shown);
+        assert_eq!(page[0], raw, "{reading} raw");
+        assert!(page.iter().any(|text| text == chosen), "{reading}");
+        assert_eq!(shown.preedit_text(), chosen, "{reading} Space");
+        assert_eq!(
+            send_key(&mut dispatcher, session, enter_key()).commit_text(),
+            Some(chosen)
+        );
+        if raw != reading {
+            assert_learned_alternative(&service, reading, raw);
+        }
+    }
+    assert_initial_conversion_and_commit(&[
+        ("さくら", "桜"),
+        ("かんだ", "噛んだ"),
+        ("ほった", "掘った"),
+        ("ねこ", "猫"),
+        ("かみ", "髪"),
+        ("きょう", "今日"),
+    ]);
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn first_space_uses_the_head_before_a_particle_and_the_edited_number() {
+    let service = open_conversion();
+    for (before, before_text, reading, wanted) in [
+        ("jikannga", "時間が", "dekinai", "出来ない"),
+        ("jikannha", "時間は", "nai", "無い"),
+        ("jikannmo", "時間も", "iiyo", "良いよ"),
+    ] {
+        let mut dispatcher =
+            Dispatcher::new_with_services(service.clone(), Arc::new(LearningService::memory()))
+                .unwrap();
+        let session = create_normal_session(&mut dispatcher, "predicate.exe");
+        assert_eq!(
+            commit_converted_romaji(&mut dispatcher, session, before),
+            before_text
+        );
+        assert_eq!(
+            issue_335_top_text(&mut dispatcher, session, reading),
+            wanted,
+            "{reading}"
+        );
+        assert_eq!(
+            send_key(&mut dispatcher, session, enter_key()).commit_text(),
+            Some(wanted)
+        );
+    }
+    let mut dispatcher =
+        Dispatcher::new_with_services(service, Arc::new(LearningService::memory())).unwrap();
+    let session = create_normal_session(&mut dispatcher, "number.exe");
+    type_romaji(&mut dispatcher, session, "3-");
+    send_key(
+        &mut dispatcher,
+        session,
+        KeyInput {
+            code: KeyCode::F10,
+            ..enter_key()
+        },
+    );
+    assert_eq!(
+        send_key(&mut dispatcher, session, enter_key()).commit_text(),
+        Some("3-")
+    );
+    send_key(
+        &mut dispatcher,
+        session,
+        KeyInput {
+            code: KeyCode::Backspace,
+            ..enter_key()
+        },
+    );
+    assert_eq!(
+        commit_converted_romaji(&mut dispatcher, session, "kyou"),
+        "強"
+    );
+    send_key(&mut dispatcher, session, issue_335_right_key());
+    assert_eq!(issue_335_top_text(&mut dispatcher, session, "kyou"), "今日");
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn first_space_on_an_erased_name_keeps_the_shape_of_the_spelling() {
+    let service = open_conversion();
+    let reading = "うきた";
+    let (mut dispatcher, session, shown) =
+        start_kana_conversion(&service, Arc::new(LearningService::memory()), reading);
+    assert_eq!(shown.preedit_text(), "宇喜多");
+    send_key(&mut dispatcher, session, enter_key());
+    for _ in 0..3 {
+        send_key(
+            &mut dispatcher,
+            session,
+            KeyInput {
+                code: KeyCode::Backspace,
+                ..enter_key()
+            },
+        );
+    }
+    for ch in reading.chars() {
+        send_key(&mut dispatcher, session, char_key(ch));
+    }
+    let shown = send_key(&mut dispatcher, session, space_key());
+    assert_eq!(shown.preedit_text(), "宇喜田");
+    assert_eq!(
+        send_key(&mut dispatcher, session, enter_key()).commit_text(),
+        Some("宇喜田")
+    );
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn first_space_interprets_a_suffix_after_a_literal_without_teaching_it() {
+    let service = open_conversion();
+    for (stem, transform, literal, suffix, expected, standalone) in [
+        ("sa-ba-", KeyCode::F7, "サーバー", "gawa", "側", "側"),
+        ("abc", KeyCode::F10, "abc", "sha", "社", "者"),
+        ("api", KeyCode::F10, "api", "hou", "法", "法"),
+    ] {
+        let mut dispatcher =
+            Dispatcher::new_with_services(service.clone(), Arc::new(LearningService::memory()))
+                .unwrap();
+        let session = create_normal_session(&mut dispatcher, "literal.exe");
+        type_romaji(&mut dispatcher, session, stem);
+        send_key(
+            &mut dispatcher,
+            session,
+            KeyInput {
+                code: transform,
+                ..enter_key()
+            },
+        );
+        assert_eq!(
+            send_key(&mut dispatcher, session, enter_key()).commit_text(),
+            Some(literal)
+        );
+        assert_eq!(
+            commit_converted_romaji(&mut dispatcher, session, suffix),
+            expected
+        );
+        send_key(&mut dispatcher, session, issue_335_right_key());
+        assert_eq!(
+            issue_335_top_text(&mut dispatcher, session, suffix),
+            standalone
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn first_space_keeps_technical_nouns_after_an_it_commit() {
+    let service = open_conversion();
+    // A technical commit protects a technical default, but it should
+    // still allow the challenger when the glossary favors that instead.
+    for (input, expected) in [("kidou", "起動"), ("koutei", "工程"), ("taikei", "体系")] {
+        let mut dispatcher =
+            Dispatcher::new_with_services(service.clone(), Arc::new(LearningService::memory()))
+                .unwrap();
+        let session = create_normal_session(&mut dispatcher, "technical.exe");
+        assert_eq!(
+            commit_converted_romaji(&mut dispatcher, session, "kannsuu"),
+            "関数"
+        );
+        // Clear the grammatical connection while retaining the recent IT ratio.
+        send_key(&mut dispatcher, session, issue_335_right_key());
+        assert_eq!(
+            commit_converted_romaji(&mut dispatcher, session, input),
+            expected
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn first_space_uses_dictionary_evidence_before_learning_a_homophone() {
+    let service = open_conversion();
+    for (reading, original, wanted) in [
+        ("せいど", "制度", "精度"),
+        ("しかい", "視界", "司会"),
+        ("ほしょう", "補償", "保証"),
+        ("いし", "医師", "意思"),
+        ("だい", "第", "台"),
+        ("ばん", "番", "版"),
+        ("かいふくやく", "回復役", "回復薬"),
+        ("そくていき", "測定機", "測定器"),
+        ("しゅぎょうちゅう", "修業中", "修行中"),
+        ("きんせい", "近世", "金星"),
+        ("きのう", "昨日", "機能"),
+        ("じしん", "自身", "地震"),
+        ("み", "見", "身"),
+        ("ちょう", "超", "庁"),
+        ("かみ", "上", "髪"),
+        ("ぶん", "分", "文"),
+        ("がいしゃ", "会社", "外車"),
+        ("かいめん", "界面", "海面"),
+        ("こうじょう", "向上", "工場"),
+        ("たいき", "待機", "大気"),
+        ("かんせつ", "間接", "関節"),
+        ("かびん", "過敏", "花瓶"),
+        ("がわ", "川", "側"),
+        ("しっこう", "執行", "失効"),
+        ("そうぞう", "創造", "想像"),
+        ("かへい", "花柄", "貨幣"),
+        ("ほう", "方", "法"),
+        ("みせ", "見せ", "店"),
+        ("さけ", "避け", "酒"),
+        ("しるし", "記し", "印"),
+        ("とり", "取り", "鳥"),
+        ("かね", "かね", "金"),
+        ("ちゃ", "ちゃ", "茶"),
+        ("たいけい", "体型", "体系"),
+        ("けっさい", "決裁", "決済"),
+        ("きどう", "起動", "軌道"),
+        ("こうてい", "工程", "皇帝"),
+        ("こうよう", "紅葉", "公用"),
+    ] {
+        let (mut dispatcher, session, shown) =
+            start_kana_conversion(&service, Arc::new(LearningService::memory()), reading);
+        let page = candidate_surfaces(&shown);
+        assert_eq!(page[0], original, "{reading}: page order");
+        assert!(page.iter().any(|s| s == wanted));
+        assert_eq!(shown.preedit_text(), wanted, "{reading}: first Space");
+        assert_eq!(
+            send_key(&mut dispatcher, session, enter_key()).commit_text(),
+            Some(wanted)
+        );
+        assert_learned_alternative(&service, reading, original);
+    }
+    for (reading, wanted) in [
+        ("せいどをかえる", "制度を変える"),
+        ("せいどがたかい", "精度が高い"),
+        ("しゃかいほしょうせいど", "社会保障制度"),
+        ("きゅうりょう", "給料"),
+        ("かいこう", "開口"),
+        ("いちねん", "一年"),
+        ("きょうちょう", "強調"),
+        ("めじるし", "目印"),
+        ("きのうのよる", "昨日の夜"),
+        ("つつみ", "包み"),
+        ("みせて", "見せて"),
+        ("さける", "避ける"),
+        ("ほとけ", "仏"),
+        ("かいしゃ", "会社"),
+        ("ふそく", "不足"),
+        ("そういうわけではない", "そういうわけではない"),
+        ("いちばん", "一番"),
+        ("おはようございます", "おはようございます"),
+    ] {
+        let (_, _, shown) =
+            start_kana_conversion(&service, Arc::new(LearningService::memory()), reading);
+        assert_eq!(shown.preedit_text(), wanted, "{reading}");
+    }
+
+    // Exercise the romaji path and an explicit return to the original
+    // surface. The session cache must beat the dictionary-only selection.
+    let mut dispatcher = Dispatcher::new_with_conversion(service.clone()).unwrap();
+    let session = create_normal_session(&mut dispatcher, "isolated.exe");
+    assert_eq!(
+        issue_335_top_text(&mut dispatcher, session, "seido"),
+        "精度"
+    );
+    let mut out = OutputBuf::new();
+    assert!(matches!(
+        dispatcher.dispatch(
+            &Request::CommitCandidate {
+                session,
+                revision: 0,
+                candidate_index: 0
+            },
+            &mut out
+        ),
+        Reply::Output
+    ));
+    assert_eq!(out.commit_text(), Some("制度"));
+    send_key(&mut dispatcher, session, issue_335_right_key());
+    assert_eq!(
+        issue_335_top_text(&mut dispatcher, session, "seido"),
+        "制度"
+    );
+
+    service.replace_user_dictionary(
+        sakura_core::UserDictionary::parse_tsv(concat!(
+            "reading\tsurface\tpos\tcomment\n",
+            "せいど\t清土\tnoun\tfixture\n",
+        ))
+        .unwrap(),
+    );
+    let (_, _, registered) =
+        start_kana_conversion(&service, Arc::new(LearningService::memory()), "せいど");
+    assert_eq!(registered.preedit_text(), "清土");
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn first_space_recalls_one_confirmed_homophone_in_a_fresh_session() {
+    let service = open_conversion();
+    for (romaji, original, wanted) in [
+        ("kikann", "期間", "帰還"),
+        ("shikou", "思考", "試行"),
+        ("kousei", "構成", "校正"),
+    ] {
+        let learning = Arc::new(LearningService::memory());
+        let mut dispatcher =
+            Dispatcher::new_with_services(service.clone(), learning.clone()).unwrap();
+        let first = create_normal_session(&mut dispatcher, "first.exe");
+        type_romaji(&mut dispatcher, first, romaji);
+        let page = send_key(&mut dispatcher, first, space_key());
+        assert_eq!(page.preedit_text(), original);
+        let rows = candidate_surfaces(&page);
+        let index = rows
+            .iter()
+            .position(|s| s == wanted)
+            .expect("choice on page");
+        assert!(index >= 2);
+        let mut out = OutputBuf::new();
+        assert!(matches!(
+            dispatcher.dispatch(
+                &Request::CommitCandidate {
+                    session: first,
+                    revision: 0,
+                    candidate_index: index as u16,
+                },
+                &mut out
+            ),
+            Reply::Output
+        ));
+        assert_eq!(out.commit_text(), Some(wanted));
+        let fresh = create_normal_session(&mut dispatcher, "next.exe");
+        type_romaji(&mut dispatcher, fresh, romaji);
+        let shown = send_key(&mut dispatcher, fresh, space_key());
+        assert_eq!(shown.preedit_text(), wanted);
+        assert_eq!(
+            candidate_surfaces(&shown),
+            rows,
+            "selection must not reorder the page"
+        );
+        assert_eq!(
+            send_key(&mut dispatcher, fresh, enter_key()).commit_text(),
+            Some(wanted)
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn first_space_fused_kanji_spelling_keeps_endings_and_honors_kana() {
+    let service = open_conversion();
+    for (reading, wanted) in [
+        ("いいですね", "良いですね"),
+        ("いいますか", "言いますか"),
+        ("わかりますか", "分かりますか"),
+        ("ほしいですか", "欲しいですか"),
+        ("いいけど", "良いけど"),
+        ("ほしいだけ", "欲しいだけ"),
+        ("わかるし", "分かるし"),
+        ("ときに", "時に"),
+        ("ために", "ために"),
+        ("おはようございます", "おはようございます"),
+        ("ここでは", "ここでは"),
+        ("そこへね", "そこへね"),
+        ("くださいね", "くださいね"),
+        ("ばかり", "ばかり"),
+        ("になって", "になって"),
+        ("ないんです", "ないんです"),
+    ] {
+        let (mut dispatcher, session, shown) =
+            start_kana_conversion(&service, Arc::new(LearningService::memory()), reading);
+        assert_eq!(shown.preedit_text(), wanted, "{reading}");
+        assert_eq!(
+            send_key(&mut dispatcher, session, enter_key()).commit_text(),
+            Some(wanted)
+        );
+    }
+
+    // The unchanged reading is still selectable. Choosing it through the
+    // candidate page must beat the new default even outside the session cache.
+    let mut dispatcher =
+        Dispatcher::new_with_services(service, Arc::new(LearningService::memory())).unwrap();
+    let first = create_normal_session(&mut dispatcher, "first.exe");
+    assert_eq!(
+        issue_335_top_text(&mut dispatcher, first, "iidesune"),
+        "良いですね"
+    );
+    assert_eq!(
+        send_key(&mut dispatcher, first, enter_key()).commit_text(),
+        Some("良いですね")
+    );
+    send_key(&mut dispatcher, first, issue_335_right_key());
+    assert_eq!(
+        commit_named_converted_romaji(&mut dispatcher, first, "iidesune", "いいですね"),
+        "いいですね"
+    );
+    send_key(&mut dispatcher, first, issue_335_right_key());
+    assert_eq!(
+        issue_335_top_text(&mut dispatcher, first, "iidesune"),
+        "いいですね"
+    );
+    assert_eq!(
+        send_key(&mut dispatcher, first, enter_key()).commit_text(),
+        Some("いいですね")
+    );
+    let fresh = create_normal_session(&mut dispatcher, "next.exe");
+    assert_eq!(
+        issue_335_top_text(&mut dispatcher, fresh, "iidesune"),
+        "いいですね"
+    );
+    assert_eq!(
+        send_key(&mut dispatcher, fresh, enter_key()).commit_text(),
+        Some("いいですね")
+    );
+}
+
+/// Measure the complete split input, including misses on the first half.
+/// These are dictionary coverage cases, not an estimate of everyday usage.
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn first_space_split_collocation_coverage() {
+    let service = open_conversion();
+    let source = include_str!("../../../data/verb-collocations.tsv");
+    let mut total = 0;
+    let mut prefixes = 0;
+    let mut correct = 0;
+    let mut misses = Vec::new();
+    for line in source
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+        .skip(1)
+    {
+        let [noun, spelling, particle, verb, expected]: [&str; 5] = line
+            .split('\t')
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("collocation row");
+        total += 1;
+        let reading = format!("{noun}{particle}");
+        let (mut dispatcher, session, first) =
+            start_kana_conversion(&service, Arc::new(LearningService::memory()), &reading);
+        let committed = send_key(&mut dispatcher, session, enter_key());
+        assert_eq!(
+            committed.commit_text(),
+            Some(first.preedit_text()),
+            "{reading}"
+        );
+        if first.preedit_text() != format!("{spelling}{particle}") {
+            continue;
+        }
+        prefixes += 1;
+        for ch in verb.chars() {
+            send_key(&mut dispatcher, session, char_key(ch));
+        }
+        let shown = send_key(&mut dispatcher, session, space_key());
+        let committed = send_key(&mut dispatcher, session, enter_key());
+        assert_eq!(
+            committed.commit_text(),
+            Some(shown.preedit_text()),
+            "{line}"
+        );
+        if shown.preedit_text() == expected {
+            correct += 1;
+        } else {
+            misses.push(format!(
+                "{reading}+{verb}: {} vs {expected}",
+                shown.preedit_text()
+            ));
+        }
+    }
+    println!("split input: {correct}/{total}, prefix correct: {prefixes}/{total}");
+    assert!(prefixes >= 270 && correct >= 263, "{misses:?}");
+}
+
+/// The first Space selects a current row. It must not change text that was
+/// already committed or force a different spelling on a later Space.
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn first_space_uses_collocations_across_committed_particles() {
+    let service = open_conversion();
+    for (noun, particle, confirmed, verb, expected) in [
+        ("mado", "wo", "窓を", "shimeru", "閉める"),
+        ("mado", "wo", "窓を", "shimeruyoteidesu", "閉める予定です"),
+        ("ame", "ga", "雨が", "furu", "降る"),
+        ("eki", "ni", "駅に", "tsuita", "着いた"),
+        ("shashinn", "wo", "写真を", "toru", "撮る"),
+        ("sakana", "wo", "魚を", "toru", "捕る"),
+        ("shainn", "wo", "社員を", "toru", "採る"),
+        ("fuku", "wo", "服を", "kiru", "着る"),
+        ("honn", "no", "本の", "soutei", "装丁"),
+    ] {
+        for separate in [false, true] {
+            let mut dispatcher = Dispatcher::new_with_conversion(service.clone()).unwrap();
+            let session = create_normal_session(&mut dispatcher, "split.exe");
+            let prefix = if separate {
+                let head = commit_converted_romaji(&mut dispatcher, session, noun);
+                type_romaji(&mut dispatcher, session, particle);
+                let tail = send_key(&mut dispatcher, session, enter_key());
+                head + tail.commit_text().unwrap()
+            } else {
+                commit_converted_romaji(&mut dispatcher, session, &format!("{noun}{particle}"))
+            };
+            assert_eq!(prefix, confirmed, "separate={separate}");
+            let shown = issue_335_top_text(&mut dispatcher, session, verb);
+            assert_eq!(shown, expected, "{prefix}{verb} separate={separate}");
+            assert_eq!(
+                send_key(&mut dispatcher, session, enter_key()).commit_text(),
+                Some(expected)
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn first_space_collocations_do_not_teach_a_context_free_default() {
+    let mut dispatcher =
+        Dispatcher::new_with_services(open_conversion(), Arc::new(LearningService::memory()))
+            .unwrap();
+    let session = create_normal_session(&mut dispatcher, "split.exe");
+    for (prefix, noun, expected) in [
+        ("shashinnwo", "写真を", "撮る"),
+        ("sakanawo", "魚を", "捕る"),
+        ("shainnwo", "社員を", "採る"),
+        ("shashinnwo", "写真を", "撮る"),
+    ] {
+        assert_eq!(
+            commit_converted_romaji(&mut dispatcher, session, prefix),
+            noun
+        );
+        assert_eq!(
+            issue_335_top_text(&mut dispatcher, session, "toru"),
+            expected
+        );
+        assert_eq!(
+            send_key(&mut dispatcher, session, enter_key()).commit_text(),
+            Some(expected)
+        );
+    }
+    // An explicit selection does teach the spelling, including in a fresh
+    // session which cannot see the first session's cache.
+    assert_eq!(
+        commit_converted_romaji(&mut dispatcher, session, "shashinnwo"),
+        "写真を"
+    );
+    assert_eq!(
+        commit_named_converted_romaji(&mut dispatcher, session, "toru", "取る"),
+        "取る"
+    );
+    let fresh = create_normal_session(&mut dispatcher, "split.exe");
+    assert_eq!(
+        commit_converted_romaji(&mut dispatcher, fresh, "shashinnwo"),
+        "写真を"
+    );
+    assert_eq!(issue_335_top_text(&mut dispatcher, fresh, "toru"), "取る");
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn first_space_collocations_respect_learning_navigation_and_settings() {
+    let service = open_conversion();
+    for (association_enabled, learned, expected) in [
+        (false, false, "占める"),
+        (true, true, "占める"),
+        (true, false, "閉める"),
+    ] {
+        let learning = Arc::new(LearningService::memory());
+        if learned {
+            let right_id = service
+                .with_candidates("しめる", ConversionOptions::default(), |rows| {
+                    rows.iter()
+                        .find(|c| c.text() == "占める")
+                        .unwrap()
+                        .segments()
+                        .last()
+                        .unwrap()
+                        .right_id
+                })
+                .unwrap();
+            learning.learn("しめる", "占める", 379, right_id);
+        }
+        let mut dispatcher = Dispatcher::new_with_configuration(
+            service.clone(),
+            learning,
+            Preferences {
+                association_enabled,
+                ..Preferences::default()
+            },
+        )
+        .unwrap();
+        let session = create_normal_session(&mut dispatcher, "split.exe");
+        assert_eq!(
+            commit_converted_romaji(&mut dispatcher, session, "madowo"),
+            "窓を"
+        );
+        type_romaji(&mut dispatcher, session, "shimeru");
+        let first = send_key(&mut dispatcher, session, space_key());
+        assert_eq!(first.preedit_text(), expected);
+        assert!(candidate_surfaces(&first).iter().any(|s| s == "占める"));
+        let next = send_key(&mut dispatcher, session, space_key());
+        assert_ne!(next.preedit_text(), first.preedit_text());
+        assert_eq!(
+            send_key(&mut dispatcher, session, enter_key()).commit_text(),
+            Some(next.preedit_text())
+        );
+    }
+}
+
 /// Issue #335: a compound verb-collocation edge is priced a fixed margin below
 /// its competitor, and that margin must not outweigh what the user chose. After
 /// one commit of the spelling the edge demotes, the next conversion of the same
@@ -2920,6 +3633,22 @@ fn issue_506_whole_path_survives_segment_operations() {
         };
         assert_eq!(result.commit_text(), Some(expected.as_str()), "{action}");
     }
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn issue_488_space_keeps_kana_after_a_particle() {
+    assert_initial_conversion_and_commit(&[
+        ("それもよ", "それもよ"),
+        ("これがよ", "これがよ"),
+        ("そちらもよ", "そちらもよ"),
+        ("あなたもよ", "あなたもよ"),
+        ("それもね", "それもね"),
+        ("それでもいい", "それでも良い"),
+        ("むしのね", "虫の音"),
+        ("ひとのよ", "人の世"),
+    ]);
+    assert_learned_alternative(&open_conversion(), "それもよ", "それも良");
 }
 
 #[test]
@@ -5048,6 +5777,80 @@ fn issue_495_wrong_tops(expected: &[(&str, &str)]) -> Vec<String> {
         .filter(|(_, expected, top)| top != expected)
         .map(|(reading, expected, top)| format!("{reading}: expected {expected}, got {top}"))
         .collect()
+}
+
+#[test]
+#[ignore = "needs the built system dictionary in artifacts/release"]
+fn issue_495_compounds_survive_first_space_and_enter() {
+    assert_initial_conversion_and_commit(&[
+        ("せいりてきに", "生理的に"),
+        ("じっこうてきな", "実効的な"),
+        ("こうじょうてきに", "恒常的に"),
+        ("しんしてき", "紳士的"),
+        ("ほかんてき", "補完的"),
+        ("とくいてきな", "特異的な"),
+        ("でもさいと", "デモサイト"),
+        ("でももーど", "デモモード"),
+        ("でもかんきょうで", "デモ環境で"),
+        ("でもあぷりの", "デモアプリの"),
+        ("でもばん", "デモ版"),
+        ("でもようのしりょう", "デモ用の資料"),
+        ("きょうてき", "強敵"),
+        ("かがくてき", "科学的"),
+        ("けっかをみせてきた", "結果を見せてきた"),
+        ("でも", "でも"),
+        ("でもきになる", "でも気になる"),
+        ("でもばんぐみ", "でも番組"),
+        ("でもようすをみる", "でも様子を見る"),
+        ("でもどうがんばっても", "でもどう頑張っても"),
+        ("ここでもえいぞう", "ここでも映像"),
+    ]);
+
+    let service = open_conversion();
+    assert_learned_alternative(&service, "でもさいと", "でもサイト");
+    assert_learned_alternative(&service, "せいりてきに", "整理的に");
+
+    service.replace_user_dictionary(
+        sakura_core::UserDictionary::parse_tsv(concat!(
+            "reading\tsurface\tpos\tcomment\n",
+            "でもさいと\t展示サイト\tnoun\tfixture\n",
+        ))
+        .unwrap(),
+    );
+    let (mut dispatcher, session, shown) =
+        start_kana_conversion(&service, Arc::new(LearningService::memory()), "でもさいと");
+    assert_eq!(shown.preedit_text(), "展示サイト");
+    assert_eq!(
+        send_key(&mut dispatcher, session, enter_key()).commit_text(),
+        Some("展示サイト")
+    );
+}
+
+fn assert_learned_alternative(
+    service: &Arc<sakura_engine::dictionary::ConversionService>,
+    reading: &str,
+    alternative: &str,
+) {
+    let right = service
+        .with_candidates(reading, ConversionOptions::default(), |rows| {
+            rows.iter()
+                .take(9)
+                .find(|row| row.text() == alternative)
+                .and_then(|row| row.segments().last())
+                .map(|s| s.right_id)
+        })
+        .unwrap()
+        .expect("alternative on the first page");
+    let learning = Arc::new(LearningService::memory());
+    for _ in 0..10 {
+        learning.learn(reading, alternative, 0, right);
+    }
+    let (mut dispatcher, session, shown) = start_kana_conversion(service, learning, reading);
+    assert_eq!(shown.preedit_text(), alternative);
+    assert_eq!(
+        send_key(&mut dispatcher, session, enter_key()).commit_text(),
+        Some(alternative)
+    );
 }
 
 #[test]

@@ -8,11 +8,28 @@ rejections. This changes the initial selection only; candidate contents and
 order stay unchanged, and the user can still select the erased surface.
 
 The session-owned correction trail is read without mutation and without
-allocation. A match requires exactly one pending erased commit, an exactly
-erased tracked top entry, no erase overflow, and the same complete reading.
-Multiple erased commits, partial erasure, an interrupted
+allocation. The original rule requires exactly one pending erased commit,
+an exactly erased tracked top entry, no erase overflow, and the same complete reading.
+Partial erasure, an interrupted
 trail, a different reading, non-initial selection, and
 `preserve_exact_initial` do not activate the rule.
+
+The [first-Space selection](first-space-personalization.md) can use an
+edited compound ending as a local suffix hint. It never treats a partial
+erase as an R1 rejection. For a fully erased long name, R1 still owns the
+rejections and the initial selector can prefer a same-length variant among
+the surviving direct candidates.
+
+For an ordinary initial Space there is one exception for two fully erased
+commits. A converted kanji word followed by one separately confirmed kana
+ending (one to three hiragana, unchanged reading, right ID zero) can be
+retyped as that word alone. Require an erased spelling on the first page
+and a distinct kanji dictionary alternative. Keep pages with user words
+or cross-commit scores unchanged. Two converted words, a partial erasure,
+or any further pending commit do not qualify. The existing automatic
+selection safeguard in #487 also applies to this case. Replay uses the
+original rule to classify past automatic acceptances and the new rule to
+measure prospective first Space selections.
 
 If the direct candidates include no non-identity surface outside the
 rejections, retain the existing selection unchanged. Otherwise, exclude the

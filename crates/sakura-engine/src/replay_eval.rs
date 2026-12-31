@@ -8,10 +8,12 @@
 //! The shipping engine never enables this feature.
 
 use sakura_core::conversion::CandidateOrigin;
-use sakura_core::ConversionCandidate;
+use sakura_core::{ConversionCandidate, Dictionary};
 
-use crate::correction::{Correction, CorrectionTrail, RetypeRejections};
-use crate::dispatch::{preferred_candidate_index, retype_learning_key, usable_retype_rejections};
+use crate::correction::{Correction, CorrectionTrail};
+use crate::dispatch::{
+    initial_preference, initial_rejections, preferred_candidate_index, usable_retype_rejections,
+};
 use crate::learning::{LearningService, StagedCorrection};
 
 /// One session's correction trail, fed with what the history recorded.
@@ -87,8 +89,8 @@ impl ReplayTrail {
         self.0.undo_applied(surface);
     }
 
-    /// Whether R1 (#481) chooses the first selection of a conversion of
-    /// `reading` with these candidates now, as the dispatcher decides it.
+    /// Historical single-erasure R1. New extensions must not retroactively
+    /// label a recorded manual commit as an automatic acceptance (#487).
     pub fn r1_active(&self, reading: &str, candidates: &[ConversionCandidate]) -> bool {
         usable_retype_rejections(
             candidates,
@@ -121,17 +123,19 @@ pub struct ReplayChoice {
 
 /// An in-memory learning service whose clock the replay sets.
 #[derive(Debug)]
-pub struct ReplayLearning {
+pub struct ReplayLearning<'a> {
+    dictionary: &'a Dictionary<'a>,
     service: LearningService,
     /// Corrections are ignored, which is the engine before #305.
     corrections: bool,
 }
 
-impl ReplayLearning {
+impl<'a> ReplayLearning<'a> {
     /// `corrections` false replays the engine before #305: no correction is
     /// recorded, and a commit that only corrected is not staged.
-    pub fn new(corrections: bool) -> Self {
+    pub fn new(corrections: bool, dictionary: &'a Dictionary<'a>) -> Self {
         Self {
+            dictionary,
             service: LearningService::memory(),
             corrections,
         }
@@ -219,10 +223,10 @@ impl ReplayLearning {
         left_context: u16,
         candidates: &[ConversionCandidate],
     ) -> ReplayChoice {
-        self.first_candidate_with_rejections(reading, left_context, candidates, None)
+        self.choose(reading, left_context, candidates, None, true)
     }
 
-    /// The same choice with R1 applied to this session's current trail.
+    /// First Space with observable edits and the immediately preceding stem.
     pub fn first_candidate_with_trail(
         &self,
         reading: &str,
@@ -230,39 +234,75 @@ impl ReplayLearning {
         candidates: &[ConversionCandidate],
         trail: &ReplayTrail,
     ) -> ReplayChoice {
-        self.first_candidate_with_rejections(
-            reading,
-            left_context,
-            candidates,
-            trail.0.retype_rejections(reading),
-        )
+        self.choose(reading, left_context, candidates, Some(trail), true)
     }
 
-    fn first_candidate_with_rejections(
+    /// Apply only the original retype rule to a non-Space conversion.
+    pub fn retype_candidate(
         &self,
         reading: &str,
         left_context: u16,
         candidates: &[ConversionCandidate],
-        rejected: Option<RetypeRejections<'_>>,
+        trail: &ReplayTrail,
+    ) -> ReplayChoice {
+        self.choose(reading, left_context, candidates, Some(trail), false)
+    }
+
+    fn choose(
+        &self,
+        reading: &str,
+        left_context: u16,
+        candidates: &[ConversionCandidate],
+        trail: Option<&ReplayTrail>,
+        space: bool,
     ) -> ReplayChoice {
         let direct_limit = direct_limit(candidates);
-        let rejected = usable_retype_rejections(candidates, reading, direct_limit, rejected);
-        let learned = self.service.preference(
+        let direct = &candidates[..direct_limit];
+        let rejected = trail.and_then(|t| initial_rejections(&t.0, reading, direct, space));
+        let preference = initial_preference(
+            Some(&self.service),
             reading,
             left_context,
-            candidates[..direct_limit]
-                .iter()
-                .map(|candidate| retype_learning_key(candidate, reading, rejected)),
+            &candidates[..direct_limit],
+            rejected,
+            // History does not encode the live IT commit cache. Measure the
+            // neutral case here and exercise the domain guard in dispatch tests.
+            space.then_some(crate::dispatch::FirstSpace {
+                dictionary: self.dictionary,
+                recent_it: false,
+            }),
+            None,
         );
+        let learned = preference.learned;
         let index = preferred_candidate_index(
             candidates,
             reading,
             0,
             None,
-            learned,
+            preference,
             direct_limit,
             rejected,
         );
+        let index = if space
+            && rejected.is_none()
+            && learned.exact.is_none()
+            && learned.general.is_none()
+        {
+            trail
+                .and_then(|t| {
+                    crate::dispatch::contextual_suffix(
+                        self.dictionary,
+                        &t.0,
+                        reading,
+                        direct,
+                        left_context,
+                        index,
+                    )
+                })
+                .unwrap_or(index)
+        } else {
+            index
+        };
         let exact = learned.exact == Some(index);
         ReplayChoice {
             index,

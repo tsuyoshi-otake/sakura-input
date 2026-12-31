@@ -23,6 +23,10 @@
 
 use std::ops::RangeInclusive;
 
+use sakura_values::CANDIDATE_PAGE_SIZE;
+
+use super::super::{ConversionCandidate, Converter};
+
 /// 助動詞. Almost nothing starts with one (`た`, `な`), so it pays more.
 const AUXILIARY_IDS: RangeInclusive<u16> = 29..=267;
 /// Every 助詞.
@@ -75,6 +79,105 @@ pub(in crate::conversion) fn ordinal_prefix_cost(previous_right_id: u16, left_id
     } else {
         0
     }
+}
+
+impl Converter {
+    /// #495. Move at most one existing first-page row, after sorting and
+    /// pruning. Discounting every matching path displaced alternatives.
+    pub(in crate::conversion) fn prefer_initial_compound(&mut self, reading: &str) {
+        if self.open_end || self.initial_right_id != 0 {
+            return;
+        }
+        let demo = reading.strip_prefix("でも").and_then(demo_noun);
+        let gap = match demo {
+            Some(("用", _)) => 2_700, // で + 模様
+            Some(_) => 2_400,         // で + も or conjunction でも
+            None if reading.contains("てき") => 600,
+            None => return,
+        };
+        let len = self.candidates.len().min(CANDIDATE_PAGE_SIZE);
+        let page = &mut self.candidates[..len];
+        let Some(first) = page.first() else {
+            return;
+        };
+        if !first.path_evidence().is_system_only()
+            || page.iter().any(|c| c.path_evidence().user_edges != 0)
+        {
+            return;
+        }
+        let best = first.cost;
+        let target = page.iter().position(|candidate| {
+            candidate.cost <= best.saturating_add(gap)
+                && candidate.path_evidence().is_system_only()
+                && match demo {
+                    Some((noun, particle)) => candidate
+                        .text()
+                        .strip_prefix("デモ")
+                        .and_then(|s| s.strip_prefix(noun))
+                        .is_some_and(|s| s.starts_with(particle)),
+                    None => lexical_teki(reading, candidate),
+                }
+        });
+        if let Some(index) = target.filter(|&i| i != 0) {
+            page[index].cost = best.saturating_sub(1);
+            page[..=index].rotate_right(1);
+        }
+    }
+}
+
+/// A noun registered together with 的 beats an almost equally priced
+/// noun + standalone suffix (整理 + 的 vs 生理的). The displayed segment
+/// can also absorb な or に. Never count a split stem as a lexical word.
+fn lexical_teki(reading: &str, candidate: &ConversionCandidate) -> bool {
+    let Some(head) = candidate.segments().first() else {
+        return false;
+    };
+    if !contains(&COMMON_NOUN_IDS, head.left_id) {
+        return false;
+    }
+    let Some(kana) = reading.get(..usize::from(head.reading_end)) else {
+        return false;
+    };
+    let Some(text) = candidate.text().get(..usize::from(head.text_end)) else {
+        return false;
+    };
+    let suffix = match (head.word_count, head.right_id) {
+        (1, 2032) => "",
+        (2, 163) => "な",
+        (2, 327) => "に",
+        _ => return false,
+    };
+    text.strip_suffix(suffix).is_some_and(|s| s.ends_with('的'))
+        && kana
+            .strip_suffix(suffix)
+            .and_then(|s| s.strip_suffix("てき"))
+            .is_some_and(|stem| stem.chars().count() >= 3)
+}
+
+/// Require a complete compound head. Prefix matching alone would turn
+/// でも番組, でも様子 and でもどう頑張っても into demonstration terms.
+fn demo_noun(rest: &str) -> Option<(&'static str, &str)> {
+    [
+        ("さいと", "サイト"),
+        ("あぷり", "アプリ"),
+        ("もーど", "モード"),
+        ("ぺーじ", "ページ"),
+        ("でーた", "データ"),
+        ("かんきょう", "環境"),
+        ("がめん", "画面"),
+        ("どうが", "動画"),
+        ("えいぞう", "映像"),
+        ("ばん", "版"),
+        ("よう", "用"),
+    ]
+    .into_iter()
+    .find_map(|(kana, noun)| {
+        let tail = rest.strip_prefix(kana)?;
+        if noun == "用" && tail.starts_with('の') {
+            return Some((noun, "の"));
+        }
+        (tail.is_empty() || TRAILING_PARTICLES.contains(&tail)).then_some((noun, tail))
+    })
 }
 
 #[cfg(test)]

@@ -304,7 +304,18 @@ fn issue_481_scene_6_no_alternative_keeps_first() {
                 general: None,
             };
             assert_eq!(
-                preferred_candidate_index(&direct, READING, 0, None, learned, direct.len(), r1),
+                preferred_candidate_index(
+                    &direct,
+                    READING,
+                    0,
+                    None,
+                    InitialPreference {
+                        learned,
+                        dictionary_choice: None
+                    },
+                    direct.len(),
+                    r1
+                ),
                 0
             );
         })
@@ -460,6 +471,30 @@ fn issue_481_g3_scene_9_carried_rejection_skips_both() {
     convert_retype(&mut harness);
     assert_ne!(harness.out.preedit_text(), FIRST);
     assert_ne!(harness.out.preedit_text(), SECOND);
+}
+
+#[test]
+fn first_space_skips_erased_spelling_before_a_plain_kana_ending() {
+    let mut harness = Harness::new();
+    harness.commit("kana", FIRST);
+    type_word(
+        &mut harness.dispatcher,
+        harness.session,
+        "wo",
+        &mut harness.out,
+    );
+    harness.keys(&[named_key(KeyCode::Enter)]);
+    assert_eq!(harness.out.commit_text(), Some("を"));
+    harness.erase(3);
+    convert_retype(&mut harness);
+    assert_eq!(harness.out.preedit_text(), SECOND);
+    assert_eq!(
+        harness.out.to_output().candidates.expect("list").items[0].text,
+        FIRST
+    );
+    harness.keys(&[named_key(KeyCode::Enter)]);
+    assert_eq!(harness.out.commit_text(), Some(SECOND));
+    assert_ne!(harness.rejection(FIRST), Some(true));
 }
 
 #[test]
@@ -908,7 +943,7 @@ fn issue_487_any_change_to_the_conversion_forgets_the_auto_selection() {
         }),
         ("resize", |s| {
             assert!(!s.resize_focused_segment(true));
-            assert!(s.commits_retype_auto_selection(SECOND));
+            assert_eq!(s.auto_selection_for(SECOND), Some(AutoSelection::Retype));
             assert!(s.resize_focused_segment(false));
         }),
         ("segments", |s| {
@@ -919,10 +954,11 @@ fn issue_487_any_change_to_the_conversion_forgets_the_auto_selection() {
         ("new conversion", |s| s.begin_conversion(false, None)),
     ];
     let mut session = Session::new("editor.exe");
-    session.mark_retype_auto_selection(SECOND);
+    session.mark_auto_selection(SECOND, AutoSelection::Retype);
     session.set_segment_selection(0, 0);
-    assert!(
-        session.commits_retype_auto_selection(SECOND),
+    assert_eq!(
+        session.auto_selection_for(SECOND),
+        Some(AutoSelection::Retype),
         "rendering the same selection again changes nothing"
     );
     for (name, change) in changes {
@@ -932,10 +968,14 @@ fn issue_487_any_change_to_the_conversion_forgets_the_auto_selection() {
             reading_end: READING.len() as u16,
             ..ConversionSegment::default()
         }]));
-        session.mark_retype_auto_selection(SECOND);
-        assert!(session.commits_retype_auto_selection(SECOND), "{name}");
-        assert!(!session.commits_retype_auto_selection(FIRST), "{name}");
+        session.mark_auto_selection(SECOND, AutoSelection::Retype);
+        assert_eq!(
+            session.auto_selection_for(SECOND),
+            Some(AutoSelection::Retype),
+            "{name}"
+        );
+        assert_eq!(session.auto_selection_for(FIRST), None, "{name}");
         change(&mut session);
-        assert!(!session.commits_retype_auto_selection(SECOND), "{name}");
+        assert_eq!(session.auto_selection_for(SECOND), None, "{name}");
     }
 }

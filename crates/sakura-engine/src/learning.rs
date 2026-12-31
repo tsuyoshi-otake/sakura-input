@@ -22,7 +22,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sakura_ipc::{debug_trace, MAX_INSTANCES};
-use sakura_proto::{EngineTimingSite, FixedStr, MAX_PREEDIT_BYTES};
+use sakura_proto::{EngineTimingSite, FixedStr, CANDIDATE_PAGE_SIZE, MAX_PREEDIT_BYTES};
 pub use sakura_store::learning::{
     read_snapshot, LearningRecord, LearningSnapshot, LEARNING_FORMAT_VERSION,
     MAX_LEARNING_LOG_BYTES,
@@ -88,6 +88,15 @@ struct LearningKey {
     surface_len: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreferenceScope {
+    Ordinary,
+    FirstSpace,
+    // The dispatcher would promote a kanji spelling over an otherwise
+    // protected kana row. A prior conversion back to kana must stick.
+    PromotedKana,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PreferenceQuery {
     general: bool,
@@ -96,6 +105,7 @@ struct PreferenceQuery {
     reading_len: u16,
     day: u32,
     exact: bool,
+    scope: PreferenceScope,
 }
 
 struct PreferenceSelection<'a> {
@@ -149,6 +159,19 @@ impl LearningStrength {
 fn effective_learning_frequency(frequency: u32, last_seen_day: u32, day: u32) -> u32 {
     let half_lives = day.saturating_sub(last_seen_day) / LEARNING_HALF_LIFE_DAYS;
     frequency.checked_shr(half_lives).unwrap_or(0)
+}
+
+// A single confirmation can recover an ordinary Japanese spelling on the
+// first page only with the original reading and both connection IDs. Short
+// readings and isolated kanji have too many unrelated uses for this rule.
+fn reusable_spelling(reading: &str, surface: &str) -> bool {
+    reading.chars().nth(2).is_some()
+        && reading.chars().all(|c| matches!(c, 'ぁ'..='ゖ' | 'ー'))
+        && surface.chars().nth(1).is_some()
+        && surface.chars().any(|c| matches!(c, '一'..='鿿'))
+        && surface
+            .chars()
+            .all(|c| matches!(c, 'ぁ'..='ゖ' | 'ー' | '一'..='鿿' | '々'))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -370,6 +393,25 @@ impl Index {
         day: u32,
         rejections: Option<&RejectionTable>,
     ) -> LearningPreference {
+        self.select(
+            reading,
+            left_context,
+            candidates,
+            day,
+            rejections,
+            PreferenceScope::Ordinary,
+        )
+    }
+
+    fn select<'a>(
+        &self,
+        reading: &str,
+        left_context: u16,
+        candidates: impl IntoIterator<Item = (&'a str, u16)> + Clone,
+        day: u32,
+        rejections: Option<&RejectionTable>,
+        scope: PreferenceScope,
+    ) -> LearningPreference {
         let Ok(reading_len) = u16::try_from(reading.len()) else {
             return LearningPreference {
                 exact: None,
@@ -386,6 +428,7 @@ impl Index {
                 reading_len,
                 day,
                 exact: true,
+                scope,
             },
             reading,
             candidates.clone(),
@@ -400,6 +443,7 @@ impl Index {
                 reading_len,
                 day,
                 exact: false,
+                scope: PreferenceScope::Ordinary,
             },
             reading,
             candidates,
@@ -425,7 +469,11 @@ impl Index {
         let mut exact_conflict = false;
         let mut skipped_identity = 0u64;
         for (candidate_index, (surface, right_context)) in candidates.into_iter().enumerate() {
-            if surface == reading {
+            if surface == reading
+                && !(query.scope == PreferenceScope::PromotedKana
+                    && candidate_index == 0
+                    && right_context != 0)
+            {
                 skipped_identity = skipped_identity.saturating_add(1);
                 continue;
             }
@@ -478,7 +526,12 @@ impl Index {
             {
                 continue;
             }
-            if candidate_index > strength.maximum_candidate_index(query.exact) {
+            if candidate_index > strength.maximum_candidate_index(query.exact)
+                && !(query.scope != PreferenceScope::Ordinary
+                    && candidate_index < CANDIDATE_PAGE_SIZE
+                    && query.day.saturating_sub(slot.last_seen_day) < LEARNING_HALF_LIFE_DAYS
+                    && reusable_spelling(reading, surface))
+            {
                 continue;
             }
 
@@ -1331,6 +1384,28 @@ impl LearningService {
             candidates,
             self.today(),
             Some(&state.rejections),
+        )
+    }
+
+    pub(crate) fn first_space_preference<'a>(
+        &self,
+        reading: &str,
+        left_context: u16,
+        candidates: impl IntoIterator<Item = (&'a str, u16)> + Clone,
+        promote_kana: bool,
+    ) -> LearningPreference {
+        let state = self.lock_state();
+        state.index.select(
+            reading,
+            left_context,
+            candidates,
+            self.today(),
+            Some(&state.rejections),
+            if promote_kana {
+                PreferenceScope::PromotedKana
+            } else {
+                PreferenceScope::FirstSpace
+            },
         )
     }
 

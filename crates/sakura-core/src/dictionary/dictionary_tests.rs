@@ -271,6 +271,29 @@ fn writer_facing_aliases_remain_v1_and_entry_stays_compact() {
 }
 
 #[test]
+fn descendant_counts_distinguish_exhaustion_from_budget_and_visitor_stops() {
+    let image = v2_image(3, &[(0, 0), (2, 1)], false, false);
+    let d = Dictionary::parse(&image).unwrap();
+    let scan = |prefix, nodes, entries, keep_going| {
+        let mut seen = 0;
+        let complete = d
+            .scan_descendant_entries(prefix, nodes, entries, |_| {
+                seen += 1;
+                keep_going
+            })
+            .unwrap();
+        (complete, seen)
+    };
+    assert_eq!(scan("", 4, 4, true), (true, 3));
+    assert_eq!(scan("あ", 4, 4, true), (true, 0));
+    assert_eq!(scan("う", 4, 4, true), (true, 0));
+    assert_eq!(scan("", 1, 4, true), (false, 3));
+    assert_eq!(scan("", 4, 2, true), (false, 2));
+    assert_eq!(scan("", 4, 4, false), (false, 1));
+    assert_eq!(scan("", 0, 4, true), (false, 0));
+}
+
+#[test]
 fn v2_node_entry_surface_and_annotation_round_trip() {
     let image = v2_image(3, &[(0, 0), (2, 1)], false, false);
     let dictionary = Dictionary::parse(&image).expect("valid v2 fixture");

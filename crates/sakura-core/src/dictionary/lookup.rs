@@ -200,17 +200,31 @@ impl<'a> Dictionary<'a> {
         reading_prefix: &str,
         node_budget: usize,
         entry_budget: usize,
-        mut visit: impl FnMut(Entry) -> bool,
+        visit: impl FnMut(Entry) -> bool,
     ) -> Result<(), Error> {
+        self.scan_descendant_entries(reading_prefix, node_budget, entry_budget, visit)
+            .map(|_| ())
+    }
+
+    /// Like [`Self::visit_descendant_entries`], returning true only if the
+    /// entire subtree was exhausted. A budget stop or callback stop returns
+    /// false. Consumers comparing counts must discard an incomplete scan.
+    pub fn scan_descendant_entries(
+        &self,
+        reading_prefix: &str,
+        node_budget: usize,
+        entry_budget: usize,
+        mut visit: impl FnMut(Entry) -> bool,
+    ) -> Result<bool, Error> {
         if node_budget == 0 || entry_budget == 0 {
-            return Ok(());
+            return Ok(false);
         }
 
         let mut node_index = 0usize;
         for label in reading_prefix.chars() {
             let node = self.node(node_index)?;
             let Some(child) = self.find_child(node, label) else {
-                return Ok(());
+                return Ok(true);
             };
             node_index = child;
         }
@@ -252,11 +266,11 @@ impl<'a> Dictionary<'a> {
                     .ok_or(Error::BadTree)?;
                 for entry_index in node.value_start..end {
                     if visited_entries >= entry_budget {
-                        return Ok(());
+                        return Ok(false);
                     }
                     visited_entries += 1;
                     if !visit(self.entry(entry_index)?) {
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
                 continue;
@@ -281,7 +295,7 @@ impl<'a> Dictionary<'a> {
                 depth -= 1;
             }
         }
-        Ok(())
+        Ok(depth == 0)
     }
 
     /// Visits every entry marked for prediction together with its complete

@@ -17,6 +17,130 @@ fn erase(trail: &mut CorrectionTrail, chars: usize) {
 }
 
 #[test]
+fn a_counter_requires_an_adjacent_numeric_range() {
+    for (start, between, last, expected) in [
+        ("3階", "～", "5", Some('階')),
+        ("3階", "~", "5", Some('階')),
+        ("3階", "/", "5", Some('階')),
+        ("３階", "から", "５", Some('階')),
+        ("地階", "～", "5", None),
+        ("3階", "まで", "5", None),
+        ("3階", "～", "5人", None),
+    ] {
+        let mut trail = CorrectionTrail::default();
+        for text in [start, between, last] {
+            trail.commit(text, text, 0, 0);
+        }
+        assert_eq!(trail.repeated_unit(), expected);
+        trail.erase();
+        assert_eq!(trail.repeated_unit(), None);
+    }
+}
+
+#[test]
+fn partial_edits_require_a_local_boundary_and_never_reject_a_word() {
+    for (text, count, number) in [
+        ("3-", 1, true),
+        ("５月", 1, true),
+        ("32", 1, false),
+        ("A-", 1, false),
+        ("3-", 2, false),
+    ] {
+        let mut trail = CorrectionTrail::default();
+        trail.commit(text, text, 0, 0);
+        erase(&mut trail, count);
+        assert_eq!(trail.edited_number(), number);
+        trail.clear();
+        assert!(!trail.edited_number());
+    }
+    let mut trail = CorrectionTrail::default();
+    trail.commit("かいはつひよう", "開発費用", 0, L);
+    erase(&mut trail, 2);
+    let is_stem = |r: &str, t: &str| r == "かいはつ" && t == "開発";
+    assert_eq!(trail.edited_compound_start("ひ", is_stem), Some('費'));
+    assert_eq!(trail.edited_compound_start("か", is_stem), None);
+    assert_eq!(trail.edited_compound_start("よ", is_stem), None);
+    assert!(trail.retype_rejections("ひ").is_none());
+    assert!(trail.commit("ひ", "非", 0, 2636).is_none());
+    assert_eq!(trail.edited_compound_start("ひ", is_stem), None);
+}
+
+#[test]
+fn a_single_tail_edit_is_a_hint_only_and_cannot_reject_the_whole_commit() {
+    for (reading, text, right, suffix, expected) in [
+        ("しょきゅう", "初級", 1985, "きゅう", None),
+        ("さいこうきゅう", "最高級", 1985, "きゅう", Some('級')),
+        ("さいこうきゅう", "最高級", 1851, "きゅう", None),
+        ("かたかな", "カタカナ", 0, "な", Some('ナ')),
+        ("かたかな", "カタカナ", 0, "か", None),
+        ("かたかな", "カタカナ", 1851, "な", None),
+    ] {
+        let mut trail = CorrectionTrail::default();
+        trail.commit(reading, text, 0, right);
+        assert_eq!(trail.edited_ending(suffix), None);
+        trail.erase();
+        assert_eq!(trail.edited_ending(suffix), expected);
+        assert!(trail.retype_rejections(reading).is_none());
+        let mut deeper = trail.clone();
+        deeper.erase();
+        assert_eq!(deeper.edited_ending(suffix), None);
+        assert!(trail.commit(reading, "表記", 0, L).is_none());
+    }
+}
+
+#[test]
+fn retype_before_kana_requires_two_whole_adjacent_commits() {
+    for (reading, surface, right, accepted) in [
+        ("を", "を", 0, true),
+        ("には", "には", 0, true),
+        ("ですか", "ですか", 0, true),
+        ("を", "を", 379, false),
+        ("かな", "仮名", L, false),
+        ("は", "わ", 0, false),
+        ("の", "ノ", 0, false),
+        ("でしたら", "でしたら", 0, false),
+    ] {
+        let mut trail = CorrectionTrail::default();
+        trail.commit("しよう", "使用", 0, L);
+        trail.commit(reading, surface, L, right);
+        erase(&mut trail, surface.chars().count() + 1);
+        assert!(trail.retype_before_kana("しよう").is_none());
+        trail.erase();
+        assert!(trail.retype_before_kana("しよ").is_none());
+        assert!(trail.retype_rejections("しよう").is_none());
+        assert_eq!(
+            trail
+                .retype_before_kana("しよう")
+                .is_some_and(|r| r.contains("使用")),
+            accepted
+        );
+        trail.erase();
+        assert!(trail.retype_before_kana("しよう").is_none());
+    }
+}
+
+#[test]
+fn literal_stem_ends_at_an_edit_or_a_context_boundary() {
+    for (surface, right, expected) in [
+        ("AI", 0, true),
+        ("データ", 0, true),
+        ("データ", L, false),
+        ("10", 0, false),
+        ("A1", 0, false),
+        ("ABC ", 0, false),
+        ("ー", 0, false),
+    ] {
+        let mut trail = CorrectionTrail::default();
+        trail.commit(surface, surface, 0, right);
+        assert_eq!(trail.follows_literal_stem(), expected);
+        trail.erase();
+        assert!(!trail.follows_literal_stem());
+        trail.clear();
+        assert!(!trail.follows_literal_stem());
+    }
+}
+
+#[test]
 fn erasing_a_commit_and_retyping_another_surface_is_a_correction() {
     let mut trail = CorrectionTrail::default();
     assert_eq!(trail.commit("ずみ", "ズミ", L, 7), None);

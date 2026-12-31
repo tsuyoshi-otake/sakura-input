@@ -172,6 +172,54 @@ fn advanced_short_readings_do_not_gain_commit_history_authority() {
 }
 
 #[test]
+fn first_space_recalls_recent_exact_japanese_spellings_only_within_the_page() {
+    let mut index = Index::new();
+    let mut rows = [("仮", 9); CANDIDATE_PAGE_SIZE + 1];
+    rows[0] = ("期間", 9);
+    rows[CANDIDATE_PAGE_SIZE - 1] = ("帰還", 9);
+    index.learn(0, 9, "きかん", "帰還", 100, 1);
+    let choice = |rows, left, day| {
+        index.select("きかん", left, rows, day, None, PreferenceScope::FirstSpace)
+    };
+    assert_eq!(choice(rows, 0, 100).exact, Some(CANDIDATE_PAGE_SIZE - 1));
+    assert_eq!(choice(rows, 1, 100).exact, None);
+    assert_eq!(choice(rows, 1, 100).general, None);
+    assert_eq!(choice(rows, 0, 130).exact, None);
+    assert_eq!(index.preference("きかん", 0, rows, 100, None).exact, None);
+    rows[CANDIDATE_PAGE_SIZE - 1].1 = 10;
+    assert_eq!(choice(rows, 0, 100).exact, None);
+    rows[CANDIDATE_PAGE_SIZE] = ("帰還", 9);
+    assert_eq!(choice(rows, 0, 100).exact, None);
+
+    for (reading, spelling) in [
+        ("はし", "端"),
+        ("かんじ", "字"),
+        ("かなに", "カナに"),
+        ("aかな", "亜仮名"),
+        ("えるに", "L二"),
+    ] {
+        assert!(!reusable_spelling(reading, spelling));
+    }
+}
+
+#[test]
+fn first_space_kana_override_requires_a_converted_confirmation_with_matching_context() {
+    let mut index = Index::new();
+    let rows = [("いいですね", 423), ("良いですね", 423)];
+    let query = |index: &Index, scope| index.select("いいですね", 0, rows, 100, None, scope).exact;
+    index.learn(0, 423, "いいですね", "良いですね", 100, 1);
+    index.learn(0, 0, "いいですね", "いいですね", 100, 2);
+    index.learn(7, 423, "いいですね", "いいですね", 100, 3);
+    assert_eq!(query(&index, PreferenceScope::PromotedKana), Some(1));
+    index.learn(0, 423, "いいですね", "いいですね", 100, 4);
+    assert_eq!(query(&index, PreferenceScope::PromotedKana), Some(0));
+    assert_eq!(query(&index, PreferenceScope::FirstSpace), Some(1));
+    assert_eq!(query(&index, PreferenceScope::Ordinary), Some(1));
+    index.learn(0, 423, "いいですね", "良いですね", 100, 5);
+    assert_eq!(query(&index, PreferenceScope::PromotedKana), Some(1));
+}
+
+#[test]
 fn learning_strength_rejects_one_off_far_choices_and_decays_stale_context() {
     let mut index = Index::new();
     let candidates = [

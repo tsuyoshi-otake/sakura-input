@@ -1,10 +1,10 @@
 //! Counts-only experiment. No writes to the learning model or to user files.
 use super::{
-    CommitRow, KeyRow, PendingConversion, ReplayLearning, KEY_BACKSPACE, MODIFIER_ALT,
+    CommitRow, KeyRow, PendingConversion, ReplayLearning, ReplayTrail, KEY_BACKSPACE, MODIFIER_ALT,
     MODIFIER_CTRL, STATE_COMPOSING, STATE_CONVERTING, STATE_IDLE, STATE_PREDICTING,
 };
-use sakura_core::ConversionCandidate;
-use std::collections::BTreeMap;
+use sakura_core::{ConversionCandidate, Dictionary};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default)]
 pub(super) struct Audit {
@@ -15,6 +15,28 @@ pub(super) struct Audit {
     reproduced: usize,
     matched: usize,
     changed_matched: usize,
+    cold_all_match: usize,
+    cold_readings: BTreeSet<String>,
+    cold_readings_match: usize,
+    cold_words: usize,
+    cold_word_readings: BTreeSet<String>,
+    cold_word_readings_match: usize,
+    cold_match: usize,
+    cold_changed: usize,
+    cold_match_changed: usize,
+    changed_top15: usize,
+    matched_top15: usize,
+    untrained_matched_top15: usize,
+    deep: DeepMisses,
+    single_kanji: WordMatches,
+    proper_names: WordMatches,
+    missed_rank: [usize; 4],
+    // Analysis only. Neither these counts nor future commits influence
+    // selection. A spelling can be an error here and correct elsewhere.
+    cold_spellings: BTreeMap<(String, String), SpellingUse>,
+    untrained_all_match: usize,
+    untrained_match: usize,
+    untrained_match_changed: usize,
     whole: usize,
     partial: usize,
     aligned: usize,
@@ -22,6 +44,52 @@ pub(super) struct Audit {
     bypass: Comparison,
     promote: Comparison,
 }
+#[derive(Debug, Default)]
+struct SpellingUse {
+    committed: bool,
+    missed: usize,
+}
+
+/// Use the committed dictionary path to fix the cohort, independently of
+/// which spelling either policy chose. One-character names count as names.
+#[derive(Debug, Default)]
+struct WordMatches {
+    events: usize,
+    cold: usize,
+    with_edits: usize,
+}
+
+impl WordMatches {
+    fn record(&mut self, cold: bool, with_edits: bool) {
+        self.events += 1;
+        self.cold += usize::from(cold);
+        self.with_edits += usize::from(with_edits);
+    }
+}
+
+/// Decompose a missed rank 3..15 spelling relative to the selected word.
+/// The residual includes *all* path adjustments, not just BOS/EOS.
+#[derive(Debug, Default)]
+struct DeepMisses {
+    reversed: usize,
+    widened: usize,
+    unchanged: usize,
+    narrowed: usize,
+    unknown: usize,
+}
+
+impl DeepMisses {
+    fn record(&mut self, lexical_gap: Option<i64>, path_gap: i64) {
+        match lexical_gap {
+            None => self.unknown += 1,
+            Some(gap) if gap < 0 && path_gap >= 0 => self.reversed += 1,
+            Some(gap) if gap < path_gap => self.widened += 1,
+            Some(gap) if gap > path_gap => self.narrowed += 1,
+            Some(_) => self.unchanged += 1,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Comparison {
     scored: usize,
@@ -41,6 +109,127 @@ impl Comparison {
     }
 }
 impl Audit {
+    fn word_class(&mut self, text: &str, left_id: u16) -> Option<&mut WordMatches> {
+        if matches!(left_id, 1920..=1929) {
+            Some(&mut self.proper_names)
+        } else if text.len() == '字'.len_utf8()
+            && text.starts_with(|ch| matches!(ch, '一'..='鿿' | '々'))
+        {
+            Some(&mut self.single_kanji)
+        } else {
+            None
+        }
+    }
+
+    /// Keep grammatical carry on the full sample, but remove learning, cache
+    /// and retypes. Count the earliest event per reading separately in each
+    /// cohort so frequent repeats cannot hide the breadth of a change.
+    pub(super) fn cold_selection(
+        &mut self,
+        dictionary: &Dictionary<'_>,
+        unlearned: &ReplayLearning<'_>,
+        trail: &ReplayTrail,
+        commit: &CommitRow,
+        shown: &str,
+        candidates: &[ConversionCandidate],
+    ) {
+        let choice = unlearned.first_candidate(&commit.reading, commit.left_context, candidates);
+        let matched = candidates[choice.index].text() == commit.surface;
+        self.cold_all_match += usize::from(matched);
+        // Same sample, still no learning/cache. Keep only the observable
+        // edits and immediately preceding stem in this session.
+        let live = unlearned.first_candidate_with_trail(
+            &commit.reading,
+            commit.left_context,
+            candidates,
+            trail,
+        );
+        let hit = candidates[live.index].text() == commit.surface;
+        self.untrained_all_match += usize::from(hit);
+        // Same first 15 as the fixed homophone diagnostic, including
+        // words following a grammatical cue. No history text is emitted.
+        let target = candidates
+            .iter()
+            .take(15)
+            .find(|row| row.text() == commit.surface && row.system_entry_index().is_some());
+        if let Some(segment) = target.and_then(|row| row.segments().first()) {
+            if let Some(counts) = self.word_class(&commit.surface, segment.left_id) {
+                counts.record(matched, hit);
+            }
+        }
+        if self.cold_readings.insert(commit.reading.clone()) {
+            self.cold_readings_match += usize::from(matched);
+        }
+
+        // Isolated words are defined by the original display, commit and
+        // unchanged dictionary paths, independently of our new selection.
+        let kanji = |s: &str| !s.is_empty() && s.chars().all(|ch| matches!(ch, '一'..='鿿' | '々'));
+        if commit.left_context != 0
+            || !kanji(shown)
+            || !kanji(&commit.surface)
+            || candidates
+                .first()
+                .is_none_or(|row| row.system_entry_index().is_none())
+        {
+            return;
+        }
+        let Some(index) = candidates
+            .iter()
+            .position(|row| row.text() == commit.surface && row.system_entry_index().is_some())
+        else {
+            return;
+        };
+        if self.cold_word_readings.insert(commit.reading.clone()) {
+            self.cold_word_readings_match += usize::from(matched);
+        }
+        let changed = shown != commit.surface;
+        self.cold_spellings
+            .entry((commit.reading.clone(), commit.surface.clone()))
+            .or_default()
+            .committed = true;
+        if changed && index < 15 {
+            self.changed_top15 += 1;
+            self.matched_top15 += usize::from(matched);
+            self.untrained_matched_top15 += usize::from(hit);
+            if !matched && index >= 2 {
+                let selected = &candidates[choice.index];
+                let target = &candidates[index];
+                let cost = |row: &ConversionCandidate| {
+                    let id = row.system_entry_index()?;
+                    dictionary
+                        .entry_at(id as usize)
+                        .ok()
+                        .map(|e| i64::from(e.word_cost))
+                };
+                let gap = cost(target).zip(cost(selected)).map(|(a, b)| a - b);
+                self.deep
+                    .record(gap, target.cost.saturating_sub(selected.cost));
+            }
+        }
+        if changed && !matched {
+            let bucket = match index {
+                0 => 0,
+                1 => 1,
+                2..=6 => 2,
+                _ => 3,
+            };
+            self.missed_rank[bucket] += 1;
+            self.cold_spellings
+                .entry((
+                    commit.reading.clone(),
+                    candidates[choice.index].text().to_owned(),
+                ))
+                .or_default()
+                .missed += 1;
+        }
+        self.cold_words += 1;
+        self.cold_match += usize::from(matched);
+        self.cold_changed += usize::from(changed);
+        self.cold_match_changed += usize::from(changed && matched);
+        self.untrained_match += usize::from(hit);
+        self.untrained_match_changed += usize::from(changed && hit);
+    }
+
     /// Compare the learned selection with both the actual first display
     /// and the immediate commit. Neither is a label for user intent.
     pub(super) fn selection(&mut self, selected: &str, shown: &str, committed: &str) {
@@ -59,6 +248,59 @@ impl Audit {
             ("space-reproduced", self.reproduced),
             ("space-match-commit", self.matched),
             ("space-match-changed-commit", self.changed_matched),
+            ("space-cold-all-match", self.cold_all_match),
+            ("space-single-kanji", self.single_kanji.events),
+            ("space-cold-single-kanji-match", self.single_kanji.cold),
+            (
+                "space-untrained-single-kanji-match",
+                self.single_kanji.with_edits,
+            ),
+            ("space-proper-names", self.proper_names.events),
+            ("space-cold-proper-names-match", self.proper_names.cold),
+            (
+                "space-untrained-proper-names-match",
+                self.proper_names.with_edits,
+            ),
+            ("space-cold-readings", self.cold_readings.len()),
+            ("space-cold-readings-match", self.cold_readings_match),
+            ("space-cold-word-readings", self.cold_word_readings.len()),
+            (
+                "space-cold-word-readings-match",
+                self.cold_word_readings_match,
+            ),
+            ("space-cold-words", self.cold_words),
+            ("space-cold-match", self.cold_match),
+            ("space-cold-changed", self.cold_changed),
+            ("space-cold-match-changed", self.cold_match_changed),
+            ("space-cold-changed-top15", self.changed_top15),
+            ("space-cold-match-changed-top15", self.matched_top15),
+            (
+                "space-untrained-match-changed-top15",
+                self.untrained_matched_top15,
+            ),
+            ("space-cold-miss-3-15-reversed", self.deep.reversed),
+            ("space-cold-miss-3-15-widened", self.deep.widened),
+            ("space-cold-miss-3-15-unchanged", self.deep.unchanged),
+            ("space-cold-miss-3-15-narrowed", self.deep.narrowed),
+            ("space-cold-miss-3-15-unknown", self.deep.unknown),
+            ("space-cold-miss-rank-1", self.missed_rank[0]),
+            ("space-cold-miss-rank-2", self.missed_rank[1]),
+            ("space-cold-miss-rank-3-7", self.missed_rank[2]),
+            ("space-cold-miss-rank-8-plus", self.missed_rank[3]),
+            (
+                "space-cold-miss-used-elsewhere",
+                self.cold_spellings
+                    .values()
+                    .filter(|usage| usage.committed)
+                    .map(|usage| usage.missed)
+                    .sum(),
+            ),
+            ("space-untrained-all-match", self.untrained_all_match),
+            ("space-untrained-match", self.untrained_match),
+            (
+                "space-untrained-match-changed",
+                self.untrained_match_changed,
+            ),
             ("space-whole-retypes", self.whole),
             ("space-partial-retypes", self.partial),
             ("partial-aligned", self.aligned),
@@ -87,8 +329,8 @@ pub(super) struct Observation<'a> {
     pub pending: Option<&'a PendingConversion>,
     pub candidates: &'a [ConversionCandidate],
     pub retyping: bool,
-    pub learning: &'a ReplayLearning,
-    pub unlearned: &'a ReplayLearning,
+    pub learning: &'a ReplayLearning<'a>,
+    pub unlearned: &'a ReplayLearning<'a>,
 }
 
 #[derive(Debug)]
@@ -253,7 +495,7 @@ impl Original {
 impl Trial {
     fn compare(&self, audit: &mut Audit, obs: &Observation<'_>, shown: &str) {
         let c = obs.commit;
-        let choose = |model: &ReplayLearning| {
+        let choose = |model: &ReplayLearning<'_>| {
             model.first_candidate(&c.reading, c.left_context, obs.candidates)
         };
         let baseline = choose(obs.learning);
@@ -277,5 +519,42 @@ impl Trial {
         if self.explicit {
             audit.promote.score(kept, self.replacement == c.surface);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Audit, DeepMisses};
+
+    #[test]
+    fn one_character_name_belongs_to_only_one_cohort() {
+        let mut audit = Audit::default();
+        audit.word_class("林", 1923).unwrap().record(false, true);
+        audit.word_class("林", 1851).unwrap().record(true, true);
+        assert!(audit.word_class("林業", 1851).is_none());
+        assert!(audit.word_class("の", 433).is_none());
+        assert_eq!(audit.proper_names.events, 1);
+        assert_eq!(audit.proper_names.cold, 0);
+        assert_eq!(audit.proper_names.with_edits, 1);
+        assert_eq!(audit.single_kanji.events, 1);
+        assert_eq!(audit.single_kanji.cold, 1);
+    }
+
+    #[test]
+    fn each_cost_comparison_has_one_outcome() {
+        let mut counts = DeepMisses::default();
+        for lexical in [Some(-1), Some(0), Some(10), Some(11), None] {
+            counts.record(lexical, 10);
+        }
+        assert_eq!(
+            [
+                counts.reversed,
+                counts.widened,
+                counts.unchanged,
+                counts.narrowed,
+                counts.unknown
+            ],
+            [1; 5]
+        );
     }
 }

@@ -61,7 +61,7 @@ use sakura_proto::{
 use crate::ai_text::{AiTextService, Poll as AiPoll, StartError as AiStartError};
 use crate::candidate_projection::{CandidateProjection, PredictionOrder, ProjectionError};
 use crate::composition_fence::CompositionFence;
-use crate::correction::{Correction, RetypeRejections};
+use crate::correction::{Correction, CorrectionTrail, RetypeRejections};
 use crate::dictionary::{ConversionService, ConvertFailure};
 use crate::input_history::{clear_path, default_path, DiagName, InputHistoryService, ScopeClass};
 use crate::learning::{
@@ -70,7 +70,7 @@ use crate::learning::{
 use crate::long_conversion::LongConversionService;
 use crate::prediction::{PredictionCandidate, PredictionService, PredictionSource};
 use crate::session::{
-    scope_is_sensitive, text_hash, RawProvenanceState, RetainedSegment, Session,
+    scope_is_sensitive, text_hash, AutoSelection, RawProvenanceState, RetainedSegment, Session,
     SessionCrossCommitBridge, SessionTable, SpaceRows,
 };
 use crate::shift_ascii_space::{
@@ -78,6 +78,12 @@ use crate::shift_ascii_space::{
     ShiftAsciiConvertFacts,
 };
 use crate::ui;
+
+#[path = "space_collocation.rs"]
+mod space_collocation;
+
+#[path = "space_homophone.rs"]
+mod space_homophone;
 
 #[path = "space_nano.rs"]
 mod space_nano;
@@ -2425,12 +2431,17 @@ fn schedule_long_conversion(session_id: SessionId, session: &Session, services: 
     );
 }
 
+pub(crate) struct InitialPreference {
+    pub(crate) learned: LearningPreference,
+    dictionary_choice: Option<usize>,
+}
+
 pub(crate) fn preferred_candidate_index(
     candidates: &[ConversionCandidate],
     reading: &str,
     requested: i16,
     cached: Option<(u64, u16)>,
-    learned: LearningPreference,
+    preference: InitialPreference,
     direct_limit: usize,
     rejected: Option<RetypeRejections<'_>>,
 ) -> usize {
@@ -2438,6 +2449,7 @@ pub(crate) fn preferred_candidate_index(
         return 0;
     }
     if requested == 0 {
+        let learned = preference.learned;
         let direct_limit = direct_limit.min(candidates.len());
         let direct = &candidates[..direct_limit];
         // Apply the same initial-selection rule to both learned preferences
@@ -2467,7 +2479,7 @@ pub(crate) fn preferred_candidate_index(
             .exact
             .filter(|index| *index < direct.len())
             .filter(|index| candidate_preference_matches_context(direct, *index))
-            .filter(|index| direct[*index].text() != reading)
+            .filter(|index| *index == 0 || direct[*index].text() != reading)
             .filter(|index| !rejected.is_some_and(|r| r.contains(direct[*index].text())))
         {
             return initial(index);
@@ -2492,12 +2504,11 @@ pub(crate) fn preferred_candidate_index(
         {
             return initial(index);
         }
-        // Issue #448 / owner decision 2026-11-14: when the first row is the
-        // reading itself and every edge in it lives in the dictionary's
-        // particle / auxiliary class band (< 500), the reading is a
-        // function-word cluster whose correct answer is the hiragana
-        // spelling (ばかり, だけ, には, になって). Keep it instead of skipping
-        // to a rare homophone (バカリ, 担って).
+        if let Some(index) = preference.dictionary_choice {
+            return index;
+        }
+        // #448: keep function words in kana. A fused segment may have
+        // inherited its final particle's right ID from a longer phrase.
         if let Some(index) = direct.iter().position(|candidate| {
             candidate.text() != reading && !rejected.is_some_and(|r| r.contains(candidate.text()))
         }) {
@@ -2547,6 +2558,106 @@ fn protect_final_particle(
 /// Class 0 belongs to BOS / unset edges and must not count as function word.
 const FUNCTION_WORD_RIGHT_ID_MAX: u16 = 500;
 
+// Compare two analyses of a single bunsetsu, preserving the ending and
+// number of dictionary edges. Costs are on the pinned system-dictionary
+// scale. Same-class variants need a closer match to change a kana default.
+fn has_fused_kanji_spelling(first: &ConversionCandidate, other: &ConversionCandidate) -> bool {
+    const MAX_COST_GAP: i64 = 1_500;
+    const SAME_HEAD_COST_GAP: i64 = 500;
+    const ADVERBIAL_NOUN_GAP: i64 = 800;
+    let ([kana], [alt]) = (first.segments(), other.segments()) else {
+        return false;
+    };
+    let gap = other.cost.saturating_sub(first.cost);
+    if kana.word_count < 2
+        || kana.word_count != alt.word_count
+        || kana.right_id != alt.right_id
+        || !(0..=2_000).contains(&gap)
+        // Protect pronouns and interjections even when the last edge
+        // has hidden the head's right ID (そこへね, おはようございます).
+        || matches!(kana.left_id, 1899..=1908 | 2591..)
+        || !first.path_evidence().is_system_only()
+        || !other.path_evidence().is_system_only()
+        || !first
+            .text()
+            .chars()
+            .all(|ch| matches!(ch, 'ぁ'..='ゖ' | 'ー'))
+    {
+        return false;
+    }
+    let is_kanji = |ch: char| matches!(ch, '一'..='鿿' | '々');
+    let Some(start) = other.text().find(is_kanji) else {
+        return false;
+    };
+    let (prefix, tail) = other.text().split_at(start);
+    let Some(end) = tail.find(|ch| !is_kanji(ch)) else {
+        return false;
+    };
+    let Some(replaced) = first
+        .text()
+        .strip_prefix(prefix)
+        .and_then(|s| s.strip_suffix(&tail[end..]))
+    else {
+        return false;
+    };
+    let kana_count = replaced.chars().count();
+    let kanji_count = tail[..end].chars().count();
+    if kana_count < kanji_count {
+        return false;
+    }
+    // A single kanji can replace one kana in an inflected verb or
+    // adjective. Do not require a two-character contraction when the
+    // dictionary also agrees on the grammatical role of the stem.
+    if kana.word_count == 2 && !matches!(kana.right_id, 405..=433) {
+        let same_noun = kana.left_id == alt.left_id
+            && matches!(kana.left_id, 1841..=1898 | 1931..=1935)
+            && kana_count > kanji_count;
+        let adverbial_noun = matches!(kana.left_id, 2130..=2155)
+            && matches!(alt.left_id, 2158..=2189)
+            && kana_count > kanji_count
+            && gap <= ADVERBIAL_NOUN_GAP;
+        // The non-independent noun series has separate kana and kanji
+        // IDs. Require the same following case particle, never a final
+        // particle or a different segmentation.
+        let dependent_noun = matches!(kana.left_id, 2057..=2094)
+            && matches!(alt.left_id, 2102..=2129)
+            && matches!(kana.right_id, 368..=398)
+            && prefix.is_empty()
+            && kana_count > kanji_count
+            && gap <= SAME_HEAD_COST_GAP;
+        let verb = matches!(kana.left_id, 577..=856)
+            && matches!(alt.left_id, 577..=856)
+            && (kana_count >= kanji_count + 2
+                || (kana.left_id != alt.left_id && gap <= MAX_COST_GAP)
+                || (kana.left_id == alt.left_id
+                    && matches!(kana.right_id, 325 | 329..=343 | 391)
+                    && kanji_count == 1
+                    && kana_count == 1));
+        let adjective = matches!(kana.left_id, 2425..=2590)
+            && matches!(alt.left_id, 2425..=2590)
+            && kana.left_id != alt.left_id
+            && matches!(kana.right_id, 277..=325 | 329..=343);
+        if dependent_noun
+            || ((same_noun || adverbial_noun) && gap <= MAX_COST_GAP)
+            || (prefix.is_empty() && (verb || adjective))
+        {
+            return true;
+        }
+    }
+    if gap > MAX_COST_GAP || (kana.word_count == 2 && kana_count < kanji_count + 2) {
+        return false;
+    }
+    // With a common kana prefix the embedded word must consume at least
+    // two kana. Otherwise require a content-word analysis at both heads.
+    if !prefix.is_empty() {
+        kana_count >= 2
+    } else {
+        kana.left_id >= FUNCTION_WORD_RIGHT_ID_MAX
+            && alt.left_id >= FUNCTION_WORD_RIGHT_ID_MAX
+            && (kana.left_id != alt.left_id || gap < SAME_HEAD_COST_GAP)
+    }
+}
+
 // #505, #508. Only compare the actual skip target, after learning, cache
 // and retype exclusions. Class IDs refer to the pinned Mozc id.def.
 fn keep_lexical_kana(first: &ConversionCandidate, other: &ConversionCandidate) -> bool {
@@ -2564,6 +2675,17 @@ fn keep_lexical_kana(first: &ConversionCandidate, other: &ConversionCandidate) -
         return false;
     }
     match first.segments() {
+        // #488. The cheapest よ after a particle can be the kana stem
+        // (2395), not the final particle (430). Skipping the reading then
+        // replaces only that stem with 良. Keep unrelated changes eligible.
+        [.., particle, last]
+            if (268..=432).contains(&particle.right_id)
+                && last.right_id == 2395
+                && first.text().get(usize::from(last.text_start)..) == Some("よ")
+                && other.text().strip_suffix('良') == first.text().strip_suffix('よ') =>
+        {
+            true
+        }
         [s] if first.system_entry_index().is_some() && s.right_id == I_ADJECTIVE => {
             // しぶとい vs し + 太い. Keep skipping to a whole word like 凄い.
             other.segments().len() > 1 || other.segments().iter().any(|s| s.word_count > 1)
@@ -2623,7 +2745,7 @@ fn has_authoritative_candidate_preference(
     if learned.exact.is_some_and(|index| {
         index < direct.len()
             && candidate_preference_matches_context(direct, index)
-            && direct[index].text() != reading
+            && (index == 0 || direct[index].text() != reading)
             && !rejected.is_some_and(|r| r.contains(direct[index].text()))
     }) || learned.general.is_some_and(|index| {
         index < direct.len()
@@ -2642,6 +2764,75 @@ fn has_authoritative_candidate_preference(
                 && !rejected.is_some_and(|r| r.contains(candidate.text()))
         })
     })
+}
+
+fn ordinary_page(direct: &[ConversionCandidate]) -> bool {
+    !direct
+        .iter()
+        .take(CANDIDATE_PAGE_SIZE)
+        .any(|row| row.path_evidence().user_edges != 0 || row.was_cross_commit_rescored())
+}
+
+pub(crate) fn contextual_suffix(
+    dictionary: &sakura_core::Dictionary<'_>,
+    trail: &CorrectionTrail,
+    reading: &str,
+    direct: &[ConversionCandidate],
+    left_context: u16,
+    preferred: usize,
+) -> Option<usize> {
+    if left_context != 0 || !ordinary_page(direct) {
+        return None;
+    }
+    let page = &direct[..direct.len().min(CANDIDATE_PAGE_SIZE)];
+    let index = if let Some(unit) = trail.repeated_unit() {
+        space_homophone::counter(page, unit)
+    } else if trail.edited_number() {
+        space_homophone::numeric_suffix(page)
+    } else if let Some(start) = trail.edited_compound_start(reading, |r, t| {
+        space_homophone::matches_stem(dictionary, r, t)
+    }) {
+        space_homophone::compound_prefix(dictionary, reading, page, start)
+    } else if let Some(end) = trail.edited_ending(reading) {
+        space_homophone::replacement(dictionary, reading, page, end)
+    } else if preferred == 0 && trail.follows_literal_stem() {
+        space_homophone::stem_suffix(dictionary, reading, page)
+    } else {
+        None
+    };
+    index.filter(|&i| i != preferred)
+}
+
+/// A separately confirmed kana ending can obscure a spelling correction.
+/// For this extension require the erased word and a distinct kanji spelling
+/// on the normal page. A repair, a name suggestion or a kana fallback alone
+/// does not establish an alternative homophone.
+pub(crate) fn initial_rejections<'a>(
+    trail: &'a CorrectionTrail,
+    reading: &str,
+    direct: &[ConversionCandidate],
+    first_space: bool,
+) -> Option<RetypeRejections<'a>> {
+    let rejected = trail.retype_rejections(reading).or_else(|| {
+        if !first_space {
+            return None;
+        }
+        let reject = trail.retype_before_kana(reading)?;
+        let page = &direct[..direct.len().min(CANDIDATE_PAGE_SIZE)];
+        if !ordinary_page(page) || !page.iter().any(|row| reject.contains(row.text())) {
+            return None;
+        }
+        let other = page
+            .iter()
+            .find(|row| row.text() != reading && !reject.contains(row.text()))?;
+        (other.system_entry_index().is_some()
+            && other
+                .text()
+                .chars()
+                .all(|c| matches!(c, '一'..='鿿' | '々')))
+        .then_some(reject)
+    });
+    usable_retype_rejections(direct, reading, direct.len(), rejected)
 }
 
 /// R1 is inactive if it cannot leave a non-identity direct candidate.
@@ -2894,10 +3085,21 @@ fn candidate_meta(
 fn session_cross_commit_bridge(
     reading: &str,
     surface: &str,
-    tail: CommitBridgeTail,
+    meta: CommitSegmentMeta,
 ) -> Option<SessionCrossCommitBridge> {
+    let tail = meta.bridge_tail?;
     let tail_reading = reading.get(usize::from(tail.reading_start)..)?;
     let tail_surface = surface.get(usize::from(tail.text_start)..)?;
+    if tail_reading == tail_surface && tail.reading_start != 0 {
+        if let Some(phrase) = SessionCrossCommitBridge::with_particle(
+            reading.strip_suffix(tail_reading)?,
+            surface.strip_suffix(tail_surface)?,
+            tail_reading,
+            meta.right_id,
+        ) {
+            return Some(phrase);
+        }
+    }
     SessionCrossCommitBridge::new(
         tail_reading,
         tail_surface,
@@ -2954,7 +3156,7 @@ fn record_learning(
         // user changing the conversion, is the engine's choice. It may only
         // be what the user did not notice, so it rejects nothing; the trail
         // still remembers it for a retype that follows.
-        correction.filter(|_| !session.commits_retype_auto_selection(surface))
+        correction.filter(|_| session.auto_selection_for(surface).is_none())
     } else {
         session.correction_trail_mut().clear();
         None
@@ -3096,8 +3298,107 @@ pub(crate) fn candidate_learning_key(candidate: &ConversionCandidate) -> (&str, 
     )
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FirstSpace<'a> {
+    pub(crate) dictionary: &'a sakura_core::Dictionary<'a>,
+    pub(crate) recent_it: bool,
+}
+
+/// Production and history replay must apply the same first-Space bounds.
+pub(crate) fn initial_preference(
+    service: Option<&LearningService>,
+    reading: &str,
+    left_context: u16,
+    direct: &[ConversionCandidate],
+    rejected: Option<RetypeRejections<'_>>,
+    first_space: Option<FirstSpace<'_>>,
+    cached: Option<(u64, u16)>,
+) -> InitialPreference {
+    let ordinary = first_space.is_some() && ordinary_page(direct);
+    let eligible = ordinary && rejected.is_none();
+    let fused = eligible
+        && matches!(direct, [first, next, ..] if first.text() == reading
+            && matches!(first.segments(), [s] if (1..FUNCTION_WORD_RIGHT_ID_MAX).contains(&s.right_id))
+            && has_fused_kanji_spelling(first, next));
+    let second = eligible
+        && first_space.is_some_and(|context| {
+            space_homophone::attested_second(context.dictionary, reading, direct, left_context)
+        });
+    let form = first_space
+        .filter(|_| eligible && !fused && !second && cached.is_none())
+        .and_then(|context| {
+            space_homophone::word_form(
+                context.dictionary,
+                reading,
+                &direct[..direct.len().min(CANDIDATE_PAGE_SIZE)],
+                left_context,
+            )
+        });
+    let promote_kana = fused || ((second || form.is_some()) && direct[0].text() == reading);
+    let learned = if let Some(service) = service {
+        let keys = direct
+            .iter()
+            .map(|candidate| retype_learning_key(candidate, reading, rejected));
+        // The cache normally ignores the unchanged reading. After a user
+        // switches back to kana, still compare that exact confirmation with
+        // older kanji choices. An unconverted Enter alone has no right ID.
+        let cached_kana = promote_kana
+            && cached.is_some_and(|(hash, len)| {
+                usize::from(len) == reading.len() && hash == text_hash(reading)
+            });
+        if eligible && (cached.is_none() || cached_kana) {
+            service.first_space_preference(reading, left_context, keys, promote_kana)
+        } else {
+            service.preference(reading, left_context, keys)
+        }
+    } else {
+        LearningPreference {
+            exact: None,
+            general: None,
+        }
+    };
+    let dictionary_choice = first_space.and_then(|context| {
+        let dictionary = context.dictionary;
+        if !ordinary || (cached.is_some() && rejected.is_none()) {
+            return None;
+        }
+        if fused {
+            return (!keep_lexical_kana(&direct[0], &direct[1])).then_some(1);
+        }
+        if learned.exact.is_some() || learned.general.is_some() {
+            return None;
+        }
+        if second {
+            return Some(1);
+        }
+        if let Some(reject) = rejected {
+            let page = &direct[..direct.len().min(CANDIDATE_PAGE_SIZE)];
+            if page.first().is_some_and(|row| reject.contains(row.text())) {
+                if let Some(i) = space_homophone::name_variant(page)
+                    .filter(|&i| !reject.contains(page[i].text()))
+                {
+                    return Some(i);
+                }
+            }
+        }
+        space_homophone::selection(dictionary, reading, direct, left_context)
+            .or(form)
+            .or_else(|| {
+                if left_context != 0 || rejected.is_some() {
+                    return None;
+                }
+                space_homophone::isolated_noun(dictionary, reading, direct, context.recent_it)
+            })
+            .filter(|&i| !rejected.is_some_and(|r| r.contains(direct[i].text())))
+    });
+    InitialPreference {
+        learned,
+        dictionary_choice,
+    }
+}
+
 /// Preserve candidate indexes and learning's index gates while excluding R1 surfaces.
-pub(crate) fn retype_learning_key<'a>(
+fn retype_learning_key<'a>(
     candidate: &'a ConversionCandidate,
     reading: &'a str,
     rejected: Option<RetypeRejections<'_>>,
@@ -3125,18 +3426,19 @@ enum CommitContext {
 /// conversion (#273). The committed text never changes: only a lexical
 /// candidate that spells exactly `surface` may lend its last right id.
 /// Probe, a sensitive scope, no service, a busy pool, or no such candidate
-/// returns 0, which retires the carried context as before.
-fn plain_commit_right_id(
+/// returns (0, None), which retires the carried context as before. A
+/// separately confirmed system particle can complete the prior lexical cue.
+fn plain_commit_context(
     session: &Session,
     conversion: Option<&ConversionService>,
     policy: ExecutionPolicy,
     surface: &str,
-) -> u16 {
+) -> (u16, Option<SessionCrossCommitBridge>) {
     let Some(service) = conversion else {
-        return 0;
+        return (0, None);
     };
     if !policy.allows_dictionary_conversion() || scope_is_sensitive(session.scope) {
-        return 0;
+        return (0, None);
     }
     let options = conversion_options(session, session.carry_right_id(), None);
     with_session_candidates(
@@ -3156,10 +3458,30 @@ fn plain_commit_right_id(
                                 | CandidateEvidence::CompositeLexical
                         )
                 })
-                .map_or(0, |candidate| candidate_learning_key(candidate).1)
+                .map_or((0, None), |candidate| {
+                    let right_id = candidate_learning_key(candidate).1;
+                    let phrase = session.cross_commit_bridge().and_then(|previous| {
+                        if candidate.evidence_class() != CandidateEvidence::ExactSystem
+                            || surface != session.preedit.as_str()
+                        {
+                            return None;
+                        }
+                        SessionCrossCommitBridge::with_particle(
+                            previous.tail_reading,
+                            previous.tail_surface,
+                            surface,
+                            space_collocation::particle_class(
+                                &service.dictionary(),
+                                surface,
+                                right_id,
+                            )?,
+                        )
+                    });
+                    (right_id, phrase)
+                })
         },
     )
-    .unwrap_or(0)
+    .unwrap_or((0, None))
 }
 
 /// Returns whether an action is allowed to leave normal Direct mode.
@@ -5553,9 +5875,11 @@ fn commit_converted_segments(
             if index + 1 == count
                 && scratch.as_str()[segment_output_start..] == *override_candidate.text
             {
-                next_cross_commit_bridge = override_candidate.meta.bridge_tail.and_then(|tail| {
-                    session_cross_commit_bridge(reading, override_candidate.text, tail)
-                });
+                next_cross_commit_bridge = session_cross_commit_bridge(
+                    reading,
+                    override_candidate.text,
+                    override_candidate.meta,
+                );
             }
             continue;
         }
@@ -5642,9 +5966,8 @@ fn commit_converted_segments(
                 if index + 1 == count
                     && scratch.as_str()[segment_output_start..] == *selected_surface.as_str()
                 {
-                    next_cross_commit_bridge = meta.bridge_tail.and_then(|tail| {
-                        session_cross_commit_bridge(reading, selected_surface.as_str(), tail)
-                    });
+                    next_cross_commit_bridge =
+                        session_cross_commit_bridge(reading, selected_surface.as_str(), meta);
                 }
             }
             Ok(Err(overflow)) => return Err(overflow),
@@ -5662,18 +5985,24 @@ fn commit_converted_segments(
     // real store on this machine had `と` biased towards `ﾄ` after three such
     // commits. The commit still reaches the developer input history, which is a
     // faithful record of what happened, but never the learning store.
+    // A collocation is evidence about the noun and particle, neither of
+    // which is part of the learning key or the reading-only session cache.
+    // Otherwise 写真を撮る teaches 魚を撮る on the very next conversion.
+    let contextual =
+        session.auto_selection_for(scratch.as_str()) == Some(AutoSelection::Collocation);
     let reading = session.preedit.clone();
     record_learning(
         session,
         learning,
-        !(transformed || synthetic_exact_committed),
+        !(transformed || synthetic_exact_committed || contextual),
         input_history,
         policy,
         scratch.as_str(),
         context_right_id,
         reading.as_str(),
     );
-    if raw_repair_committed
+    if contextual
+        || raw_repair_committed
         || synthetic_exact_committed
         || (selected_raw_repair_at_start && transformed)
     {
@@ -5815,9 +6144,9 @@ fn begin_conversion(
     let mut chosen_selection = initial_selection;
     let mut prediction_order = PredictionOrder::default();
     let mut invalid_mapping = false;
-    // Set when R1 (#481) chose the selection: `scratch` then holds the
-    // selected surface exactly as the commit path spells it (#487).
-    let mut retype_auto_selection = false;
+    // For automatic selections, scratch holds the surface exactly as the
+    // commit path spells it (#487).
+    let mut auto_selection = None;
     scratch.clear();
     let initialized = conversion.and_then(|service| {
         match with_session_raw_conversion(
@@ -5871,50 +6200,44 @@ fn begin_conversion(
                 let preserve_exact_initial = (literal_policy != LiteralPolicy::Ranked
                     || punctuation_family)
                     && initial_selection == 0;
+                let first_space = trigger.is_space
+                    && !preserve_exact_initial
+                    && initial_selection == 0
+                    && raw_repair_plans.is_empty()
+                    && input_class == ConversionInputClass::Ordinary
+                    && session.mode == Mode::Hiragana;
                 let rejected = if initial_selection == 0 && !preserve_exact_initial {
-                    usable_retype_rejections(
-                        candidates,
+                    initial_rejections(
+                        session.correction_trail(),
                         session.preedit.as_str(),
-                        direct_limit,
-                        session
-                            .correction_trail()
-                            .retype_rejections(session.preedit.as_str()),
+                        &candidates[..direct_limit],
+                        first_space,
                     )
                 } else {
                     None
                 };
-                let learned = if preserve_exact_initial {
-                    LearningPreference {
-                        exact: None,
-                        general: None,
-                    }
-                } else {
-                    learning.map_or(
-                        LearningPreference {
-                            exact: None,
-                            general: None,
-                        },
-                        |service| {
-                            service.preference(
-                                session.preedit.as_str(),
-                                initial_context,
-                                candidates[..direct_limit].iter().map(|candidate| {
-                                    retype_learning_key(
-                                        candidate,
-                                        session.preedit.as_str(),
-                                        rejected,
-                                    )
-                                }),
-                            )
-                        },
-                    )
-                };
+                let preference = initial_preference(
+                    if preserve_exact_initial {
+                        None
+                    } else {
+                        learning
+                    },
+                    session.preedit.as_str(),
+                    initial_context,
+                    &candidates[..direct_limit],
+                    rejected,
+                    first_space.then_some(FirstSpace {
+                        dictionary: &service.dictionary(),
+                        recent_it: session.domain_it_ratio_per_mille() != 0,
+                    }),
+                    cached,
+                );
                 let authoritative = has_authoritative_candidate_preference(
                     candidates,
                     session.preedit.as_str(),
                     initial_selection,
                     cached,
-                    learned,
+                    preference.learned,
                     direct_limit,
                     rejected,
                 );
@@ -5923,12 +6246,45 @@ fn begin_conversion(
                     session.preedit.as_str(),
                     initial_selection,
                     cached,
-                    learned,
+                    preference,
                     direct_limit,
                     rejected,
                 );
+                let collocation = if first_space && !authoritative && rejected.is_none() {
+                    session
+                        .collocation_prefix()
+                        .and_then(|prefix| {
+                            space_collocation::selection(
+                                &service.dictionary(),
+                                prefix,
+                                session.preedit.as_str(),
+                                &candidates[..direct_limit],
+                                preferred,
+                            )
+                        })
+                        .or_else(|| {
+                            if !session.association_enabled
+                                || !session.scope_classified()
+                                || session.scope() != InputScope::Normal
+                            {
+                                return None;
+                            }
+                            contextual_suffix(
+                                &service.dictionary(),
+                                session.correction_trail(),
+                                session.preedit.as_str(),
+                                &candidates[..direct_limit],
+                                initial_context,
+                                preferred,
+                            )
+                        })
+                } else {
+                    None
+                };
                 let mut selected = if preserve_exact_initial {
                     0
+                } else if let Some(index) = collocation {
+                    index
                 } else if !authoritative {
                     long_conversion
                         .filter(|_| {
@@ -6012,8 +6368,15 @@ fn begin_conversion(
                 if selected_surface.push_str(candidate.text()).is_err() {
                     return false;
                 }
-                retype_auto_selection = rejected.is_some()
-                    && append_candidate_surface(
+                let source = if rejected.is_some() {
+                    Some(AutoSelection::Retype)
+                } else if collocation.is_some() && raw_selected != preferred {
+                    Some(AutoSelection::Collocation)
+                } else {
+                    None
+                };
+                auto_selection = source.filter(|_| {
+                    append_candidate_surface(
                         candidate,
                         "",
                         SegmentTransform::None,
@@ -6022,7 +6385,8 @@ fn begin_conversion(
                         session.mode,
                         scratch,
                     )
-                    .is_ok();
+                    .is_ok()
+                });
                 // A registered single-character reading is one selectable
                 // unit. Splitting e.g. まいくろりっとる into several segments
                 // hides its whole-reading tail from every focused list.
@@ -6117,8 +6481,8 @@ fn begin_conversion(
         for (index, selection) in selections.into_iter().enumerate().take(segments.len()) {
             session.set_segment_selection(index, selection);
         }
-        if retype_auto_selection {
-            session.mark_retype_auto_selection(scratch.as_str());
+        if let Some(source) = auto_selection {
+            session.mark_auto_selection(scratch.as_str(), source);
         }
     } else {
         session.cancel_conversion();
@@ -6680,13 +7044,13 @@ fn commit_pending(
         if bypass_learning {
             session.record_current_commit_without_cache(scratch.as_str(), 0, 0, 0);
         } else {
-            let right_id = match context {
+            let (right_id, bridge) = match context {
                 CommitContext::Recover => {
-                    plain_commit_right_id(session, conversion, policy, scratch.as_str())
+                    plain_commit_context(session, conversion, policy, scratch.as_str())
                 }
-                CommitContext::Retire => 0,
+                CommitContext::Retire => (0, None),
             };
-            session.record_current_commit(scratch.as_str(), right_id, 0, 0);
+            session.record_current_commit_with_bridge(scratch.as_str(), right_id, 0, 0, bridge);
         }
     }
     session.reset();
