@@ -369,6 +369,60 @@ fn first_space_homophone_scan_selects_without_allocating_or_reordering() {
     assert_eq!(out.preedit_text(), "回復薬");
 }
 
+#[cfg(feature = "replay-eval")]
+#[test]
+fn first_space_compound_lookup_allocates_nothing() {
+    use sakura_engine::replay_eval::{ReplayCommit, ReplayLearning, ReplayTrail};
+    let entries = parse_entries(
+        "compound.tsv",
+        "# license: MIT\n\
+         reading\tsurface\tleft_id\tright_id\tword_cost\tprediction_cost\tflags\tannotation\n\
+         あんぜん\t安全\t1851\t1851\t1000\t-\t\t\n\
+         せい\t製\t1851\t1851\t1000\t-\t\t\n\
+         せい\t性\t1851\t1851\t1500\t-\t\t\n\
+         あんぜんせい\t安全性\t1851\t1851\t1200\t-\t\t\n",
+    )
+    .unwrap();
+    let matrix = parse_connection(
+        "compound-matrix.tsv",
+        "# license: MIT\nclasses\t1852\ndefault\t0\n",
+        false,
+    )
+    .unwrap();
+    let bytes = compile(&entries, &matrix).unwrap();
+    let dictionary = sakura_core::Dictionary::parse(&bytes).unwrap();
+    let model = ReplayLearning::new(false, &dictionary);
+    let mut trail = ReplayTrail::default();
+    let _ = trail.commit(ReplayCommit {
+        reading: "あんぜん",
+        surface: "安全",
+        left_context: 0,
+        right_context: 1851,
+    });
+    // Isolate shared initial selection from input repair and learning writes.
+    let mut converter = sakura_core::Converter::new();
+    let page = converter
+        .convert(
+            &dictionary,
+            "せい",
+            ConversionOptions {
+                initial_right_id: 1851,
+                skip_input_repair: true,
+                ..ConversionOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        page[model.first_candidate("せい", 1851, page).index].text(),
+        "製"
+    );
+    let observed = allocations(|| {
+        let selected = model.first_candidate_with_trail("せい", 1851, page, &trail);
+        assert_eq!(page[selected.index].text(), "性");
+    });
+    assert_eq!(observed, 0);
+}
+
 fn convert_without_allocating(service: Arc<ConversionService>, romaji: &str) -> OutputBuf {
     let mut dispatcher = Dispatcher::new_with_conversion(service).expect("shipped defaults");
     let mut out = OutputBuf::new();

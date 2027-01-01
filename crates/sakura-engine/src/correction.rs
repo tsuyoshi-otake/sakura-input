@@ -175,6 +175,25 @@ pub(crate) struct CorrectionTrail {
 }
 
 impl CorrectionTrail {
+    /// An intact adjacent commit only. A plain Enter records right ID 0
+    /// even when the dispatcher recovers a grammatical connection later.
+    /// Such kana can supply a script cue, never a compound's kanji stem.
+    pub(crate) fn adjacent_commit(&self, left: u16) -> Option<(&str, &str)> {
+        if left == 0 || self.erase_overflow != 0 || self.standing != self.len {
+            return None;
+        }
+        let last = self.entries[..usize::from(self.len)].last()?;
+        let plain_kana = last.right_context == 0
+            && last.reading == last.surface
+            && last
+                .surface
+                .as_str()
+                .chars()
+                .all(|c| matches!(c, 'ぁ'..='ゖ' | 'ー'));
+        (last.tracked && (last.right_context == left || plain_kana))
+            .then_some((last.reading.as_str(), last.surface.as_str()))
+    }
+
     /// Only a local, partial edit. Never use this to reject a conversion,
     /// learn a spelling, or infer adjacency beyond the last tracked commit.
     fn partial_edit(&self) -> Option<(&TrailEntry, &str, &str)> {

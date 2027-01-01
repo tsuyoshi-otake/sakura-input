@@ -14,6 +14,11 @@ mod noun_rank;
 #[path = "space_word_form.rs"]
 mod word_form;
 
+#[path = "space_adjacent.rs"]
+mod adjacent;
+
+pub(super) use adjacent::selection as adjacent_selection;
+
 pub(super) use noun_rank::isolated_noun;
 pub(super) use word_form::selection as word_form;
 

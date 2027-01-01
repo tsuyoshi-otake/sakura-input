@@ -1962,6 +1962,135 @@ fn first_space_on_an_erased_name_keeps_the_shape_of_the_spelling() {
 
 #[test]
 #[ignore = "needs the built system dictionary"]
+fn first_space_keeps_conversational_kana_across_a_clause_boundary() {
+    let service = open_conversion();
+    for (head, confirmed, tail, expected) in [
+        ("soreyori", "それより", "iinnda", "いいんだ"),
+        ("soredemo", "それでも", "iinndakedo", "いいんだけど"),
+        ("jikannga", "時間が", "dekinainara", "できないなら"),
+        ("jikannga", "時間が", "dekitane", "出来たね"),
+    ] {
+        let mut dispatcher =
+            Dispatcher::new_with_services(service.clone(), Arc::new(LearningService::memory()))
+                .unwrap();
+        let session = create_normal_session(&mut dispatcher, "clause.exe");
+        // The conjunction is confirmed literally. Space here also invokes
+        // input repair for the head, unrelated to selection of the tail.
+        if confirmed.chars().all(|c| matches!(c, 'ぁ'..='ゖ')) {
+            type_romaji(&mut dispatcher, session, head);
+            assert_eq!(
+                send_key(&mut dispatcher, session, enter_key()).commit_text(),
+                Some(confirmed)
+            );
+        } else {
+            assert_eq!(
+                commit_converted_romaji(&mut dispatcher, session, head),
+                confirmed
+            );
+        }
+        assert_eq!(
+            issue_335_top_text(&mut dispatcher, session, tail),
+            expected,
+            "{confirmed}"
+        );
+        assert_eq!(
+            send_key(&mut dispatcher, session, enter_key()).commit_text(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn first_space_completes_a_dictionary_word_without_changing_the_page() {
+    let service = open_conversion();
+    for (head, confirmed, tail, raw, wanted) in [
+        ("kennkyuu", "研究", "sho", "書", "所"),
+        ("keisatsu", "警察", "sho", "書", "署"),
+        ("tosho", "図書", "kann", "感", "館"),
+        ("shinnbunn", "新聞", "shi", "し", "紙"),
+        ("jidou", "自動", "sha", "者", "車"),
+        ("shuppann", "出版", "sha", "者", "社"),
+        ("kuu", "空", "kou", "校", "港"),
+        // Competing dictionary words exist. Do not guess 家 or 科.
+        ("onngaku", "音楽", "ka", "化", "化"),
+    ] {
+        let mut dispatcher =
+            Dispatcher::new_with_services(service.clone(), Arc::new(LearningService::memory()))
+                .unwrap();
+        let session = create_normal_session(&mut dispatcher, "compound.exe");
+        assert_eq!(
+            commit_converted_romaji(&mut dispatcher, session, head),
+            confirmed
+        );
+        type_romaji(&mut dispatcher, session, tail);
+        let shown = send_key(&mut dispatcher, session, space_key());
+        assert_eq!(candidate_surfaces(&shown)[0], raw, "{confirmed}");
+        assert_eq!(shown.preedit_text(), wanted, "{confirmed}");
+        assert_eq!(
+            send_key(&mut dispatcher, session, enter_key()).commit_text(),
+            Some(wanted)
+        );
+        if tail == "sha" {
+            send_key(&mut dispatcher, session, issue_335_right_key());
+            assert_eq!(issue_335_top_text(&mut dispatcher, session, tail), "者");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
+fn first_space_compound_respects_the_session_and_explicit_choice() {
+    let service = open_conversion();
+    for (association_enabled, learn, expected) in [
+        (false, false, "書"),
+        (true, false, "所"),
+        (true, true, "書"),
+    ] {
+        let learning = Arc::new(LearningService::memory());
+        if learn {
+            let right = service
+                .with_candidates("しょ", ConversionOptions::default(), |rows| {
+                    rows.iter()
+                        .find(|row| row.text() == "書")
+                        .unwrap()
+                        .segments()
+                        .last()
+                        .unwrap()
+                        .right_id
+                })
+                .unwrap();
+            learning.learn("しょ", "書", 0, right);
+        }
+        let mut dispatcher = Dispatcher::new_with_configuration(
+            service.clone(),
+            learning,
+            Preferences {
+                association_enabled,
+                ..Preferences::default()
+            },
+        )
+        .unwrap();
+        let session = create_normal_session(&mut dispatcher, "compound.exe");
+        assert_eq!(
+            commit_converted_romaji(&mut dispatcher, session, "kennkyuu"),
+            "研究"
+        );
+        assert_eq!(
+            issue_335_top_text(&mut dispatcher, session, "sho"),
+            expected
+        );
+        let moved = send_key(&mut dispatcher, session, space_key());
+        assert_ne!(moved.preedit_text(), expected);
+        assert_eq!(
+            send_key(&mut dispatcher, session, enter_key()).commit_text(),
+            Some(moved.preedit_text())
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs the built system dictionary"]
 fn first_space_interprets_a_suffix_after_a_literal_without_teaching_it() {
     let service = open_conversion();
     for (stem, transform, literal, suffix, expected, standalone) in [
@@ -2198,6 +2327,13 @@ fn first_space_recalls_one_confirmed_homophone_in_a_fresh_session() {
 fn first_space_fused_kanji_spelling_keeps_endings_and_honors_kana() {
     let service = open_conversion();
     for (reading, wanted) in [
+        ("わかるまで", "分かるまで"),
+        ("できたね", "出来たね"),
+        ("できるように", "出来るように"),
+        ("できるだけ", "できるだけ"),
+        ("いただきたいです", "いただきたいです"),
+        ("すでに", "既に"),
+        ("さすが", "流石"),
         ("いいですね", "良いですね"),
         ("いいますか", "言いますか"),
         ("わかりますか", "分かりますか"),
@@ -5783,6 +5919,11 @@ fn issue_495_wrong_tops(expected: &[(&str, &str)]) -> Vec<String> {
 #[ignore = "needs the built system dictionary in artifacts/release"]
 fn issue_495_compounds_survive_first_space_and_enter() {
     assert_initial_conversion_and_commit(&[
+        // A bare counter or suffix cannot by itself establish the
+        // compound. An explicit complement can change the analysis.
+        ("でもぺーじ", "でもページ"),
+        ("でもよう", "で模様"),
+        ("でもように", "デモ用に"),
         ("せいりてきに", "生理的に"),
         ("じっこうてきな", "実効的な"),
         ("こうじょうてきに", "恒常的に"),
@@ -5807,6 +5948,8 @@ fn issue_495_compounds_survive_first_space_and_enter() {
     ]);
 
     let service = open_conversion();
+    assert_learned_alternative(&service, "でもぺーじ", "デモページ");
+    assert_learned_alternative(&service, "でもよう", "デモ用");
     assert_learned_alternative(&service, "でもさいと", "でもサイト");
     assert_learned_alternative(&service, "せいりてきに", "整理的に");
 
