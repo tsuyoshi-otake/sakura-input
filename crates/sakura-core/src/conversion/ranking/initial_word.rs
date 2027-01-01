@@ -26,6 +26,7 @@ use std::ops::RangeInclusive;
 use sakura_values::CANDIDATE_PAGE_SIZE;
 
 use super::super::{ConversionCandidate, Converter};
+use crate::EntryFlags;
 
 /// 助動詞. Almost nothing starts with one (`た`, `な`), so it pays more.
 const AUXILIARY_IDS: RangeInclusive<u16> = 29..=267;
@@ -110,12 +111,18 @@ impl Converter {
             candidate.cost <= best.saturating_add(gap)
                 && candidate.path_evidence().is_system_only()
                 && match demo {
-                    Some((noun, particle)) => candidate
-                        .text()
-                        .strip_prefix("デモ")
-                        .and_then(|s| s.strip_prefix(noun))
-                        .is_some_and(|s| s.starts_with(particle)),
-                    None => lexical_teki(reading, candidate),
+                    Some((noun, particle)) => {
+                        candidate
+                            .text()
+                            .strip_prefix("デモ")
+                            .and_then(|s| s.strip_prefix(noun))
+                            .is_some_and(|s| s.starts_with(particle))
+                            && !displaces_noun_with_suffix(first, candidate)
+                    }
+                    None => {
+                        lexical_teki(reading, candidate)
+                            && !displaces_technical_stem(first, candidate)
+                    }
                 }
         });
         if let Some(index) = target.filter(|&i| i != 0) {
@@ -123,6 +130,24 @@ impl Converter {
             page[..=index].rotate_right(1);
         }
     }
+}
+
+// A bare suffix is weak evidence for a compound. In particular, a counter
+// after a non-number must not displace an independent noun. A following
+// particle or complement can establish the role of the suffix separately.
+fn displaces_noun_with_suffix(first: &ConversionCandidate, other: &ConversionCandidate) -> bool {
+    matches!((first.segments(), other.segments()), ([_, noun], [_, suffix])
+        if noun.word_count == 1 && contains(&COMMON_NOUN_IDS, noun.left_id)
+            && suffix.word_count == 1 && (1949..=2032).contains(&suffix.left_id))
+}
+
+// For a bare 的, keep an attested technical stem + suffix over a competing
+// stem found only in a conversion entry. な and に supply further evidence.
+fn displaces_technical_stem(first: &ConversionCandidate, other: &ConversionCandidate) -> bool {
+    matches!((first.segments(), other.segments()), ([stem, suffix], [whole])
+        if stem.flags.contains(EntryFlags::IT)
+            && suffix.left_id == 2032 && suffix.word_count == 1
+            && whole.word_count == 1 && !whole.flags.contains(EntryFlags::PREDICTION))
 }
 
 /// A noun registered together with 的 beats an almost equally priced

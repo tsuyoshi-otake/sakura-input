@@ -17,6 +17,28 @@ fn erase(trail: &mut CorrectionTrail, chars: usize) {
 }
 
 #[test]
+fn adjacent_commit_requires_intact_carry_or_plain_kana() {
+    let mut trail = CorrectionTrail::default();
+    assert_eq!(trail.adjacent_commit(L), None);
+    trail.commit("けんきゅう", "研究", 0, L);
+    assert_eq!(trail.adjacent_commit(L), Some(("けんきゅう", "研究")));
+    assert_eq!(trail.adjacent_commit(0), None);
+    assert_eq!(trail.adjacent_commit(L + 1), None);
+    trail.erase();
+    assert_eq!(trail.adjacent_commit(L), None);
+    trail.erase();
+    assert_eq!(trail.adjacent_commit(L), None);
+    trail.commit("を", "を", 0, 0);
+    assert_eq!(trail.adjacent_commit(379), Some(("を", "を")));
+    trail.clear();
+    assert_eq!(trail.adjacent_commit(379), None);
+    trail.commit("さ", "差", 0, 0);
+    assert_eq!(trail.adjacent_commit(L), None);
+    trail.commit(&"い".repeat(MAX_TRAIL_TEXT_BYTES), "医", 0, L);
+    assert_eq!(trail.adjacent_commit(L), None);
+}
+
+#[test]
 fn a_counter_requires_an_adjacent_numeric_range() {
     for (start, between, last, expected) in [
         ("3階", "～", "5", Some('階')),

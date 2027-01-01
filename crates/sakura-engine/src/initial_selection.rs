@@ -155,10 +155,15 @@ fn has_fused_kanji_spelling(first: &ConversionCandidate, other: &ConversionCandi
     if kana.word_count < 2
         || kana.word_count != alt.word_count
         || kana.right_id != alt.right_id
-        || !(0..=2_000).contains(&gap)
+        || !(0..=2_500).contains(&gap)
         // Protect pronouns and interjections even when the last edge
         // has hidden the head's right ID (そこへね, おはようございます).
         || matches!(kana.left_id, 1899..=1908 | 2591..)
+        // A dependent verb followed by polite auxiliaries is a grammatical
+        // expression. Its independent lexical sense need not be written.
+        || ((857..=1840).contains(&kana.left_id)
+            && (857..=1840).contains(&alt.left_id)
+            && (169..=196).contains(&kana.right_id))
         || !first.path_evidence().is_system_only()
         || !other.path_evidence().is_system_only()
         || !first
@@ -188,6 +193,22 @@ fn has_fused_kanji_spelling(first: &ConversionCandidate, other: &ConversionCandi
     if kana_count < kanji_count {
         return false;
     }
+    // A verb followed by an auxiliary and a phrase-ending particle has
+    // two matching attachments. Allow a wider gap only for the same
+    // stem width, with no other words before or after those attachments.
+    if kana.word_count == 3
+        && matches!(kana.right_id, 326..=327 | 405..=432)
+        && matches!(kana.left_id, 577..=856)
+        && matches!(alt.left_id, 577..=856)
+        && kana.left_id != alt.left_id
+        && prefix.is_empty()
+        && kana_count == kanji_count
+    {
+        return true;
+    }
+    if gap > 2_000 {
+        return false;
+    }
     // A single kanji can replace one kana in an inflected verb or
     // adjective. Do not require a two-character contraction when the
     // dictionary also agrees on the grammatical role of the stem.
@@ -213,7 +234,8 @@ fn has_fused_kanji_spelling(first: &ConversionCandidate, other: &ConversionCandi
             && (kana_count >= kanji_count + 2
                 || (kana.left_id != alt.left_id && gap <= MAX_COST_GAP)
                 || (kana.left_id == alt.left_id
-                    && matches!(kana.right_id, 325 | 329..=343 | 391)
+                    && (matches!(kana.right_id, 325 | 329..=343 | 391)
+                        || ((288..=324).contains(&kana.right_id) && gap <= SAME_HEAD_COST_GAP))
                     && kanji_count == 1
                     && kana_count == 1));
         let adjective = matches!(kana.left_id, 2425..=2590)
@@ -364,10 +386,21 @@ pub(crate) fn contextual_suffix(
     left_context: u16,
     preferred: usize,
 ) -> Option<usize> {
-    if left_context != 0 || !ordinary_page(direct) {
+    if !ordinary_page(direct) {
         return None;
     }
     let page = &direct[..direct.len().min(CANDIDATE_PAGE_SIZE)];
+    if left_context != 0 {
+        let (prior, text) = trail.adjacent_commit(left_context)?;
+        return space_homophone::adjacent_selection(
+            dictionary,
+            (prior, text),
+            left_context,
+            reading,
+            page,
+            preferred,
+        );
+    }
     let index = if let Some(unit) = trail.repeated_unit() {
         space_homophone::counter(page, unit)
     } else if trail.edited_number() {
